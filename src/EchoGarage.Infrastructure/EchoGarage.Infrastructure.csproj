@@ -19,6 +19,20 @@
     <ProjectReference Include="..\EchoGarage.Core\EchoGarage.Core.csproj" />
   </ItemGroup>
 
+  <!--
+    兜底补发 DirectML.dll（BPM 的 DirectML EP 依赖它，ADR-034）。
+    Microsoft.AI.DirectML 自带的 targets 只在“评估期 PlatformTarget=x64”时才把它作为 Content 复制，
+    而框架依赖发布（scripts/publish.ps1，self-contained=false）下被引用工程是不带 RID 编译的，
+    PlatformTarget 仍是 AnyCPU，导致发布目录缺失该 DLL（此时会静默落到系统 DirectML 或回退 CPU）。
+    带 RID 构建时交给包自身处理，避免同一 Link 出现重复项。
+  -->
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' And '$(Microsoft_AI_DirectML_Bin_Dir_Windows_x64)' != ''">
+    <Content Include="$(Microsoft_AI_DirectML_Bin_Dir_Windows_x64)\DirectML.dll"
+             Link="DirectML.dll"
+             CopyToOutputDirectory="PreserveNewest"
+             Visible="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="EchoGarage.Tests" />
   </ItemGroup>
