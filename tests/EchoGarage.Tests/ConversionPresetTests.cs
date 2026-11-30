@@ -99,7 +99,11 @@ public sealed class ConversionPresetTests
             NeroAacPath = "  "
         });
 
-        Assert.Equal(Path.Combine(Path.GetTempPath().TrimEnd('\\'), "flac.exe"), paths.FlacPath);
+        // 期望值与被测实现同口径（展开 %TEMP%）：本机 TEMP 可能配成 8.3 短路径
+        // （如 C:\Users\VONXXG~1\...），而 Path.GetTempPath() 返回长路径，直接用后者比较会误报。
+        var expectedTemp = Environment.ExpandEnvironmentVariables("%TEMP%").TrimEnd('\\');
+        Assert.Equal(Path.Combine(expectedTemp, "flac.exe"), paths.FlacPath);
+        Assert.DoesNotContain("%TEMP%", paths.FlacPath, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(string.Empty, paths.NeroAacPath);
     }
 }
