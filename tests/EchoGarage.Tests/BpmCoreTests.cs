@@ -254,7 +254,7 @@ public sealed class BpmCoreTests
         Assert.True(est3.Segments[1].IsPrimary);
         Assert.Equal(0.0, est3.Segments[0].StartSeconds, precision: 1);
 
-        // 5-segment song (exact max display boundary = 5)
+        // 5 段变速曲目（仍在上限 10 段内，应完整展示）
         var logits5 = SynthesizeMultiTempoLogits([
             (0.4, 15.0, 88.0),
             (15.2, 30.0, 116.0),
@@ -272,25 +272,107 @@ public sealed class BpmCoreTests
     }
 
     [Fact]
-    public void TempoSegmentAnalyzer_HidesSegmentsWhenExceedingFiveSegments()
+    public void TempoSegmentAnalyzer_HidesSegmentsWhenExceedingTenSegments()
     {
-        // 6 distinct segments (> MaxDisplaySegments = 5) -> TooManyTempoChanges = true, Segments = empty
-        var logits6 = SynthesizeMultiTempoLogits([
+        // 11 distinct segments (> MaxDisplaySegments = 10) -> TooManyTempoChanges = true, Segments = empty
+        var logits11 = SynthesizeMultiTempoLogits([
             (0.4, 14.0, 84.0),
             (14.2, 28.0, 112.0),
             (28.2, 42.0, 140.0),
             (42.2, 56.0, 96.0),
             (56.2, 70.0, 128.0),
-            (70.2, 84.0, 156.0)
+            (70.2, 84.0, 156.0),
+            (84.2, 98.0, 88.0),
+            (98.2, 112.0, 116.0),
+            (112.2, 126.0, 144.0),
+            (126.2, 140.0, 100.0),
+            (140.2, 154.0, 132.0)
+        ], totalSeconds: 154.5);
+
+        var est11 = BeatThisPostProcessor.EstimateGlobalBpm(logits11);
+        Assert.True(est11.IsReliable);
+        Assert.True(est11.IsVariableTempoSuspected);
+        Assert.True(est11.TooManyTempoChanges);
+        Assert.True(est11.DetectedSegmentCount > BpmFormatter.MaxDisplaySegments);
+        Assert.Empty(est11.Segments);
+        Assert.Contains("10", est11.Note);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_TenSegmentsAreStillDisplayed()
+    {
+        // 10 distinct segments = exactly MaxDisplaySegments -> still fully displayed
+        var logits10 = SynthesizeMultiTempoLogits([
+            (0.4, 15.0, 84.0),
+            (15.2, 30.0, 112.0),
+            (30.2, 45.0, 140.0),
+            (45.2, 60.0, 96.0),
+            (60.2, 75.0, 128.0),
+            (75.2, 90.0, 156.0),
+            (90.2, 105.0, 88.0),
+            (105.2, 120.0, 116.0),
+            (120.2, 135.0, 144.0),
+            (135.2, 150.0, 100.0)
+        ], totalSeconds: 150.5);
+
+        var est10 = BeatThisPostProcessor.EstimateGlobalBpm(logits10);
+        Assert.True(est10.IsReliable);
+        Assert.True(est10.IsVariableTempoSuspected);
+        Assert.False(est10.TooManyTempoChanges);
+        Assert.Equal(10, est10.DetectedSegmentCount);
+        Assert.Equal(10, est10.Segments.Count);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_AggregatesGradualRampIntoOneTempoChange()
+    {
+        // 20s 恒速 96 -> 60s 连续渐快 96→144 -> 20s 恒速 144；
+        // 动态规划会把斜坡切成多段，渐变聚合必须把整段斜坡合成一段（整段只计一次变速）。
+        var totalFrames = (int)(120.5 * BeatThisPostProcessor.FramesPerSecond);
+        var logits = new float[totalFrames];
+        Array.Fill(logits, -6.0f);
+        AddBeatImpulses(logits, startSec: 0.4, endSec: 19.6, bpm: 96.0);
+        AddRampBeatImpulses(logits, startSec: 20.0, endSec: 80.0, startBpm: 96.0, endBpm: 144.0);
+        AddBeatImpulses(logits, startSec: 80.4, endSec: 119.6, bpm: 144.0);
+
+        var ramp = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(ramp.IsReliable);
+        Assert.True(ramp.IsVariableTempoSuspected);
+        Assert.False(ramp.TooManyTempoChanges);
+
+        // 未聚合时斜坡会被动态规划切成 6 段；聚合后整曲只剩「恒速 + 渐变 + 恒速」3 段左右
+        Assert.InRange(ramp.DetectedSegmentCount, 2, 3);
+        var gradualSegments = ramp.Segments.Where(s => s.IsGradual).ToList();
+        Assert.Single(gradualSegments);
+        var glide = gradualSegments[0];
+        // 渐变段的起止速度是斜坡上被可靠拟合的区段（动态规划在过渡处可能多吸收几秒），
+        // 允许少量偏差，但必须清楚呈现“渐快”且覆盖斜坡主体。
+        Assert.InRange(glide.StartBpm!.Value, 94.0, 104.0);
+        Assert.InRange(glide.EndBpm!.Value, 136.0, 146.0);
+        Assert.InRange(glide.StartSeconds, 18.0, 27.0);
+        Assert.InRange(glide.EndSeconds, 70.0, 82.0);
+        Assert.True(glide.EndBpm > glide.StartBpm);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_KeepsAbruptStaircaseAsSeparateSegments()
+    {
+        // 6 个 +10 BPM 的瞬时跳变（阶梯式加速）不是渐变：边界不连续，必须保持 6 段且都不标记渐变
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 14.0, 100.0),
+            (14.2, 28.0, 110.0),
+            (28.2, 42.0, 120.0),
+            (42.2, 56.0, 130.0),
+            (56.2, 70.0, 140.0),
+            (70.2, 84.0, 150.0)
         ], totalSeconds: 84.5);
 
-        var est6 = BeatThisPostProcessor.EstimateGlobalBpm(logits6);
-        Assert.True(est6.IsReliable);
-        Assert.True(est6.IsVariableTempoSuspected);
-        Assert.True(est6.TooManyTempoChanges);
-        Assert.True(est6.DetectedSegmentCount > BpmFormatter.MaxDisplaySegments);
-        Assert.Empty(est6.Segments);
-        Assert.Contains("5", est6.Note);
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.False(est.TooManyTempoChanges);
+        Assert.Equal(6, est.DetectedSegmentCount);
+        Assert.Equal(6, est.Segments.Count);
+        Assert.DoesNotContain(est.Segments, s => s.IsGradual);
     }
 
     [Fact]
@@ -303,6 +385,11 @@ public sealed class BpmCoreTests
         Assert.Equal("倍速", BpmFormatter.FormatRelativeTempoRelation(140.0, 70.0));
         Assert.Equal("半速", BpmFormatter.FormatRelativeTempoRelation(64.0, 128.0));
         Assert.Equal(string.Empty, BpmFormatter.FormatRelativeTempoRelation(110.0, 128.0));
+
+        // 渐变段落展示起止范围，恒速段落展示单值
+        Assert.Equal("120.0 → 140.0", BpmFormatter.FormatSegmentBpm(
+            new BpmSegment(0, 30, 130.0, 0.9) { StartBpm = 120.0, EndBpm = 140.0 }));
+        Assert.Equal("128.0", BpmFormatter.FormatSegmentBpm(new BpmSegment(0, 30, 128.0, 0.9)));
     }
 
     [Fact]
@@ -514,22 +601,45 @@ public sealed class BpmCoreTests
         var period = 60.0 / bpm;
         for (var t = startSec; t <= endSec; t += period)
         {
-            var exactFrame = t * BeatThisPostProcessor.FramesPerSecond;
-            var center = (int)Math.Round(exactFrame);
-            for (var df = -3; df <= 3; df++)
-            {
-                var idx = center + df;
-                if (idx < 0 || idx >= logits.Length)
-                {
-                    continue;
-                }
+            AddBeatImpulse(logits, t);
+        }
+    }
 
-                var dist = idx - exactFrame;
-                var val = (float)(10.5 * Math.Exp(-0.5 * dist * dist / 0.6) - 6.0);
-                if (val > logits[idx])
-                {
-                    logits[idx] = val;
-                }
+    /// <summary>按“拍周期随时间线性变化”的连续渐快 / 渐慢合成拍点（用于渐变段落聚合测试）。</summary>
+    private static void AddRampBeatImpulses(
+        float[] logits,
+        double startSec,
+        double endSec,
+        double startBpm,
+        double endBpm)
+    {
+        var span = Math.Max(1e-6, endSec - startSec);
+        for (var t = startSec; t <= endSec;)
+        {
+            AddBeatImpulse(logits, t);
+            var fraction = Math.Clamp((t - startSec) / span, 0.0, 1.0);
+            var bpm = startBpm + (endBpm - startBpm) * fraction;
+            t += 60.0 / bpm;
+        }
+    }
+
+    private static void AddBeatImpulse(float[] logits, double t)
+    {
+        var exactFrame = t * BeatThisPostProcessor.FramesPerSecond;
+        var center = (int)Math.Round(exactFrame);
+        for (var df = -3; df <= 3; df++)
+        {
+            var idx = center + df;
+            if (idx < 0 || idx >= logits.Length)
+            {
+                continue;
+            }
+
+            var dist = idx - exactFrame;
+            var val = (float)(10.5 * Math.Exp(-0.5 * dist * dist / 0.6) - 6.0);
+            if (val > logits[idx])
+            {
+                logits[idx] = val;
             }
         }
     }

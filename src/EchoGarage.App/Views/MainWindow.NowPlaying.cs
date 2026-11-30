@@ -636,7 +636,10 @@ public partial class MainWindow
         }
         else if (state.Segments.Count is >= 2 and <= BpmFormatter.MaxDisplaySegments)
         {
-            parts.Add($"共 {state.Segments.Count} 个速度段落");
+            var gradualCount = state.Segments.Count(s => s.IsGradual);
+            parts.Add(gradualCount > 0
+                ? $"共 {state.Segments.Count} 个速度段落（含 {gradualCount} 段渐变）"
+                : $"共 {state.Segments.Count} 个速度段落");
         }
         else if (state.IsVariableTempoSuspected)
         {
@@ -928,7 +931,7 @@ public partial class MainWindow
         "TextSecondaryBrush"
     ];
 
-    /// <summary>渲染变速曲目的进度条比例可视化与段落明细列表；超过 5 段时隐藏明细并提示变速过多。</summary>
+    /// <summary>渲染变速曲目的进度条比例可视化与段落明细列表；超过 10 段时隐藏明细并提示变速过多。</summary>
     private void PopulateBpmSegmentsSection(EchoGarage.Core.Models.Track track, BpmDisplayState state, int decimalPlaces)
     {
         BpmSegmentsBarGrid.Children.Clear();
@@ -961,7 +964,10 @@ public partial class MainWindow
                 totalDuration = Math.Max(1.0, segments.Sum(s => Math.Max(0.5, s.EndSeconds - s.StartSeconds)));
             }
 
-            BpmSegmentsHeaderText.Text = $"段落速度分布（共 {segments.Count} 段）";
+            var gradualCount = segments.Count(s => s.IsGradual);
+            BpmSegmentsHeaderText.Text = gradualCount > 0
+                ? $"段落速度分布（共 {segments.Count} 段 · 含 {gradualCount} 段渐变，整段计一次变速）"
+                : $"段落速度分布（共 {segments.Count} 段）";
             BpmSegmentsEndTickText.Text = BpmFormatter.FormatTimestamp(totalDuration);
 
             // 为相近速度段落（±3% 内，如 A-B-A 曲式）复用同一主题色，让时间轴结构一目了然
@@ -975,10 +981,12 @@ public partial class MainWindow
 
         if (state.IsVariableTempoSuspected)
         {
-            // 旧缓存（升级前记录的变速曲目，尚无分段明细）：引导重测一次即可生成
+            // 整曲为一段连续渐变（无独立跃变点）：无分段明细可展示，仅提示整体速度不恒定
             BpmSegmentsCard.Visibility = Visibility.Visible;
             BpmSegmentsVisualPanel.Visibility = Visibility.Collapsed;
-            BpmSegmentsNoticeText.Text = "检测到该曲目存在变速，重新点击右上角「♩ BPM 测量」即可生成各段落速度分布。";
+            BpmSegmentsNoticeText.Text = state.DetectedSegmentCount == 1
+                ? "检测到该曲目速度连续变化（未切分出独立的速度段落），当前仅保留整体参考速度。"
+                : "检测到该曲目存在变速，重新点击右上角「♩ BPM 测量」即可生成各段落速度分布。";
             BpmSegmentsNoticeText.Visibility = Visibility.Visible;
             return;
         }
@@ -1068,9 +1076,10 @@ public partial class MainWindow
             var ratio = segDuration / totalDuration;
             var fillBrush = ResolveThemeBrush(BpmSegmentThemeBrushKeys[paletteIndices[i]]);
             var labelForeground = ResolveContrastTextBrush(fillBrush);
-            var bpmText = BpmFormatter.FormatDisplay(seg.Bpm, decimalPlaces);
+            var bpmText = BpmFormatter.FormatSegmentBpm(seg, decimalPlaces);
             var rangeText = BpmFormatter.FormatTimeRange(seg.StartSeconds, seg.EndSeconds);
             var pctText = $"{Math.Round(ratio * 100):0}%";
+            var gradualMark = seg.IsGradual ? "（渐变）" : string.Empty;
 
             BpmSegmentsBarGrid.ColumnDefinitions.Add(new ColumnDefinition
             {
@@ -1087,7 +1096,7 @@ public partial class MainWindow
                 Cursor = Cursors.Hand,
                 FocusVisualStyle = null,
                 Tag = seg.StartSeconds,
-                ToolTip = $"{rangeText}（占比 {pctText}）\n{bpmText} BPM{(seg.IsPrimary ? " · 主段落" : string.Empty)}\n点击跳转到此处试听",
+                ToolTip = $"{rangeText}（占比 {pctText}）\n{bpmText} BPM{gradualMark}{(seg.IsPrimary ? " · 主段落" : string.Empty)}\n点击跳转到此处试听",
                 Template = CreateSegmentBarBlockTemplate()
             };
 
@@ -1182,13 +1191,34 @@ public partial class MainWindow
             };
             valuePanel.Children.Add(new TextBlock
             {
-                Text = $"{BpmFormatter.FormatDisplay(seg.Bpm, decimalPlaces)} BPM",
+                Text = $"{BpmFormatter.FormatSegmentBpm(seg, decimalPlaces)} BPM",
                 FontFamily = monoFont,
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = primaryTextBrush,
                 VerticalAlignment = VerticalAlignment.Center
             });
+
+            if (seg.IsGradual)
+            {
+                valuePanel.Children.Add(new Border
+                {
+                    Background = panelBgBrush,
+                    BorderBrush = borderBrush,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(3),
+                    Padding = new Thickness(4, 0, 4, 0),
+                    Margin = new Thickness(5, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "该段落速度连续变化，整段只计一次变速",
+                    Child = new TextBlock
+                    {
+                        Text = "渐变",
+                        FontSize = 9.5,
+                        Foreground = secondaryTextBrush
+                    }
+                });
+            }
 
             if (seg.IsPrimary)
             {

@@ -1376,7 +1376,7 @@
                                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                                    TextWrapping="Wrap" Margin="0,3,0,10" />
 
-                                                        <!-- 变速段落分布可视化（进度条比例 + 明细列表；> 5 段隐藏明细并提示） -->
+                                                        <!-- 变速段落分布可视化（进度条比例 + 明细列表；> 10 段隐藏明细并提示） -->
                                                         <Border x:Name="BpmSegmentsCard" Margin="0,0,0,10" Padding="10,9" CornerRadius="6"
                                                                 Background="{DynamicResource PanelAltBackgroundBrush}"
                                                                 BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"

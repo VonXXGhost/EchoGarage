@@ -2635,8 +2635,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
                 else if (result.Segments.Count >= 2)
                 {
+                    var gradualCount = result.Segments.Count(s => s.IsGradual);
+                    var gradualText = gradualCount > 0 ? $"，其中 {gradualCount} 段为渐变" : string.Empty;
                     SetStatus(
-                        $"BPM 测量完成：主段落 {BpmFormatter.FormatDisplay(result.Bpm, dp)}（共检出 {result.Segments.Count} 个速度段落 · " +
+                        $"BPM 测量完成：主段落 {BpmFormatter.FormatDisplay(result.Bpm, dp)}（共检出 {result.Segments.Count} 个速度段落{gradualText} · " +
                         $"{result.ExecutionProvider} · {result.Elapsed.TotalSeconds:0.0}s，点击 BPM 栏查看分布）");
                 }
                 else
@@ -2815,8 +2817,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             foreach (var seg in state.Segments)
             {
                 var range = BpmFormatter.FormatTimeRange(seg.StartSeconds, seg.EndSeconds);
+                var gradualMark = seg.IsGradual ? "（渐变）" : string.Empty;
                 var primaryMark = seg.IsPrimary ? "（主段落）" : string.Empty;
-                lines.Add($"  {range}  {BpmFormatter.FormatDisplay(seg.Bpm, decimalPlaces)} BPM{primaryMark}");
+                lines.Add($"  {range}  {BpmFormatter.FormatSegmentBpm(seg, decimalPlaces)} BPM{gradualMark}{primaryMark}");
             }
         }
         else if (state.IsVariableTempoSuspected)

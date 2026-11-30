@@ -235,7 +235,7 @@ public sealed class SqliteDatabase
 
     private async Task MigrateToVersion6Async(SqliteConnection connection, CancellationToken cancellationToken)
     {
-        // ADR-034 增补：track_bpm_cache 新增变速曲目分段速度明细（2–5 段）与检出段数（>5 时隐藏明细并提示）。
+        // ADR-034 增补：track_bpm_cache 新增变速曲目分段速度明细（2–10 段）与检出段数（>10 时隐藏明细并提示）。
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await connection.ExecuteAsync(new CommandDefinition("""
             ALTER TABLE track_bpm_cache ADD COLUMN SegmentsJson TEXT NULL;

@@ -9,8 +9,8 @@ public static class BpmFormatter
     public const double MinBpm = 20.0;
     public const double MaxBpm = 300.0;
 
-    /// <summary>变速曲目分段展示的最大段落数；超过此数量时隐藏分段明细并提示变速过多。</summary>
-    public const int MaxDisplaySegments = 5;
+    /// <summary>变速曲目分段展示的最大段落数（10 段）；超过此数量时隐藏分段明细并提示变速过多。</summary>
+    public const int MaxDisplaySegments = 10;
 
     public const string Small0FileName = "beat_this_small0.onnx";
     public const string Final0FileName = "beat_this_final0.onnx";
@@ -167,6 +167,20 @@ public static class BpmFormatter
         >= 0.55 => "中",
         _ => "低"
     };
+
+    /// <summary>
+    /// 段落 BPM 展示文本：渐变段落显示起止范围（如 <c>120.0 → 140.0</c>），恒速段落显示单值。
+    /// </summary>
+    public static string FormatSegmentBpm(BpmSegment segment, int decimalPlaces = 1)
+    {
+        if (segment.StartBpm is { } start && segment.EndBpm is { } end &&
+            IsValid(start) && IsValid(end) && Math.Abs(end - start) >= 0.5)
+        {
+            return $"{FormatDisplay(start, decimalPlaces)} → {FormatDisplay(end, decimalPlaces)}";
+        }
+
+        return FormatDisplay(segment.Bpm, decimalPlaces);
+    }
 
     /// <summary>格式化段落时间点（MM:SS，超过 1 小时自动切换 H:MM:SS）。</summary>
     public static string FormatTimestamp(double seconds)

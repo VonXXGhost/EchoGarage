@@ -80,7 +80,7 @@ public static class BeatThisPostProcessor
         var meanStrength = peakStrengths.Count > 0 ? peakStrengths.Average() : 0.0;
         var confidence = Math.Clamp(0.65 * inlierRatio + 0.35 * meanStrength, 0.0, 1.0);
 
-        // 分段变速分析：基于时间轴拍点时间戳识别 2–5 个稳定段落，超过 5 段时自动隐藏明细并提示
+        // 分段变速分析：基于时间轴拍点时间戳识别 2–10 个稳定段落，长渐变段整段计一次变速，超过 10 段时自动隐藏明细并提示
         var totalDurationSec = beatLogits.Length / FramesPerSecond;
         var segmentation = TempoSegmentAnalyzer.Analyze(peaks, totalDurationSec, iqr, inlierRatio);
         var isVariable = segmentation.IsVariableTempo;
@@ -93,7 +93,10 @@ public static class BeatThisPostProcessor
         }
         else if (segmentation.Segments.Count >= 2)
         {
-            note = $"检测到 {segmentation.Segments.Count} 个速度段落，显示为主段落速度。";
+            var gradualCount = segmentation.Segments.Count(s => s.IsGradual);
+            note = gradualCount > 0
+                ? $"检测到 {segmentation.Segments.Count} 个速度段落（含 {gradualCount} 段渐变，整段计一次变速），显示为主段落速度。"
+                : $"检测到 {segmentation.Segments.Count} 个速度段落，显示为主段落速度。";
         }
         else if (isVariable)
         {

@@ -169,7 +169,7 @@ public sealed class BpmInfrastructureTests : IDisposable
         IReadOnlyList<BpmSegment> segs =
         [
             new(0, 30, 96.0, 0.93, IsPrimary: false),
-            new(30, 110, 128.0, 0.96, IsPrimary: true),
+            new(30, 110, 128.0, 0.96, IsPrimary: true) { StartBpm = 122.0, EndBpm = 134.0 },
             new(110, 150, 144.0, 0.91, IsPrimary: false)
         ];
 
@@ -196,6 +196,11 @@ public sealed class BpmInfrastructureTests : IDisposable
         Assert.Equal(3, loaded.DetectedSegmentCount);
         Assert.Equal(96.0, loaded.Segments[0].Bpm);
         Assert.True(loaded.Segments[1].IsPrimary);
+        // 渐变段落的起止速度必须随 SegmentsJson 往返持久化
+        Assert.Equal(122.0, loaded.Segments[1].StartBpm);
+        Assert.Equal(134.0, loaded.Segments[1].EndBpm);
+        Assert.True(loaded.Segments[1].IsGradual);
+        Assert.False(loaded.Segments[0].IsGradual);
 
         await _bpmCache.SaveMeasuredAsync(new BpmCacheEntry
         {
@@ -207,7 +212,7 @@ public sealed class BpmInfrastructureTests : IDisposable
             Confidence = 0.72,
             IsVariableTempo = true,
             Segments = [],
-            DetectedSegmentCount = 7,
+            DetectedSegmentCount = 12,
             AnalyzerId = "beat-this-small0-onnx",
             AnalyzerVersion = 1,
             UpdatedAtUtc = now
@@ -216,7 +221,7 @@ public sealed class BpmInfrastructureTests : IDisposable
         var tooMany = await _bpmCache.TryGetAsync(pathTooMany);
         Assert.NotNull(tooMany);
         Assert.Empty(tooMany!.Segments);
-        Assert.Equal(7, tooMany.DetectedSegmentCount);
+        Assert.Equal(12, tooMany.DetectedSegmentCount);
         var resolvedTooMany = BpmResolver.Resolve(null, tooMany, 4000, now, 200_000).DisplayState;
         Assert.True(resolvedTooMany.TooManyTempoChanges);
         Assert.Empty(resolvedTooMany.Segments);

@@ -40,7 +40,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-031](ADR-031-now-playing-page-and-cover-glow.md) | 「正在播放」页与封面柔光取色 | Accepted | 2026-11-22 | 顶栏 TAB 切换的平行「正在播放」页：左侧封面 + 元数据 + 标签卡片 + 频谱，右侧播放列表按当前播放顺序快照（不分组、不可排序）；封面柔光用 OKLCH 中位切分取色，无彩/失败回退主题强调色，透明度由主题令牌控制，切歌交叉淡入 |
 | [ADR-032](ADR-032-audio-output-device-hotplug.md) | 输出设备热插拔检测与“上次使用的设备”记忆 | Accepted | 2026-11-22（修订 ADR-009 §8） | 专用后台线程 + `IMMNotificationClient` + 250 ms 去抖 + 10 s 兜底轮询；`OutputDeviceId` 只存用户偏好、缺失时回退系统默认且退出不改写、设备恢复后自动切回；播放中切换设备在后台重建输出并从原位置续播，暂停只释放输出、恢复时再重建 |
 | [ADR-033](ADR-033-output-volume-memory-and-ceiling.md) | 按输出设备与模式记忆音量，并按模式设置音量上限 | Accepted | 2026-11-22 | `Volume` 保留全局回落；`DeviceVolumes` 按“实际端点 ID + 模式”记忆显示音量（无记忆回落全局）；`VolumeCeilings` 按模式设 5%–100% 上限，实际增益 = 显示音量 × 上限（滑块 100% = 上限）；不升 schema，旧配置行为不变 |
-| [ADR-034](ADR-034-bpm-measurement-and-caching.md) | 「正在播放」页 BPM 测量、ONNX/DirectML 推理、缓存持久化与 Tap 修正 | Accepted | 2026-11-25（2026-11-26 并入分段 BPM 与 schema v6） | 「正在播放」页手动「BPM 测量」按钮；ONNX Runtime DirectML GPU 加速 + CPU 回退，内置 `beat_this_small0.onnx`（MIT）并在设置页提供 `final0` 下载安装指引；懒加载 + 60 s 空闲卸载保非 BPM 零影响；SQLite schema v5/v6 新增 `track_bpm_cache` 表（含 2–5 段变速明细，清空缓存保护手动修正）；默认 1 位小数；标签卡片内联修正含进度条比例可视化 + 明细列表（>5 段自动隐藏提示）+ `÷2`/`×2` + OLS Tap 轻点测速 + 可选 ADR-020 无中断写入文件标签（同步修复 M4A `tmpo`） |
+| [ADR-034](ADR-034-bpm-measurement-and-caching.md) | 「正在播放」页 BPM 测量、ONNX/DirectML 推理、缓存持久化与 Tap 修正 | Accepted | 2026-11-25（2026-11-26 并入分段 BPM 与 schema v6；2026-11-30 增补 10 段上限与渐变段落聚合） | 「正在播放」页手动「BPM 测量」按钮；ONNX Runtime DirectML GPU 加速 + CPU 回退，内置 `beat_this_small0.onnx`（MIT）并在设置页提供 `final0` 下载安装指引；懒加载 + 60 s 空闲卸载保非 BPM 零影响；SQLite schema v5/v6 新增 `track_bpm_cache` 表（含 2–10 段变速明细与渐变段起止速度，清空缓存保护手动修正）；默认 1 位小数；标签卡片内联修正含进度条比例可视化 + 明细列表（>10 段自动隐藏提示；同向连续渐变聚合为一段，整段计一次变速）+ `÷2`/`×2` + OLS Tap 轻点测速 + 可选 ADR-020 无中断写入文件标签（同步修复 M4A `tmpo`） |
 
 ## 相关长期知识（KB）
 
@@ -81,4 +81,5 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - 2026-11-24：批准 ADR-016 修订 A1（标点键捕获与音量 ±5% 快捷键）；已并入 ADR-016 §5.1 / §5.2 / §5.4，提案文件已删除。
 - 2026-11-25：批准 ADR-034（「正在播放」页 BPM 测量、ONNX Runtime DirectML GPU 加速 + CPU 回退、内置 `beat_this_small0.onnx` + 设置页 `final0` 下载安装指引、懒加载与空闲卸载保非 BPM 零性能影响、SQLite schema v5 `track_bpm_cache` 表、默认 1 位小数、`÷2`/`×2` + Tap 轻点测速与可选无中断写文件标签）与 KB-021；同步修订 ADR-001（第 8 条）与 ADR-003（§2 未落盘手动修正 BPM 状态说明）。
 - 2026-11-26：批准 ADR-034 增补（变速曲目分段 BPM 识别 `TempoSegmentAnalyzer`、SQLite schema v6 分段缓存列、进度条比例可视化 + 明细列表与 `> 5` 段隐藏保护）与 KB-021 §3.2/§3.4 实测参数修订；增补已并入 ADR-034 §10，提案文件已删除。
+- 2026-11-30：批准 ADR-034 增补（变速段落上限 5→10 段、渐变段落聚合为一次变速、渐变段以起止速度展示与 JSON 兼容处理）；增补已并入 ADR-034 §10，`2–5` 段旧规则标注为已被取代，提案文件已删除。
 - 2026-11-27：按 owner 要求修订 ADR-017：文件名清洗中 `*` 单独映射为 `x`（其余非法字符仍为 `_`）；转换完成 / 取消提示并入进度窗口，列表逐行展示 `源文件 → 转换后文件名` 与状态，不再弹完成 / 失败对话框。
