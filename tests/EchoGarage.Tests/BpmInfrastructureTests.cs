@@ -236,6 +236,57 @@ public sealed class BpmInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task SqliteBpmCache_RoundTripsHalfTimeSegmentsWithoutMarkingVariableTempo()
+    {
+        var pathHalfTime = _workspace.Combine("media", "demo-halftime.wav");
+        var now = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+
+        IReadOnlyList<BpmSegment> segs =
+        [
+            new(0, 40, 140.0, 0.95, IsPrimary: false),
+            new(40, 75, 70.0, 0.93, IsPrimary: false) { IsHalfTime = true },
+            new(75, 110, 140.0, 0.97, IsPrimary: true),
+            new(110, 130, 280.0, 0.91, IsPrimary: false) { IsDoubleTime = true }
+        ];
+
+        await _bpmCache.SaveMeasuredAsync(new BpmCacheEntry
+        {
+            Path = pathHalfTime,
+            FileSize = 3500,
+            ModifiedAtUtc = now,
+            DurationMs = 130_000,
+            MeasuredBpm = 140.0,
+            Confidence = 0.95,
+            IsVariableTempo = false,
+            Segments = segs,
+            DetectedSegmentCount = 1,
+            AnalyzerId = "beat-this-small0-onnx",
+            AnalyzerVersion = 1,
+            UpdatedAtUtc = now
+        });
+
+        var loaded = await _bpmCache.TryGetAsync(pathHalfTime);
+        Assert.NotNull(loaded);
+        Assert.False(loaded!.IsVariableTempo);
+        Assert.Equal(1, loaded.DetectedSegmentCount);
+        Assert.Equal(4, loaded.Segments.Count);
+        Assert.False(loaded.Segments[0].IsHalfTime);
+        Assert.True(loaded.Segments[1].IsHalfTime);
+        Assert.False(loaded.Segments[2].IsHalfTime);
+        Assert.True(loaded.Segments[2].IsPrimary);
+        Assert.True(loaded.Segments[3].IsDoubleTime);
+        Assert.True(loaded.Segments[3].IsOctaveVariant);
+
+        var resolved = BpmResolver.Resolve(null, loaded, 3500, now, 130_000).DisplayState;
+        Assert.False(resolved.IsVariableTempoSuspected);
+        Assert.False(resolved.TooManyTempoChanges);
+        Assert.Equal(1, resolved.DetectedSegmentCount);
+        Assert.Equal(4, resolved.Segments.Count);
+        Assert.True(resolved.Segments[1].IsHalfTime);
+        Assert.True(resolved.Segments[3].IsDoubleTime);
+    }
+
+    [Fact]
     public async Task SqliteBpmCache_ClearMeasuredPreservesManualOverrides_AndMovePathUpdatesKey()
     {
         var pathMeasuredOnly = _workspace.Combine("media", "demo-01.wav");
@@ -632,6 +683,45 @@ public sealed class BpmInfrastructureTests : IDisposable
         Assert.Equal(state.Segments[0].Bpm, reloaded.Segments[0].Bpm);
         Assert.Equal(state.Segments[1].Bpm, reloaded.Segments[1].Bpm);
         Assert.Equal(state.Segments[2].Bpm, reloaded.Segments[2].Bpm);
+    }
+
+    [Fact]
+    public async Task OnnxBeatThisBpmAnalyzer_HalfTimeSection_DoesNotMarkVariableTempoEndToEnd()
+    {
+        // Real end-to-end neural inference on a pop-style half-time pattern WAV:
+        // [0–28s] 140 BPM -> [28–56s] 70 BPM (regular half-time) -> [56–88s] 140 BPM
+        var wav = CreateMultiTempoBeatPatternWav(
+            _workspace.Combine("media", "demo-halftime-e2e.wav"),
+            [(28, 140.0), (28, 70.0), (32, 140.0)]);
+
+        var settings = new BpmSettings
+        {
+            PreferredModel = BpmModelKind.Small0,
+            UseGpuAcceleration = true,
+            IdleUnloadSeconds = 0
+        };
+        using var analyzer = new OnnxBeatThisBpmAnalyzer(new BpmModelLocator(_paths), () => settings, _logger);
+        using var service = new BpmService(analyzer, _bpmCache, _tags, () => settings, _logger);
+
+        var (result, state) = await service.MeasureAsync(wav);
+        Assert.True(result.IsReliable);
+        Assert.InRange(Math.Abs(result.Bpm - 140.0), 0.0, 1.0);
+        Assert.False(result.IsVariableTempoSuspected);
+        Assert.False(result.TooManyTempoChanges);
+        Assert.Equal(1, result.DetectedSegmentCount);
+        Assert.False(state.IsVariableTempoSuspected);
+        Assert.Equal(1, state.DetectedSegmentCount);
+
+        // If the neural tracker drops to 70 BPM in the middle section, it must be tagged as half-time
+        // and round-trip cleanly through SQLite cache without turning the track variable-tempo.
+        var reloaded = await service.GetDisplayStateAsync(wav);
+        Assert.False(reloaded.IsVariableTempoSuspected);
+        Assert.Equal(1, reloaded.DetectedSegmentCount);
+        Assert.Equal(state.Segments.Count, reloaded.Segments.Count);
+        if (reloaded.Segments.Count >= 2)
+        {
+            Assert.Contains(reloaded.Segments, s => s.IsHalfTime);
+        }
     }
 
     public void Dispose() => _workspace.Dispose();

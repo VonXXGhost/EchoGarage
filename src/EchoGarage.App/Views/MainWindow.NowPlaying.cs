@@ -634,12 +634,37 @@ public partial class MainWindow
         {
             parts.Add($"变速过多（>{BpmFormatter.MaxDisplaySegments}段）");
         }
-        else if (state.Segments.Count is >= 2 and <= BpmFormatter.MaxDisplaySegments)
+        else if (state.Segments.Count >= 2)
         {
             var gradualCount = state.Segments.Count(s => s.IsGradual);
-            parts.Add(gradualCount > 0
-                ? $"共 {state.Segments.Count} 个速度段落（含 {gradualCount} 段渐变）"
-                : $"共 {state.Segments.Count} 个速度段落");
+            var octaveLabel = BpmFormatter.FormatOctaveVariantSummary(
+                state.Segments.Count(s => s.IsHalfTime),
+                state.Segments.Count(s => s.IsDoubleTime));
+            var effectiveCount = state.DetectedSegmentCount > 0
+                ? state.DetectedSegmentCount
+                : state.Segments.Count;
+
+            if (!state.IsVariableTempoSuspected && octaveLabel.Length > 0)
+            {
+                parts.Add($"恒速（含 {octaveLabel}）");
+            }
+            else
+            {
+                var notes = new List<string>(2);
+                if (gradualCount > 0)
+                {
+                    notes.Add($"含 {gradualCount} 段渐变");
+                }
+
+                if (octaveLabel.Length > 0)
+                {
+                    notes.Add($"另含 {octaveLabel}");
+                }
+
+                parts.Add(notes.Count > 0
+                    ? $"共 {effectiveCount} 个速度段落（{string.Join("，", notes)}）"
+                    : $"共 {effectiveCount} 个速度段落");
+            }
         }
         else if (state.IsVariableTempoSuspected)
         {
@@ -950,7 +975,7 @@ public partial class MainWindow
         }
 
         var segments = state.Segments;
-        if (segments.Count is >= 2 and <= BpmFormatter.MaxDisplaySegments)
+        if (segments.Count >= 2)
         {
             BpmSegmentsCard.Visibility = Visibility.Visible;
             BpmSegmentsVisualPanel.Visibility = Visibility.Visible;
@@ -965,9 +990,34 @@ public partial class MainWindow
             }
 
             var gradualCount = segments.Count(s => s.IsGradual);
-            BpmSegmentsHeaderText.Text = gradualCount > 0
-                ? $"段落速度分布（共 {segments.Count} 段 · 含 {gradualCount} 段渐变，整段计一次变速）"
-                : $"段落速度分布（共 {segments.Count} 段）";
+            var octaveLabel = BpmFormatter.FormatOctaveVariantSummary(
+                segments.Count(s => s.IsHalfTime),
+                segments.Count(s => s.IsDoubleTime));
+            var effectiveCount = state.DetectedSegmentCount > 0
+                ? state.DetectedSegmentCount
+                : segments.Count;
+            if (!state.IsVariableTempoSuspected && octaveLabel.Length > 0)
+            {
+                BpmSegmentsHeaderText.Text = $"段落速度分布（恒速 · 含 {octaveLabel}）";
+            }
+            else if (gradualCount > 0 && octaveLabel.Length > 0)
+            {
+                BpmSegmentsHeaderText.Text =
+                    $"段落速度分布（共 {effectiveCount} 段 · 含 {gradualCount} 段渐变，另含 {octaveLabel}）";
+            }
+            else if (gradualCount > 0)
+            {
+                BpmSegmentsHeaderText.Text =
+                    $"段落速度分布（共 {effectiveCount} 段 · 含 {gradualCount} 段渐变，整段计一次变速）";
+            }
+            else if (octaveLabel.Length > 0)
+            {
+                BpmSegmentsHeaderText.Text = $"段落速度分布（共 {effectiveCount} 段 · 另含 {octaveLabel}）";
+            }
+            else
+            {
+                BpmSegmentsHeaderText.Text = $"段落速度分布（共 {effectiveCount} 段）";
+            }
             BpmSegmentsEndTickText.Text = BpmFormatter.FormatTimestamp(totalDuration);
 
             // 为相近速度段落（±3% 内，如 A-B-A 曲式）复用同一主题色，让时间轴结构一目了然
@@ -1080,6 +1130,11 @@ public partial class MainWindow
             var rangeText = BpmFormatter.FormatTimeRange(seg.StartSeconds, seg.EndSeconds);
             var pctText = $"{Math.Round(ratio * 100):0}%";
             var gradualMark = seg.IsGradual ? "（渐变）" : string.Empty;
+            var octaveMark = seg.IsHalfTime
+                ? " · 半速（计入主BPM）"
+                : seg.IsDoubleTime
+                    ? " · 倍速（计入主BPM）"
+                    : string.Empty;
 
             BpmSegmentsBarGrid.ColumnDefinitions.Add(new ColumnDefinition
             {
@@ -1096,7 +1151,7 @@ public partial class MainWindow
                 Cursor = Cursors.Hand,
                 FocusVisualStyle = null,
                 Tag = seg.StartSeconds,
-                ToolTip = $"{rangeText}（占比 {pctText}）\n{bpmText} BPM{gradualMark}{(seg.IsPrimary ? " · 主段落" : string.Empty)}\n点击跳转到此处试听",
+                ToolTip = $"{rangeText}（占比 {pctText}）\n{bpmText} BPM{gradualMark}{octaveMark}{(seg.IsPrimary ? " · 主段落" : string.Empty)}\n点击跳转到此处试听",
                 Template = CreateSegmentBarBlockTemplate()
             };
 
@@ -1240,7 +1295,28 @@ public partial class MainWindow
                     }
                 });
             }
-            else
+            else if (seg.IsHalfTime || seg.IsDoubleTime)
+            {
+                var label = seg.IsHalfTime ? "半速" : "倍速";
+                valuePanel.Children.Add(new Border
+                {
+                    Background = panelBgBrush,
+                    BorderBrush = borderBrush,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(3),
+                    Padding = new Thickness(4, 0, 4, 0),
+                    Margin = new Thickness(5, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = $"主 BPM 的规则{label}段落，计入主速度，不计入整体变速判断与变速段落计数",
+                    Child = new TextBlock
+                    {
+                        Text = label,
+                        FontSize = 9.5,
+                        Foreground = secondaryTextBrush
+                    }
+                });
+            }
+            else if (!seg.IsGradual)
             {
                 var relation = BpmFormatter.FormatRelativeTempoRelation(seg.Bpm, primaryBpm);
                 if (relation.Length > 0)

@@ -376,6 +376,250 @@ public sealed class BpmCoreTests
     }
 
     [Fact]
+    public void TempoSegmentAnalyzer_RegularHalfTimeCountsAsPartOfMainBpm_NotVariableTempo()
+    {
+        // 140 BPM -> 70 BPM (规则半速) -> 140 BPM：
+        // 整体不视作变速（DetectedSegmentCount = 1），但明细保留 3 段并标记中间为半速段落
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 40.0, 140.0),
+            (40.4, 70.0, 70.0),
+            (70.4, 115.0, 140.0)
+        ], totalSeconds: 115.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.False(est.IsVariableTempoSuspected);
+        Assert.False(est.TooManyTempoChanges);
+        Assert.Equal(1, est.DetectedSegmentCount);
+        Assert.InRange(Math.Abs(est.Bpm - 140.0), 0.0, 0.5);
+        Assert.True(est.Confidence >= 0.85);
+        Assert.Equal(3, est.Segments.Count);
+        Assert.False(est.Segments[0].IsHalfTime);
+        Assert.True(est.Segments[1].IsHalfTime);
+        Assert.False(est.Segments[2].IsHalfTime);
+        Assert.True(est.Segments[2].IsPrimary);
+        Assert.InRange(Math.Abs(est.Segments[1].Bpm - 70.0), 0.0, 0.6);
+        Assert.Contains("半速", est.Note);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_HalfTimeMixedWithRealTempoChange_ExcludesHalfTimeFromCount()
+    {
+        // 140 -> 70(半速) -> 140 -> 165：
+        // 前三段同属主 BPM 140 家族，合计仅计为 1 段；加上 165 实际变速，共 2 段变速（非 4 段）
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 35.0, 140.0),
+            (35.4, 65.0, 70.0),
+            (65.4, 100.0, 140.0),
+            (100.4, 135.0, 165.0)
+        ], totalSeconds: 135.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.True(est.IsVariableTempoSuspected);
+        Assert.False(est.TooManyTempoChanges);
+        Assert.Equal(2, est.DetectedSegmentCount);
+        Assert.Equal(4, est.Segments.Count);
+        Assert.Equal(1, est.Segments.Count(s => s.IsHalfTime));
+        Assert.True(est.Segments[1].IsHalfTime);
+        Assert.InRange(Math.Abs(est.Segments[3].Bpm - 165.0), 0.0, 0.6);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_HalfTimeReturnAfterRealTempoChange_MergesAdjacentMainAndHalfTime()
+    {
+        // 140 -> 165 -> 70(半速) -> 140：
+        // 70 与紧随的 140 同属主 BPM 家族，合为返回主速的 1 段 → 总有效变速段数为 3（非 4）
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 35.0, 140.0),
+            (35.4, 65.0, 165.0),
+            (65.4, 95.0, 70.0),
+            (95.4, 130.0, 140.0)
+        ], totalSeconds: 130.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.True(est.IsVariableTempoSuspected);
+        Assert.False(est.TooManyTempoChanges);
+        Assert.Equal(3, est.DetectedSegmentCount);
+        Assert.Equal(4, est.Segments.Count);
+        Assert.True(est.Segments[2].IsHalfTime);
+        Assert.False(est.Segments[1].IsHalfTime);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_FrequentHalfTimeAlternations_DoNotTriggerTooManyTempoChanges()
+    {
+        // 12 段物理切换（140 ↔ 70 交替），超过 MaxDisplaySegments=10，但全部属于 140 主速及其规则半速
+        var sections = new List<(double, double, double)>();
+        for (var i = 0; i < 12; i++)
+        {
+            var bpm = i % 2 == 0 ? 140.0 : 70.0;
+            sections.Add((i * 12.0 + 0.3, (i + 1) * 12.0 - 0.1, bpm));
+        }
+
+        var logits = SynthesizeMultiTempoLogits(sections, totalSeconds: 144.5);
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.False(est.IsVariableTempoSuspected);
+        Assert.False(est.TooManyTempoChanges);
+        Assert.Equal(1, est.DetectedSegmentCount);
+        Assert.Equal(12, est.Segments.Count);
+        Assert.Equal(6, est.Segments.Count(s => s.IsHalfTime));
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_HalfTimeVersesAndFullTimeChoruses_RecognizesFullTimeAsMain()
+    {
+        // 流行曲常见结构：70 BPM 半速主歌（45s×2 = 90s，105 拍）与 140 BPM 副歌（35s×2 = 70s，163 拍）交替
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 45.0, 70.0),
+            (45.4, 80.0, 140.0),
+            (80.4, 125.0, 70.0),
+            (125.4, 160.0, 140.0)
+        ], totalSeconds: 160.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.InRange(Math.Abs(est.Bpm - 140.0), 0.0, 0.5);
+        Assert.False(est.IsVariableTempoSuspected);
+        Assert.Equal(1, est.DetectedSegmentCount);
+        Assert.Equal(4, est.Segments.Count);
+        Assert.True(est.Segments[0].IsHalfTime);
+        Assert.False(est.Segments[1].IsHalfTime);
+        Assert.True(est.Segments[2].IsHalfTime);
+        Assert.False(est.Segments[3].IsHalfTime);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_DoubleTimeInSlowBallad_CountsAsPartOfMainBpmWhenDominantExceedsDoubleDuration()
+    {
+        // 慢速 70 BPM（120s）中间出现短促 140 BPM 倍速段（18s）：
+        // 120s 超过 18s 一倍以上（> 2×），主 BPM 仍取 70，140 标为规则倍速，不计入变速
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 70.0, 70.0),
+            (70.4, 88.0, 140.0),
+            (88.4, 138.0, 70.0)
+        ], totalSeconds: 138.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.InRange(Math.Abs(est.Bpm - 70.0), 0.0, 0.5);
+        Assert.False(est.IsVariableTempoSuspected);
+        Assert.Equal(1, est.DetectedSegmentCount);
+        Assert.Equal(3, est.Segments.Count);
+        Assert.True(est.Segments[1].IsDoubleTime);
+        Assert.False(est.Segments[1].IsHalfTime);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_OctavePairWithinDoubleDuration_Prefers100To200RangeForMainBpm()
+    {
+        // 日系流行常见场景：93 BPM 总时长 90s（27+40+23）与 186 BPM 总时长 50s（25+25）交替；
+        // 90s 未超过 50s 一倍以上（90 <= 2×50），且 186 落在 100–200 BPM 区间 → 主 BPM 应选 186，93 标为半速
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 27.0, 93.0),
+            (27.4, 52.0, 186.0),
+            (52.4, 92.0, 93.0),
+            (92.4, 117.0, 186.0),
+            (117.4, 140.0, 93.0)
+        ], totalSeconds: 140.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.InRange(Math.Abs(est.Bpm - 186.0), 0.0, 0.8);
+        Assert.False(est.IsVariableTempoSuspected);
+        Assert.False(est.TooManyTempoChanges);
+        Assert.Equal(1, est.DetectedSegmentCount);
+        Assert.Equal(5, est.Segments.Count);
+        Assert.Equal(3, est.Segments.Count(s => s.IsHalfTime));
+        Assert.Equal(0, est.Segments.Count(s => s.IsDoubleTime));
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_HighTempoOver200WithHalfIn100To200_Prefers100To200WithinDoubleDuration()
+    {
+        // 220 BPM（70s）与 110 BPM（50s）：70 <= 2×50 且 110 ∈ [100, 200] → 主 BPM 优先取 110，220 标为倍速
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 35.0, 220.0),
+            (35.4, 85.0, 110.0),
+            (85.4, 120.0, 220.0)
+        ], totalSeconds: 120.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.InRange(Math.Abs(est.Bpm - 110.0), 0.0, 0.6);
+        Assert.False(est.IsVariableTempoSuspected);
+        Assert.Equal(1, est.DetectedSegmentCount);
+        Assert.Equal(3, est.Segments.Count);
+        Assert.True(est.Segments[1].IsPrimary);
+        Assert.True(est.Segments[0].IsDoubleTime);
+        Assert.True(est.Segments[2].IsDoubleTime);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_DoubleTimeMixedWithRealTempoChange_ExcludesDoubleTimeFromCount()
+    {
+        // 70 (60s) -> 140 (20s, 倍速) -> 70 (50s) -> 105 (35s, 真实变速)：
+        // 前三段归属 70 主 BPM 家族（110s > 2×20s），计为 1 段；加 105 共 2 段变速
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 60.0, 70.0),
+            (60.4, 80.0, 140.0),
+            (80.4, 130.0, 70.0),
+            (130.4, 165.0, 105.0)
+        ], totalSeconds: 165.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.InRange(Math.Abs(est.Bpm - 70.0), 0.0, 0.5);
+        Assert.True(est.IsVariableTempoSuspected);
+        Assert.Equal(2, est.DetectedSegmentCount);
+        Assert.Equal(4, est.Segments.Count);
+        Assert.True(est.Segments[1].IsDoubleTime);
+        Assert.False(est.Segments[3].IsDoubleTime);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_IrregularSlowSegmentOutsideHalfTimeTolerance_RemainsVariableTempo()
+    {
+        // 140 -> 62 (翻倍 124，与 140 相差 > 11%) -> 140：非规则半速，必须仍判定为 3 段变速
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 35.0, 140.0),
+            (35.4, 65.0, 62.0),
+            (65.4, 100.0, 140.0)
+        ], totalSeconds: 100.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.True(est.IsVariableTempoSuspected);
+        Assert.Equal(3, est.DetectedSegmentCount);
+        Assert.Equal(3, est.Segments.Count);
+        Assert.DoesNotContain(est.Segments, s => s.IsHalfTime);
+    }
+
+    [Fact]
+    public void TempoSegmentAnalyzer_HalfTimeIncludedInMainFamily_AlignsGlobalBpmWithDominantFamily()
+    {
+        // 140 BPM (35s, 82 拍) + 70 BPM 规则半速 (35s, 41 拍) 合计 70s，超过 115 BPM (45s, 86 拍)；
+        // 规则半速归入 140 主速家族后，主 BPM 应对齐为 140，且总有效变速段数为 2（[140+70] -> 115）
+        var logits = SynthesizeMultiTempoLogits([
+            (0.4, 35.0, 140.0),
+            (35.4, 70.0, 70.0),
+            (70.4, 115.0, 115.0)
+        ], totalSeconds: 115.5);
+
+        var est = BeatThisPostProcessor.EstimateGlobalBpm(logits);
+        Assert.True(est.IsReliable);
+        Assert.InRange(Math.Abs(est.Bpm - 140.0), 0.0, 0.5);
+        Assert.True(est.IsVariableTempoSuspected);
+        Assert.Equal(2, est.DetectedSegmentCount);
+        Assert.Equal(3, est.Segments.Count);
+        Assert.True(est.Segments[0].IsPrimary);
+        Assert.True(est.Segments[1].IsHalfTime);
+        Assert.False(est.Segments[2].IsHalfTime);
+    }
+
+    [Fact]
     public void BpmFormatter_TimeRangeAndRelativeRelation_FormatCleanly()
     {
         Assert.Equal("00:00 – 00:48", BpmFormatter.FormatTimeRange(0, 48));
@@ -385,6 +629,19 @@ public sealed class BpmCoreTests
         Assert.Equal("倍速", BpmFormatter.FormatRelativeTempoRelation(140.0, 70.0));
         Assert.Equal("半速", BpmFormatter.FormatRelativeTempoRelation(64.0, 128.0));
         Assert.Equal(string.Empty, BpmFormatter.FormatRelativeTempoRelation(110.0, 128.0));
+        Assert.True(BpmFormatter.IsRegularHalfTime(70.0, 140.0));
+        Assert.True(BpmFormatter.IsRegularHalfTime(68.5, 140.0));
+        Assert.False(BpmFormatter.IsRegularHalfTime(64.0, 140.0));
+        Assert.False(BpmFormatter.IsRegularHalfTime(75.0, 140.0));
+        Assert.False(BpmFormatter.IsRegularHalfTime(140.0, 70.0));
+        Assert.True(BpmFormatter.IsRegularDoubleTime(140.0, 70.0));
+        Assert.True(BpmFormatter.IsRegularDoubleTime(186.6, 93.1));
+        Assert.False(BpmFormatter.IsRegularDoubleTime(128.0, 70.0));
+        Assert.True(BpmFormatter.IsInPreferredMainBpmRange(100.0));
+        Assert.True(BpmFormatter.IsInPreferredMainBpmRange(186.0));
+        Assert.True(BpmFormatter.IsInPreferredMainBpmRange(200.0));
+        Assert.False(BpmFormatter.IsInPreferredMainBpmRange(93.1));
+        Assert.False(BpmFormatter.IsInPreferredMainBpmRange(210.0));
 
         // 渐变段落展示起止范围，恒速段落展示单值
         Assert.Equal("120.0 → 140.0", BpmFormatter.FormatSegmentBpm(
@@ -527,6 +784,32 @@ public sealed class BpmCoreTests
         Assert.Equal(126.5, r6.DisplayState.EffectiveBpm);
         Assert.True(r6.DisplayState.DurationChangedWarning);
         Assert.Null(r6.DisplayState.MeasuredBpm);
+
+        // 7. Constant tempo with regular half-time detail rows (DetectedSegmentCount = 1, IsVariableTempo = false)
+        //    must keep detail segments for popup display without marking variable tempo
+        var halfTimeCache = new BpmCacheEntry
+        {
+            Path = "demo-halftime.flac",
+            FileSize = 2000,
+            ModifiedAtUtc = t0,
+            DurationMs = 150_000,
+            MeasuredBpm = 140.0,
+            Confidence = 0.94,
+            IsVariableTempo = false,
+            DetectedSegmentCount = 1,
+            Segments =
+            [
+                new(0, 45, 140.0, 0.96, IsPrimary: false),
+                new(45, 80, 70.0, 0.93, IsPrimary: false) { IsHalfTime = true },
+                new(80, 150, 140.0, 0.97, IsPrimary: true)
+            ]
+        };
+        var r7 = BpmResolver.Resolve(fileTagBpm: null, halfTimeCache, 2000, t0, 150_000);
+        Assert.False(r7.DisplayState.IsVariableTempoSuspected);
+        Assert.False(r7.DisplayState.TooManyTempoChanges);
+        Assert.Equal(1, r7.DisplayState.DetectedSegmentCount);
+        Assert.Equal(3, r7.DisplayState.Segments.Count);
+        Assert.True(r7.DisplayState.Segments[1].IsHalfTime);
     }
 
     // =====================================================================

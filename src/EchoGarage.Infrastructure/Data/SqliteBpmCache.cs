@@ -47,7 +47,8 @@ public sealed class SqliteBpmCache : IBpmCache
         var candidatesJson = entry.Candidates.Count > 0
             ? JsonSerializer.Serialize(entry.Candidates, JsonDefaults.Options)
             : null;
-        var segmentsJson = entry.Segments.Count is >= 2 and <= BpmFormatter.MaxDisplaySegments
+        var segmentsJson = entry.DetectedSegmentCount <= BpmFormatter.MaxDisplaySegments &&
+                           entry.Segments.Count is >= 2 and <= BpmFormatter.MaxDisplayDetailSegments
             ? JsonSerializer.Serialize(entry.Segments, JsonDefaults.Options)
             : null;
         var updatedAt = entry.UpdatedAtUtc == default ? DateTime.UtcNow : entry.UpdatedAtUtc;

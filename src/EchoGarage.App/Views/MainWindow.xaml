@@ -1385,10 +1385,15 @@
                                                             <StackPanel>
                                                                 <StackPanel x:Name="BpmSegmentsVisualPanel" Visibility="Collapsed">
                                                                     <Grid Margin="0,0,0,6">
-                                                                        <TextBlock x:Name="BpmSegmentsHeaderText" FontSize="11.5"
-                                                                                   FontWeight="SemiBold"
+                                                                        <Grid.ColumnDefinitions>
+                                                                            <ColumnDefinition Width="*" />
+                                                                            <ColumnDefinition Width="Auto" />
+                                                                        </Grid.ColumnDefinitions>
+                                                                        <TextBlock x:Name="BpmSegmentsHeaderText" Grid.Column="0" FontSize="11.5"
+                                                                                   FontWeight="SemiBold" TextWrapping="Wrap"
                                                                                    Foreground="{DynamicResource TextPrimaryBrush}" />
-                                                                        <TextBlock x:Name="BpmSegmentsHintText" FontSize="10"
+                                                                        <TextBlock x:Name="BpmSegmentsHintText" Grid.Column="1" FontSize="10"
+                                                                                   Margin="8,0,0,0"
                                                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                                                    HorizontalAlignment="Right" VerticalAlignment="Center"
                                                                                    Text="点击条块可跳转试听" />

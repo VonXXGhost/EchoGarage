@@ -27,9 +27,10 @@ public enum BpmModelKind
 public sealed record BpmCandidate(double Bpm, double Score);
 
 /// <summary>
-/// 变速曲目的单个稳定速度段落（按时间顺序排列，用于进度条比例可视化与明细列表）。
+/// 速度段落明细（按时间顺序排列，用于进度条比例可视化与明细列表）。
 /// 渐变段落（渐快 / 渐慢）整段只计为一次变速，并通过 <see cref="StartBpm"/> / <see cref="EndBpm"/>
-/// 记录段首与段尾实测速度。
+/// 记录段首与段尾实测速度；主 BPM 的规则半速段落标记 <see cref="IsHalfTime"/>，
+/// 计入主 BPM 且不计入整体变速判断与变速段落计数，但保留在明细中提示用户。
 /// </summary>
 public sealed record BpmSegment(
     double StartSeconds,
@@ -43,6 +44,16 @@ public sealed record BpmSegment(
 
     /// <summary>渐变段落在段尾的实测 BPM；恒速段落为 <c>null</c>（与 <see cref="StartBpm"/> 同时有值）。</summary>
     public double? EndBpm { get; init; }
+
+    /// <summary>是否为主 BPM 的规则半速段落（归属主 BPM，不计入变速判断与变速段落计数）。</summary>
+    public bool IsHalfTime { get; init; }
+
+    /// <summary>是否为主 BPM 的规则倍速段落（归属主 BPM，不计入变速判断与变速段落计数）。</summary>
+    public bool IsDoubleTime { get; init; }
+
+    /// <summary>是否为主 BPM 的规则半速或倍速段落（均归属主 BPM 家族，不计入整体变速判断与变速段落计数）。</summary>
+    [JsonIgnore]
+    public bool IsOctaveVariant => IsHalfTime || IsDoubleTime;
 
     /// <summary>是否为渐变段落：段内速度连续单调变化（而非恒定），故以起止范围展示。</summary>
     [JsonIgnore]
@@ -65,13 +76,13 @@ public sealed record BpmAnalysisResult(
     bool IsReliable = true,
     string? Note = null)
 {
-    /// <summary>检出的稳定速度段落（仅 2–10 段时填充；单段恒速或超过 10 段时为空）。</summary>
+    /// <summary>检出的稳定速度段落明细（含规则半速提示段；纯单段恒速或有效变速段超过 10 段时为空）。</summary>
     public IReadOnlyList<BpmSegment> Segments { get; init; } = [];
 
-    /// <summary>算法检出的速度段落总数（0 表示旧缓存未计算，1 表示恒速，&gt;10 表示变速过多）。</summary>
+    /// <summary>算法检出的有效速度段落数（规则半速计入主 BPM 不另计数；0=旧缓存未计算，1=恒速，2..10=有效变速分段，&gt;10=变速过多）。</summary>
     public int DetectedSegmentCount { get; init; }
 
-    /// <summary>是否因段落数量超过展示上限（&gt; 10 段）或连续自由拍而隐藏段落明细。</summary>
+    /// <summary>是否因有效变速段落数量超过展示上限（&gt; 10 段）或连续自由拍而隐藏段落明细。</summary>
     public bool TooManyTempoChanges { get; init; }
 }
 
@@ -112,13 +123,13 @@ public sealed record BpmDisplayState(
     string? AnalyzerId,
     string? ExecutionProvider = null)
 {
-    /// <summary>变速曲目的分段明细（仅 2–10 段时有值；超过 10 段时置空并标记 <see cref="TooManyTempoChanges"/>）。</summary>
+    /// <summary>速度段落明细（含规则半速提示段；纯单段恒速或有效变速段超过 10 段时置空）。</summary>
     public IReadOnlyList<BpmSegment> Segments { get; init; } = [];
 
-    /// <summary>算法检出的速度段落数（0=未分析/旧缓存，1=恒速，2..10=有效分段，&gt;10=变速过多）。</summary>
+    /// <summary>算法检出的有效速度段落数（规则半速计入主 BPM 不另计数；0=未分析/旧缓存，1=恒速，2..10=有效变速分段，&gt;10=变速过多）。</summary>
     public int DetectedSegmentCount { get; init; }
 
-    /// <summary>段落数超过展示上限（&gt; 10）时为 true，前端展示提示并隐藏段落明细。</summary>
+    /// <summary>有效变速段落数超过展示上限（&gt; 10）时为 true，前端展示提示并隐藏段落明细。</summary>
     public bool TooManyTempoChanges { get; init; }
 
     public static BpmDisplayState Empty { get; } = new(

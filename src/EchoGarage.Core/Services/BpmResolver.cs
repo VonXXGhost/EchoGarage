@@ -70,7 +70,7 @@ public static class BpmResolver
         var tooManyTempoChanges = !durationChanged && detectedSegmentCount > BpmFormatter.MaxDisplaySegments;
         IReadOnlyList<BpmSegment> segments = durationChanged || tooManyTempoChanges ||
                                              cache.Segments.Count < 2 ||
-                                             cache.Segments.Count > BpmFormatter.MaxDisplaySegments
+                                             cache.Segments.Count > BpmFormatter.MaxDisplayDetailSegments
             ? []
             : cache.Segments;
 

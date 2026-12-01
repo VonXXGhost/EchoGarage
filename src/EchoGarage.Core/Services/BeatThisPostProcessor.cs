@@ -78,25 +78,77 @@ public static class BeatThisPostProcessor
 
         var (estimatedBpm, inlierRatio, iqr, density, bestDensity) = EstimateFromIoisDetailed(validIois);
         var meanStrength = peakStrengths.Count > 0 ? peakStrengths.Average() : 0.0;
-        var confidence = Math.Clamp(0.65 * inlierRatio + 0.35 * meanStrength, 0.0, 1.0);
 
-        // 分段变速分析：基于时间轴拍点时间戳识别 2–10 个稳定段落，长渐变段整段计一次变速，超过 10 段时自动隐藏明细并提示
+        // 分段变速分析：基于时间轴拍点时间戳识别 2–10 个有效速度段落（主 BPM 规则半速计入主速不计变速；
+        // 长渐变段整段计一次变速；超过 10 个有效段落时自动隐藏明细并提示）
         var totalDurationSec = beatLogits.Length / FramesPerSecond;
         var segmentation = TempoSegmentAnalyzer.Analyze(peaks, totalDurationSec, iqr, inlierRatio);
         var isVariable = segmentation.IsVariableTempo;
 
-        var candidates = BuildCandidates(estimatedBpm, density, bestDensity);
+        var halfTimeCount = segmentation.Segments.Count(s => s.IsHalfTime);
+        var doubleTimeCount = segmentation.Segments.Count(s => s.IsDoubleTime);
+        var octaveVariantCount = halfTimeCount + doubleTimeCount;
+        var finalBpm = estimatedBpm;
+        var effectiveInlierRatio = inlierRatio;
+
+        if (octaveVariantCount > 0)
+        {
+            // 若规则半速/倍速归入主 BPM 家族（含 100–200 BPM 主速优选）后，主段落速度与原始全局 KDE 峰值不同，
+            // 以主段落代表 BPM 作为整体主 BPM，确保主速展示与「主 / 半速 / 倍速」明细一致。
+            if (segmentation.PrimaryBpm is { } primaryBpm &&
+                BpmFormatter.IsValid(primaryBpm) &&
+                !BpmFormatter.AreTemposSimilar(estimatedBpm, primaryBpm))
+            {
+                finalBpm = primaryBpm;
+            }
+
+            // 规则半速/倍速拍点同样踩在主 BPM 节拍网格上，计算置信度时一并计入有效内点。
+            var tolerance = Math.Max(2.5, 0.03 * finalBpm);
+            var combinedInliers = 0;
+            for (var i = 0; i < validIois.Count; i++)
+            {
+                var instBpm = 60.0 / validIois[i];
+                if (Math.Abs(instBpm - finalBpm) <= tolerance ||
+                    BpmFormatter.IsRegularHalfTime(instBpm, finalBpm) ||
+                    BpmFormatter.IsRegularDoubleTime(instBpm, finalBpm))
+                {
+                    combinedInliers++;
+                }
+            }
+
+            effectiveInlierRatio = (double)combinedInliers / validIois.Count;
+        }
+
+        var confidence = Math.Clamp(0.65 * effectiveInlierRatio + 0.35 * meanStrength, 0.0, 1.0);
+        var candidates = BuildCandidates(finalBpm, density, bestDensity);
         string? note = null;
         if (segmentation.TooManyTempoChanges)
         {
             note = $"检测到曲目变速过于频繁（超过 {BpmFormatter.MaxDisplaySegments} 个段落），已隐藏分段明细，仅显示主段落速度。";
         }
-        else if (segmentation.Segments.Count >= 2)
+        else if (isVariable && segmentation.Segments.Count >= 2 && segmentation.DetectedSegmentCount >= 2)
         {
             var gradualCount = segmentation.Segments.Count(s => s.IsGradual);
-            note = gradualCount > 0
-                ? $"检测到 {segmentation.Segments.Count} 个速度段落（含 {gradualCount} 段渐变，整段计一次变速），显示为主段落速度。"
-                : $"检测到 {segmentation.Segments.Count} 个速度段落，显示为主段落速度。";
+            var details = new List<string>(2);
+            if (gradualCount > 0)
+            {
+                details.Add($"含 {gradualCount} 段渐变，整段计一次变速");
+            }
+
+            var octaveLabel = FormatOctaveVariantSummary(halfTimeCount, doubleTimeCount);
+            if (octaveLabel.Length > 0)
+            {
+                details.Add($"另含 {octaveLabel}，已计入主速度");
+            }
+
+            note = details.Count > 0
+                ? $"检测到 {segmentation.DetectedSegmentCount} 个速度段落（{string.Join("；", details)}），显示为主段落速度。"
+                : $"检测到 {segmentation.DetectedSegmentCount} 个速度段落，显示为主段落速度。";
+        }
+        else if (!isVariable && octaveVariantCount > 0)
+        {
+            var octaveLabel = FormatOctaveVariantSummary(halfTimeCount, doubleTimeCount);
+            note = $"检测到 {octaveLabel}，已计入主 BPM（不视作变速）。";
         }
         else if (isVariable)
         {
@@ -104,7 +156,7 @@ public static class BeatThisPostProcessor
         }
 
         return new Estimation(
-            estimatedBpm,
+            finalBpm,
             Math.Round(confidence, 3),
             candidates,
             isVariable,
@@ -342,6 +394,15 @@ public static class BeatThisPostProcessor
         var hi = (int)Math.Ceiling(idx);
         return lo == hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
     }
+
+    private static string FormatOctaveVariantSummary(int halfTimeCount, int doubleTimeCount) =>
+        (halfTimeCount, doubleTimeCount) switch
+        {
+            (> 0, > 0) => $"{halfTimeCount} 段半速、{doubleTimeCount} 段倍速",
+            (> 0, 0) => $"{halfTimeCount} 段半速",
+            (0, > 0) => $"{doubleTimeCount} 段倍速",
+            _ => string.Empty
+        };
 
     private static Estimation Unreliable(string note) =>
         new(0, 0, [], false, IsReliable: false, Note: note, PeakCount: 0);

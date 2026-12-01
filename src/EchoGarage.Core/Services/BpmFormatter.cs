@@ -9,8 +9,11 @@ public static class BpmFormatter
     public const double MinBpm = 20.0;
     public const double MaxBpm = 300.0;
 
-    /// <summary>变速曲目分段展示的最大段落数（10 段）；超过此数量时隐藏分段明细并提示变速过多。</summary>
+    /// <summary>变速曲目分段展示的最大有效变速段落数（10 段）；超过此数量时隐藏分段明细并提示变速过多。</summary>
     public const int MaxDisplaySegments = 10;
+
+    /// <summary>段落明细列表（含不计入变速的规则半速提示段）允许持久化与渲染的最大物理条目数。</summary>
+    public const int MaxDisplayDetailSegments = 30;
 
     public const string Small0FileName = "beat_this_small0.onnx";
     public const string Final0FileName = "beat_this_final0.onnx";
@@ -201,7 +204,53 @@ public static class BpmFormatter
     public static string FormatTimeRange(double startSeconds, double endSeconds) =>
         $"{FormatTimestamp(startSeconds)} – {FormatTimestamp(Math.Max(startSeconds, endSeconds))}";
 
-    /// <summary>判断该段落与主段落是否存在明显的半速 / 倍速关系（误差 ±5% 内）。</summary>
+    /// <summary>判断两个速度是否可视作同一恒定速度（绝对差 &lt; 3.0 BPM 或相对差 &lt; 3%）。</summary>
+    public static bool AreTemposSimilar(double bpmA, double bpmB)
+    {
+        if (!IsValid(bpmA) || !IsValid(bpmB))
+        {
+            return false;
+        }
+
+        var absDiff = Math.Abs(bpmA - bpmB);
+        var minBpm = Math.Min(bpmA, bpmB);
+        return absDiff < 3.0 || (minBpm > 0 && absDiff / minBpm < 0.03);
+    }
+
+    /// <summary>流行音乐常见主 BPM 优先区间下限（100 BPM）。</summary>
+    public const double PreferredMainBpmMin = 100.0;
+
+    /// <summary>流行音乐常见主 BPM 优先区间上限（200 BPM）。</summary>
+    public const double PreferredMainBpmMax = 200.0;
+
+    /// <summary>判断某 BPM 是否落在常见流行主速优选区间（100–200 BPM，含边界）。</summary>
+    public static bool IsInPreferredMainBpmRange(double bpm) =>
+        IsValid(bpm) && bpm >= PreferredMainBpmMin && bpm <= PreferredMainBpmMax;
+
+    /// <summary>
+    /// 判断某段落 BPM 是否为参考主 BPM 的规则半速（翻倍后与主 BPM 相差 &lt; 3.0 BPM 或 &lt; 3%，
+    /// 与同速合并容差保持一致）。
+    /// </summary>
+    public static bool IsRegularHalfTime(double segmentBpm, double primaryBpm)
+    {
+        if (!IsValid(segmentBpm) || !IsValid(primaryBpm))
+        {
+            return false;
+        }
+
+        var doubled = segmentBpm * 2.0;
+        var absDiff = Math.Abs(doubled - primaryBpm);
+        var minBpm = Math.Min(doubled, primaryBpm);
+        return absDiff < 3.0 || (minBpm > 0 && absDiff / minBpm < 0.03);
+    }
+
+    /// <summary>
+    /// 判断某段落 BPM 是否为参考主 BPM 的规则倍速（折半后与主 BPM 在同速容差内，与 <see cref="IsRegularHalfTime"/> 严格对称）。
+    /// </summary>
+    public static bool IsRegularDoubleTime(double segmentBpm, double primaryBpm) =>
+        IsRegularHalfTime(primaryBpm, segmentBpm);
+
+    /// <summary>判断该段落与主段落是否存在明显的半速 / 倍速关系。</summary>
     public static string FormatRelativeTempoRelation(double segmentBpm, double primaryBpm)
     {
         if (!IsValid(segmentBpm) || !IsValid(primaryBpm))
@@ -209,17 +258,26 @@ public static class BpmFormatter
             return string.Empty;
         }
 
-        var ratio = segmentBpm / primaryBpm;
-        if (Math.Abs(ratio - 2.0) <= 0.08)
-        {
-            return "倍速";
-        }
-
-        if (Math.Abs(ratio - 0.5) <= 0.04)
+        if (IsRegularHalfTime(segmentBpm, primaryBpm))
         {
             return "半速";
         }
 
+        if (IsRegularDoubleTime(segmentBpm, primaryBpm))
+        {
+            return "倍速";
+        }
+
         return string.Empty;
     }
+
+    /// <summary>汇总规则半速 / 倍速段数文案（如 <c>"1 段半速"</c>、<c>"2 段倍速"</c> 或 <c>"1 段半速、1 段倍速"</c>）。</summary>
+    public static string FormatOctaveVariantSummary(int halfTimeCount, int doubleTimeCount) =>
+        (halfTimeCount, doubleTimeCount) switch
+        {
+            (> 0, > 0) => $"{halfTimeCount} 段半速、{doubleTimeCount} 段倍速",
+            (> 0, 0) => $"{halfTimeCount} 段半速",
+            (0, > 0) => $"{doubleTimeCount} 段倍速",
+            _ => string.Empty
+        };
 }

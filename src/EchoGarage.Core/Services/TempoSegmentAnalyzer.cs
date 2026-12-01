@@ -9,7 +9,10 @@ namespace EchoGarage.Core.Services;
 /// <item>利用带自适应惩罚项的前缀和精确动态规划（分段常数拟合）检出真正速度跃变点（耗时 &lt; 1 ms）；</item>
 /// <item>对每段原始拍间隔复用 KDE + 10% 截尾均值精算精确 BPM，合并过短过渡段与相近速度段（消除间奏伪变速）；</item>
 /// <item>把同一方向、边界连续的长渐快 / 渐慢（渐变段落）聚合为一段，整段只计一次变速；</item>
-/// <item>当检出段落数 &gt; <see cref="BpmFormatter.MaxDisplaySegments"/>（10）时，返回空明细并标记 <c>TooManyTempoChanges</c>。</item>
+/// <item>识别主 BPM 的规则半速 / 倍速段落（2× 或 0.5× 容差内且非渐变），将其归入主 BPM 家族：
+/// 当家族内较长速度的时长未超过半速/倍速段落时长一倍以上（≤ 2×）时，主 BPM 优先取 100–200 BPM 区间；
+/// 规则半速/倍速均不计入整体变速判断与变速段落计数，但保留在段落明细中供 UI 标注「半速 / 倍速」；</item>
+/// <item>当检出的有效变速段落数 &gt; <see cref="BpmFormatter.MaxDisplaySegments"/>（10）时，返回空明细并标记 <c>TooManyTempoChanges</c>。</item>
 /// </list>
 /// </summary>
 public static class TempoSegmentAnalyzer
@@ -20,8 +23,6 @@ public static class TempoSegmentAnalyzer
     private const int MinSegmentBeats = 6;             // 动态规划单段最少间隔数
     private const double MinSegmentDurationSec = 6.0;  // 最终展示段落最短时长（秒）
     private const double MinSegmentConfidence = 0.40;  // 段内主速拍点一致率低于 40% 视为非稳定节拍过渡
-    private const double MergeMinDeltaBpm = 3.0;       // 相邻段 BPM 绝对差小于 3.0 且相对差 < 3% 时合并
-    private const double MergeMinRelDelta = 0.03;
     private const double EdgeSnapThresholdSec = 8.0;   // 首尾段落距离起止 <= 8s 时贴齐曲目边界
     private const double GapBridgeThresholdSec = 6.0;  // 相邻段间隙 <= 6s 时在中点无缝衔接
     private const int MaxDpBins = 600;                 // 超长曲目/DJ Mix 自动微装箱保持 O(B²) < 1 ms
@@ -40,7 +41,11 @@ public static class TempoSegmentAnalyzer
         IReadOnlyList<BpmSegment> Segments,
         int DetectedSegmentCount,
         bool TooManyTempoChanges,
-        bool IsVariableTempo);
+        bool IsVariableTempo)
+    {
+        /// <summary>分析得到的主段落代表 BPM（用于与全局估计在半速场景下保持一致）。</summary>
+        public double? PrimaryBpm { get; init; }
+    }
 
     private readonly record struct BeatInterval(
         double StartSec,
@@ -189,69 +194,57 @@ public static class TempoSegmentAnalyzer
                 IsVariableTempo: chaoticRubato || singleGradual);
         }
 
-        // 6. 超过展示上限（> 10 段）时按要求隐藏段落明细并给出变速过多提示
-        if (segments.Count > BpmFormatter.MaxDisplaySegments)
-        {
-            return new SegmentationResult(
-                Segments: [],
-                DetectedSegmentCount: segments.Count,
-                TooManyTempoChanges: true,
-                IsVariableTempo: true);
-        }
-
-        // 7. 规整边界时间戳与标记主段落
+        // 6. 规整边界时间戳，计算每段渐变标记、主段落与规则半速归属，再按有效变速段落数做上限保护
         var effectiveTotalDuration = Math.Max(totalDurationSeconds, segments[^1].EndSec);
         SnapSegmentBoundaries(segments, effectiveTotalDuration);
 
-        var primaryIndex = 0;
-        var bestScore = -1.0;
+        var gradualRanges = new (double? StartBpm, double? EndBpm)[segments.Count];
+        var isGradual = new bool[segments.Count];
         for (var i = 0; i < segments.Count; i++)
         {
-            // 按时长与拍数综合选取主段落
-            var score = segments[i].DurationSec * (0.5 + 0.5 * segments[i].Confidence);
-            if (score > bestScore)
+            var range = ResolveGradualRange(segments[i]);
+            gradualRanges[i] = range;
+            isGradual[i] = range.StartBpm is not null && range.EndBpm is not null;
+        }
+
+        var (primaryIndex, mainBpm, isHalfTime, isDoubleTime) = SelectPrimaryAndOctaveVariants(segments, isGradual);
+        var effectiveSegmentCount = CountEffectiveTempoSegments(segments, isGradual, isHalfTime, isDoubleTime, mainBpm);
+        var hasGradual = isGradual.Any(g => g);
+        var isVariableTempo = effectiveSegmentCount >= 2 || hasGradual;
+        double? roundedPrimaryBpm = BpmFormatter.IsValid(mainBpm) ? BpmFormatter.RoundForStorage(mainBpm) : null;
+
+        // 7. 有效变速段落数超过展示上限（> 10 段）时隐藏段落明细并给出变速过多提示
+        //    （规则半速/倍速不计入有效变速段落数，因此纯「主速 ↔ 半速/倍速」切换不会误触发变速过多）
+        if (effectiveSegmentCount > BpmFormatter.MaxDisplaySegments)
+        {
+            return new SegmentationResult(
+                Segments: [],
+                DetectedSegmentCount: effectiveSegmentCount,
+                TooManyTempoChanges: true,
+                IsVariableTempo: true)
             {
-                bestScore = score;
-                primaryIndex = i;
-            }
+                PrimaryBpm = roundedPrimaryBpm
+            };
+        }
+
+        // 极端兜底：物理分段条目超过展示明细上限时仅保留整体结论，避免弹出层渲染过多极窄色块
+        if (segments.Count > BpmFormatter.MaxDisplayDetailSegments)
+        {
+            return new SegmentationResult(
+                Segments: [],
+                DetectedSegmentCount: effectiveSegmentCount,
+                TooManyTempoChanges: false,
+                IsVariableTempo: isVariableTempo)
+            {
+                PrimaryBpm = roundedPrimaryBpm
+            };
         }
 
         var finalSegments = new List<BpmSegment>(segments.Count);
         for (var i = 0; i < segments.Count; i++)
         {
             var seg = segments[i];
-
-            // 渐变聚合得到的段落直接沿用段首/段尾拟合速度；未被聚合的单段若内部存在
-            // >= 5% 的单调漂移（如整曲连续渐变或跨越很长的过渡段），同样标记为渐变。
-            var startBpm = seg.GlideStartBpm;
-            var endBpm = seg.GlideEndBpm;
-            if (startBpm is null || endBpm is null)
-            {
-                var trend = ComputeTrend(seg);
-                if (trend.R2 >= MarkGradualMinR2 && Math.Abs(trend.Ratio) >= MarkGradualMinRatio)
-                {
-                    startBpm = trend.StartBpm;
-                    endBpm = trend.EndBpm;
-                }
-                else
-                {
-                    startBpm = null;
-                    endBpm = null;
-                }
-            }
-
-            if (startBpm is { } sb && endBpm is { } eb &&
-                BpmFormatter.IsValid(sb) && BpmFormatter.IsValid(eb) &&
-                Math.Abs(eb - sb) >= 0.5)
-            {
-                startBpm = BpmFormatter.RoundForStorage(sb);
-                endBpm = BpmFormatter.RoundForStorage(eb);
-            }
-            else
-            {
-                startBpm = null;
-                endBpm = null;
-            }
+            var (startBpm, endBpm) = gradualRanges[i];
 
             finalSegments.Add(new BpmSegment(
                 StartSeconds: Math.Round(Math.Max(0, seg.StartSec), 2),
@@ -261,15 +254,333 @@ public static class TempoSegmentAnalyzer
                 IsPrimary: i == primaryIndex)
             {
                 StartBpm = startBpm,
-                EndBpm = endBpm
+                EndBpm = endBpm,
+                IsHalfTime = isHalfTime[i],
+                IsDoubleTime = isDoubleTime[i]
             });
         }
 
         return new SegmentationResult(
             Segments: finalSegments,
-            DetectedSegmentCount: finalSegments.Count,
+            DetectedSegmentCount: effectiveSegmentCount,
             TooManyTempoChanges: false,
-            IsVariableTempo: true);
+            IsVariableTempo: isVariableTempo)
+        {
+            PrimaryBpm = roundedPrimaryBpm
+        };
+    }
+
+    private sealed class TempoGroup
+    {
+        public double WeightedBpmSum { get; set; }
+        public int TotalBeats { get; set; }
+        public double OwnDurationSec { get; set; }
+        public double OwnScore { get; set; }
+        public int BestSegmentIndex { get; set; }
+        public double BestSegmentScore { get; set; }
+        public double RepresentativeBpm => TotalBeats > 0 ? WeightedBpmSum / TotalBeats : 0;
+    }
+
+    private static double ComputeSegmentScore(MutableSegment segment) =>
+        segment.DurationSec * (0.5 + 0.5 * segment.Confidence);
+
+    private static (double? StartBpm, double? EndBpm) ResolveGradualRange(MutableSegment seg)
+    {
+        // 渐变聚合得到的段落直接沿用段首/段尾拟合速度；未被聚合的单段若内部存在
+        // >= 5% 的单调漂移（如整曲连续渐变或跨越很长的过渡段），同样标记为渐变。
+        var startBpm = seg.GlideStartBpm;
+        var endBpm = seg.GlideEndBpm;
+        if (startBpm is null || endBpm is null)
+        {
+            var trend = ComputeTrend(seg);
+            if (trend.R2 >= MarkGradualMinR2 && Math.Abs(trend.Ratio) >= MarkGradualMinRatio)
+            {
+                startBpm = trend.StartBpm;
+                endBpm = trend.EndBpm;
+            }
+            else
+            {
+                return (null, null);
+            }
+        }
+
+        if (startBpm is { } sb && endBpm is { } eb &&
+            BpmFormatter.IsValid(sb) && BpmFormatter.IsValid(eb) &&
+            Math.Abs(eb - sb) >= 0.5)
+        {
+            return (BpmFormatter.RoundForStorage(sb), BpmFormatter.RoundForStorage(eb));
+        }
+
+        return (null, null);
+    }
+
+    /// <summary>
+    /// 将同速恒定段落聚组并按倍频/半频关系组成主速家族：
+    /// <list type="number">
+    /// <item>按家族总得分（自身 + 规则半速/倍速伙伴）选出胜出的主速家族；</item>
+    /// <item>在胜出家族内部，若较长速度的时长未超过半速/倍速段落时长一倍以上（≤ 2×），
+    /// 优先取落在 100–200 BPM 常见流行主速区间的值作为主 BPM；否则取时长更长者；</item>
+    /// <item>其余与主 BPM 满足规则半速 / 倍速关系的恒定段落分别标记 <c>IsHalfTime</c> / <c>IsDoubleTime</c>。</item>
+    /// </list>
+    /// </summary>
+    private static (int PrimaryIndex, double MainBpm, bool[] IsHalfTime, bool[] IsDoubleTime)
+        SelectPrimaryAndOctaveVariants(
+            List<MutableSegment> segments,
+            bool[] isGradual)
+    {
+        var groups = new List<TempoGroup>();
+        for (var i = 0; i < segments.Count; i++)
+        {
+            if (isGradual[i])
+            {
+                continue;
+            }
+
+            var seg = segments[i];
+            var score = ComputeSegmentScore(seg);
+            var beats = Math.Max(1, seg.Iois.Count);
+
+            TempoGroup? bestMatch = null;
+            var bestDiff = double.PositiveInfinity;
+            foreach (var g in groups)
+            {
+                if (BpmFormatter.AreTemposSimilar(seg.Bpm, g.RepresentativeBpm))
+                {
+                    var diff = Math.Abs(seg.Bpm - g.RepresentativeBpm);
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        bestMatch = g;
+                    }
+                }
+            }
+
+            if (bestMatch is not null)
+            {
+                bestMatch.WeightedBpmSum += seg.Bpm * beats;
+                bestMatch.TotalBeats += beats;
+                bestMatch.OwnDurationSec += seg.DurationSec;
+                bestMatch.OwnScore += score;
+                if (score > bestMatch.BestSegmentScore)
+                {
+                    bestMatch.BestSegmentScore = score;
+                    bestMatch.BestSegmentIndex = i;
+                }
+            }
+            else
+            {
+                groups.Add(new TempoGroup
+                {
+                    WeightedBpmSum = seg.Bpm * beats,
+                    TotalBeats = beats,
+                    OwnDurationSec = seg.DurationSec,
+                    OwnScore = score,
+                    BestSegmentIndex = i,
+                    BestSegmentScore = score
+                });
+            }
+        }
+
+        // 1. 选出总家族得分最高的恒速家族（每个候选中心组汇总其自身与规则半速/倍速组得分）
+        TempoGroup? bestCenterGroup = null;
+        var bestFamilyScore = -1.0;
+        var bestOwnDuration = -1.0;
+
+        foreach (var g in groups)
+        {
+            var repBpm = g.RepresentativeBpm;
+            var familyScore = g.OwnScore;
+            foreach (var other in groups)
+            {
+                if (ReferenceEquals(other, g))
+                {
+                    continue;
+                }
+
+                if (BpmFormatter.IsRegularHalfTime(other.RepresentativeBpm, repBpm) ||
+                    BpmFormatter.IsRegularDoubleTime(other.RepresentativeBpm, repBpm))
+                {
+                    familyScore += other.OwnScore;
+                }
+            }
+
+            if (familyScore > bestFamilyScore + 1e-6 ||
+                (Math.Abs(familyScore - bestFamilyScore) <= 1e-6 && g.OwnDurationSec > bestOwnDuration + 1e-6))
+            {
+                bestFamilyScore = familyScore;
+                bestOwnDuration = g.OwnDurationSec;
+                bestCenterGroup = g;
+            }
+        }
+
+        var primaryIndex = 0;
+        var mainBpm = 0.0;
+        var primaryIsSteady = false;
+
+        if (bestCenterGroup is not null)
+        {
+            // 2. 在胜出家族内（自身 + 其规则半速/倍速伙伴组）裁决真正的主 BPM：
+            //    若时长最长者的总时长未超过半速/倍速伙伴时长一倍以上（≤ 2×），优先取 100–200 BPM 区间内的速度。
+            var centerBpm = bestCenterGroup.RepresentativeBpm;
+            var familyMembers = new List<TempoGroup> { bestCenterGroup };
+            foreach (var other in groups)
+            {
+                if (!ReferenceEquals(other, bestCenterGroup) &&
+                    (BpmFormatter.IsRegularHalfTime(other.RepresentativeBpm, centerBpm) ||
+                     BpmFormatter.IsRegularDoubleTime(other.RepresentativeBpm, centerBpm)))
+                {
+                    familyMembers.Add(other);
+                }
+            }
+
+            var chosenGroup = PickPreferredGroupInOctaveFamily(familyMembers);
+            primaryIndex = chosenGroup.BestSegmentIndex;
+            mainBpm = chosenGroup.RepresentativeBpm;
+            primaryIsSteady = true;
+        }
+
+        // 若单段渐变段落本身在时长×置信度上超过全部恒速家族，则该渐变段为主段落且不归属半速/倍速
+        for (var i = 0; i < segments.Count; i++)
+        {
+            if (!isGradual[i])
+            {
+                continue;
+            }
+
+            var score = ComputeSegmentScore(segments[i]);
+            if (score > bestFamilyScore + 1e-6)
+            {
+                bestFamilyScore = score;
+                primaryIndex = i;
+                mainBpm = segments[i].Bpm;
+                primaryIsSteady = false;
+            }
+        }
+
+        var isHalfTime = new bool[segments.Count];
+        var isDoubleTime = new bool[segments.Count];
+        if (primaryIsSteady)
+        {
+            for (var i = 0; i < segments.Count; i++)
+            {
+                if (isGradual[i] || i == primaryIndex)
+                {
+                    continue;
+                }
+
+                if (BpmFormatter.IsRegularHalfTime(segments[i].Bpm, mainBpm))
+                {
+                    isHalfTime[i] = true;
+                }
+                else if (BpmFormatter.IsRegularDoubleTime(segments[i].Bpm, mainBpm))
+                {
+                    isDoubleTime[i] = true;
+                }
+            }
+        }
+
+        return (primaryIndex, mainBpm, isHalfTime, isDoubleTime);
+    }
+
+    /// <summary>
+    /// 在倍频/半频家族内部裁决主 BPM：
+    /// 先按总时长选出最长者；若最长者未超过其它半速/倍速伙伴时长的一倍以上（即 <c>longerDur &lt;= 2 × otherDur</c>），
+    /// 且存在落在 100–200 BPM 优选区间的伙伴而最长者不在该区间内，则改取优选区间内时长最长的速度为主 BPM。
+    /// </summary>
+    private static TempoGroup PickPreferredGroupInOctaveFamily(List<TempoGroup> familyMembers)
+    {
+        var longest = familyMembers[0];
+        for (var i = 1; i < familyMembers.Count; i++)
+        {
+            var candidate = familyMembers[i];
+            if (candidate.OwnDurationSec > longest.OwnDurationSec + 1e-6 ||
+                (Math.Abs(candidate.OwnDurationSec - longest.OwnDurationSec) <= 1e-6 &&
+                 candidate.TotalBeats > longest.TotalBeats))
+            {
+                longest = candidate;
+            }
+        }
+
+        if (familyMembers.Count <= 1 ||
+            BpmFormatter.IsInPreferredMainBpmRange(longest.RepresentativeBpm))
+        {
+            return longest;
+        }
+
+        // 找出家族中落在 100–200 BPM 且与最长者时长差距未超一倍以上（longest <= 2 × partner）的最优伙伴
+        TempoGroup? preferredPartner = null;
+        foreach (var member in familyMembers)
+        {
+            if (ReferenceEquals(member, longest))
+            {
+                continue;
+            }
+
+            if (!BpmFormatter.IsInPreferredMainBpmRange(member.RepresentativeBpm))
+            {
+                continue;
+            }
+
+            // 最长者时长超过伙伴一倍以上（> 2×）时仍以最长者为主；否则优先 100–200 BPM 区间
+            if (longest.OwnDurationSec <= member.OwnDurationSec * 2.0 + 1e-6)
+            {
+                if (preferredPartner is null ||
+                    member.OwnDurationSec > preferredPartner.OwnDurationSec + 1e-6)
+                {
+                    preferredPartner = member;
+                }
+            }
+        }
+
+        return preferredPartner ?? longest;
+    }
+
+    /// <summary>
+    /// 计算有效变速段落数：主 BPM 及其规则半速 / 倍速段落视为同一主速家族，
+    /// 相邻的同家族段落合并计数，因此「主速 ↔ 半速/倍速」切换不增加变速段落数。
+    /// </summary>
+    private static int CountEffectiveTempoSegments(
+        List<MutableSegment> segments,
+        bool[] isGradual,
+        bool[] isHalfTime,
+        bool[] isDoubleTime,
+        double mainBpm)
+    {
+        if (segments.Count == 0)
+        {
+            return 0;
+        }
+
+        bool IsInMainFamily(int idx) =>
+            !isGradual[idx] &&
+            (isHalfTime[idx] || isDoubleTime[idx] || BpmFormatter.AreTemposSimilar(segments[idx].Bpm, mainBpm));
+
+        var count = 1;
+        var prevInMain = IsInMainFamily(0);
+        for (var i = 1; i < segments.Count; i++)
+        {
+            var curInMain = IsInMainFamily(i);
+            if (isGradual[i] || isGradual[i - 1])
+            {
+                count++;
+            }
+            else if (curInMain && prevInMain)
+            {
+                // 同属主 BPM 家族（主速与规则半速/倍速之间切换）不计为新的变速段落
+            }
+            else if (!curInMain && !prevInMain && BpmFormatter.AreTemposSimilar(segments[i].Bpm, segments[i - 1].Bpm))
+            {
+                // 防御性合并同速非主段
+            }
+            else
+            {
+                count++;
+            }
+
+            prevInMain = curInMain;
+        }
+
+        return count;
     }
 
     private static List<List<BeatInterval>> BuildContiguousRuns(IReadOnlyList<double> peakFrames)
@@ -529,13 +840,7 @@ public static class TempoSegmentAnalyzer
                     continue;
                 }
 
-                var a = segments[i].Bpm;
-                var b = segments[i + 1].Bpm;
-                var minBpm = Math.Min(a, b);
-                var absDiff = Math.Abs(a - b);
-                var relDiff = minBpm > 0 ? absDiff / minBpm : 0;
-
-                if (absDiff < MergeMinDeltaBpm || relDiff < MergeMinRelDelta)
+                if (BpmFormatter.AreTemposSimilar(segments[i].Bpm, segments[i + 1].Bpm))
                 {
                     MergePair(segments, i, i + 1);
                     changed = true;

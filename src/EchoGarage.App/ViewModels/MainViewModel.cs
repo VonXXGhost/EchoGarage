@@ -2627,19 +2627,39 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             else
             {
                 var conf = BpmFormatter.FormatConfidenceLabel(result.Confidence);
+                var halfTimeCount = result.Segments.Count(s => s.IsHalfTime);
+                var doubleTimeCount = result.Segments.Count(s => s.IsDoubleTime);
+                var octaveLabel = BpmFormatter.FormatOctaveVariantSummary(halfTimeCount, doubleTimeCount);
                 if (result.TooManyTempoChanges)
                 {
                     SetStatus(
                         $"BPM 测量完成：{BpmFormatter.FormatDisplay(result.Bpm, dp)}（{result.ExecutionProvider} · " +
                         $"{result.Elapsed.TotalSeconds:0.0}s，变速过多超过 {BpmFormatter.MaxDisplaySegments} 段，已隐藏分段明细）");
                 }
-                else if (result.Segments.Count >= 2)
+                else if (result.IsVariableTempoSuspected && result.Segments.Count >= 2 && result.DetectedSegmentCount >= 2)
                 {
                     var gradualCount = result.Segments.Count(s => s.IsGradual);
-                    var gradualText = gradualCount > 0 ? $"，其中 {gradualCount} 段为渐变" : string.Empty;
+                    var extras = new List<string>(2);
+                    if (gradualCount > 0)
+                    {
+                        extras.Add($"其中 {gradualCount} 段为渐变");
+                    }
+
+                    if (octaveLabel.Length > 0)
+                    {
+                        extras.Add($"另含 {octaveLabel}不计入变速");
+                    }
+
+                    var extraText = extras.Count > 0 ? $"，{string.Join("，", extras)}" : string.Empty;
                     SetStatus(
-                        $"BPM 测量完成：主段落 {BpmFormatter.FormatDisplay(result.Bpm, dp)}（共检出 {result.Segments.Count} 个速度段落{gradualText} · " +
+                        $"BPM 测量完成：主段落 {BpmFormatter.FormatDisplay(result.Bpm, dp)}（共检出 {result.DetectedSegmentCount} 个速度段落{extraText} · " +
                         $"{result.ExecutionProvider} · {result.Elapsed.TotalSeconds:0.0}s，点击 BPM 栏查看分布）");
+                }
+                else if (!result.IsVariableTempoSuspected && octaveLabel.Length > 0 && result.Segments.Count >= 2)
+                {
+                    SetStatus(
+                        $"BPM 测量完成：{BpmFormatter.FormatDisplay(result.Bpm, dp)}（{result.ExecutionProvider} · " +
+                        $"{result.Elapsed.TotalSeconds:0.0}s，置信度 {conf}，含 {octaveLabel} · 已缓存，点击 BPM 栏查看分布）");
                 }
                 else
                 {
@@ -2762,11 +2782,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         HasNowPlayingBpmBadge = badge.Length > 0;
         IsNowPlayingBpmManual = state.Source == BpmSource.CachedManual;
 
-        var hasSegments = !state.TooManyTempoChanges &&
-                          state.Segments.Count is >= 2 and <= BpmFormatter.MaxDisplaySegments;
-        HasNowPlayingBpmSegments = hasSegments;
-        NowPlayingBpmTempoBadgeText = hasSegments
-            ? $"{state.Segments.Count}段变速"
+        var effectiveCount = state.DetectedSegmentCount > 0
+            ? state.DetectedSegmentCount
+            : state.Segments.Count;
+        var hasVariableSegments = state.IsVariableTempoSuspected &&
+                                  !state.TooManyTempoChanges &&
+                                  state.Segments.Count >= 2 &&
+                                  effectiveCount is >= 2 and <= BpmFormatter.MaxDisplaySegments;
+        HasNowPlayingBpmSegments = hasVariableSegments;
+        NowPlayingBpmTempoBadgeText = hasVariableSegments
+            ? $"{effectiveCount}段变速"
             : state.TooManyTempoChanges
                 ? "变速过多"
                 : state.IsVariableTempoSuspected
@@ -2811,15 +2836,38 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             lines.Add($"提示：检测到曲目变速过于频繁（超过 {BpmFormatter.MaxDisplaySegments} 个段落），已隐藏分段明细，仅显示主段落速度。");
         }
-        else if (state.Segments.Count is >= 2 and <= BpmFormatter.MaxDisplaySegments)
+        else if (state.Segments.Count >= 2)
         {
-            lines.Add($"段落速度分布（共 {state.Segments.Count} 段）：");
+            var halfTimeCount = state.Segments.Count(s => s.IsHalfTime);
+            var doubleTimeCount = state.Segments.Count(s => s.IsDoubleTime);
+            var octaveLabel = BpmFormatter.FormatOctaveVariantSummary(halfTimeCount, doubleTimeCount);
+            var effectiveCount = state.DetectedSegmentCount > 0
+                ? state.DetectedSegmentCount
+                : state.Segments.Count;
+            if (!state.IsVariableTempoSuspected && octaveLabel.Length > 0)
+            {
+                lines.Add($"段落速度分布（恒速 · 含 {octaveLabel}，计入主 BPM）：");
+            }
+            else if (octaveLabel.Length > 0)
+            {
+                lines.Add($"段落速度分布（共 {effectiveCount} 段变速 · 另含 {octaveLabel}）：");
+            }
+            else
+            {
+                lines.Add($"段落速度分布（共 {effectiveCount} 段）：");
+            }
+
             foreach (var seg in state.Segments)
             {
                 var range = BpmFormatter.FormatTimeRange(seg.StartSeconds, seg.EndSeconds);
                 var gradualMark = seg.IsGradual ? "（渐变）" : string.Empty;
+                var octaveMark = seg.IsHalfTime
+                    ? "（半速，计入主BPM）"
+                    : seg.IsDoubleTime
+                        ? "（倍速，计入主BPM）"
+                        : string.Empty;
                 var primaryMark = seg.IsPrimary ? "（主段落）" : string.Empty;
-                lines.Add($"  {range}  {BpmFormatter.FormatSegmentBpm(seg, decimalPlaces)} BPM{gradualMark}{primaryMark}");
+                lines.Add($"  {range}  {BpmFormatter.FormatSegmentBpm(seg, decimalPlaces)} BPM{gradualMark}{octaveMark}{primaryMark}");
             }
         }
         else if (state.IsVariableTempoSuspected)
