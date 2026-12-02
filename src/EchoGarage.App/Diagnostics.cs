@@ -228,26 +228,43 @@ internal static class Diagnostics
         var pixelW = Math.Max(1, (int)Math.Ceiling(dipW * scaleX));
         var pixelH = Math.Max(1, (int)Math.Ceiling(dipH * scaleY));
 
-        var dv = new DrawingVisual();
-        using (var dc = dv.RenderOpen())
+        var spectrumViews = CollectSpectrumViews(element);
+        foreach (var view in spectrumViews)
         {
-            var rect = new Rect(0, 0, Math.Max(1, dipW), Math.Max(1, dipH));
-            if (fallbackBackground is not null)
-            {
-                dc.DrawRectangle(fallbackBackground, null, rect);
-            }
-
-            var brush = new VisualBrush(element)
-            {
-                Stretch = Stretch.None,
-                AlignmentX = AlignmentX.Left,
-                AlignmentY = AlignmentY.Top,
-            };
-            dc.DrawRectangle(brush, null, rect);
+            view.BeginInlineSnapshotRender();
         }
 
-        var bitmap = new RenderTargetBitmap(pixelW, pixelH, dpiX, dpiY, PixelFormats.Pbgra32);
-        bitmap.Render(dv);
+        RenderTargetBitmap bitmap;
+        try
+        {
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                var rect = new Rect(0, 0, Math.Max(1, dipW), Math.Max(1, dipH));
+                if (fallbackBackground is not null)
+                {
+                    dc.DrawRectangle(fallbackBackground, null, rect);
+                }
+
+                var brush = new VisualBrush(element)
+                {
+                    Stretch = Stretch.None,
+                    AlignmentX = AlignmentX.Left,
+                    AlignmentY = AlignmentY.Top,
+                };
+                dc.DrawRectangle(brush, null, rect);
+            }
+
+            bitmap = new RenderTargetBitmap(pixelW, pixelH, dpiX, dpiY, PixelFormats.Pbgra32);
+            bitmap.Render(dv);
+        }
+        finally
+        {
+            foreach (var view in spectrumViews)
+            {
+                view.EndInlineSnapshotRender();
+            }
+        }
 
         var parent = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(parent))
@@ -260,5 +277,27 @@ internal static class Diagnostics
         using var stream = File.Create(path);
         encoder.Save(stream);
         return (pixelW, pixelH);
+    }
+
+    private static List<Views.Controls.SpectrumView> CollectSpectrumViews(DependencyObject root)
+    {
+        var list = new List<Views.Controls.SpectrumView>();
+        Visit(root, list);
+        return list;
+
+        static void Visit(DependencyObject node, List<Views.Controls.SpectrumView> results)
+        {
+            if (node is Views.Controls.SpectrumView view && view.IsVisible)
+            {
+                results.Add(view);
+                return;
+            }
+
+            var count = VisualTreeHelper.GetChildrenCount(node);
+            for (var i = 0; i < count; i++)
+            {
+                Visit(VisualTreeHelper.GetChild(node, i), results);
+            }
+        }
     }
 }

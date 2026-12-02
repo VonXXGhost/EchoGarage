@@ -201,6 +201,7 @@ public partial class App : Application
     {
         try
         {
+            Views.Controls.VisualizerRenderHost.Shutdown();
             _singleInstance?.Dispose();
             Host?.Shutdown();
         }

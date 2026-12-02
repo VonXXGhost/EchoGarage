@@ -13,8 +13,8 @@ namespace EchoGarage.Infrastructure.Audio;
 /// </summary>
 public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDisposable
 {
-    /// <summary>环形缓冲容量（单声道样本，2 的幂）：8192 点 FFT 的 4 倍余量，44.1 kHz 下约 0.74 s。</summary>
-    private const int RingCapacity = 1 << 15;
+    /// <summary>环形缓冲容量（单声道样本，2 的幂）：支持最长 8192 点 FFT 与亚缓冲时间窗滑动。</summary>
+    private const int RingCapacity = 1 << 16;
 
     private const int RingMask = RingCapacity - 1;
 
@@ -23,6 +23,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
 
     private readonly object _gate = new();
     private readonly IAppLogger _logger;
+    private readonly Func<long> _timestampProvider;
     private readonly float[] _ring = new float[RingCapacity];
     private readonly SpectrumBallistics _ballistics = new();
 
@@ -36,15 +37,21 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     private SpectrumProcessor? _processor;
     private SpectrumOptions _options = SpectrumOptions.Default;
 
-    /// <summary>累计写入的单声道样本数（音频线程递增，UI 线程只读）。</summary>
+    /// <summary>无锁顺序锁与写入快照（音频线程递增，UI 线程只读）。</summary>
+    private long _writeSeq;
     private long _written;
+    private int _lastBatchFrames;
+    private long _lastWriteTimestamp;
 
     private int _wakeRequested;
+    private int _resetVersion;
+    private int _seenResetVersion;
     private long _frames;
     private double _totalMs;
     private double _maxMs;
     private long _frameId;
     private long _lastWritten;
+    private long _displayCursor;
     private double _staleSeconds;
     private int _sampleRate;
     private int _channels = 2;
@@ -53,8 +60,14 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     public event EventHandler? ActivityDetected;
 
     public SpectrumAnalyzer(IAppLogger logger)
+        : this(logger, Stopwatch.GetTimestamp)
+    {
+    }
+
+    internal SpectrumAnalyzer(IAppLogger logger, Func<long> timestampProvider)
     {
         _logger = logger;
+        _timestampProvider = timestampProvider ?? throw new ArgumentNullException(nameof(timestampProvider));
         var processor = EnsureProcessor();
         _logger.Debug(
             $"Spectrum analyzer ready: fft={processor.FftSize}, bands={processor.BandCount}, rate={processor.SampleRate}Hz.");
@@ -129,7 +142,12 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
             }
         }
 
+        var seq = Volatile.Read(ref _writeSeq);
+        Volatile.Write(ref _writeSeq, seq + 1);
         Volatile.Write(ref _written, position + frames);
+        Volatile.Write(ref _lastBatchFrames, frames);
+        Volatile.Write(ref _lastWriteTimestamp, _timestampProvider());
+        Volatile.Write(ref _writeSeq, seq + 2);
         if (Volatile.Read(ref _wakeRequested) != 0 &&
             Interlocked.Exchange(ref _wakeRequested, 0) == 1)
         {
@@ -140,9 +158,14 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     /// <summary>丢弃已缓冲的旧样本并复位弹道（跳转 / 停止 / 换曲）。可在 UI 或工作线程调用。</summary>
     public void Reset()
     {
+        var seq = Volatile.Read(ref _writeSeq);
+        Volatile.Write(ref _writeSeq, seq + 1);
         Volatile.Write(ref _written, 0);
+        Volatile.Write(ref _lastBatchFrames, 0);
+        Volatile.Write(ref _lastWriteTimestamp, 0);
+        Volatile.Write(ref _writeSeq, seq + 2);
         Volatile.Write(ref _lastWritten, 0);
-        _staleSeconds = 0;
+        Interlocked.Increment(ref _resetVersion);
         lock (_gate)
         {
             _ballistics.Reset();
@@ -192,8 +215,16 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         var dt = double.IsFinite(dtSeconds) ? Math.Clamp(dtSeconds, 0.001, 0.5) : 1.0 / 60.0;
         var started = Stopwatch.GetTimestamp();
 
+        var resetVersion = Volatile.Read(ref _resetVersion);
+        if (resetVersion != _seenResetVersion)
+        {
+            _seenResetVersion = resetVersion;
+            _displayCursor = 0;
+            _staleSeconds = 0;
+        }
+
         var processor = EnsureProcessor();
-        var written = Volatile.Read(ref _written);
+        ReadWriteSnapshot(out var written, out var batchFrames, out var writeTimestamp);
         double[] measured;
 
         if (written < processor.FftSize || _channels <= 0)
@@ -219,7 +250,31 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
             }
             else
             {
-                var start = written - processor.FftSize;
+                // 亚缓冲时间窗滑动：音频回调一次写入一整块（例如 20–100 ms）样本，高刷显示
+                // 期间按真实经过时间推进读取游标，让 180 Hz 等高刷新率渲染每帧拿到新鲜片段。
+                var maxLagFrames = Math.Min(
+                    Math.Max(0, batchFrames),
+                    Math.Min(
+                        (int)Math.Min(int.MaxValue, written - processor.FftSize),
+                        (int)Math.Round(processor.SampleRate * 0.15)));
+                var baseEnd = written - maxLagFrames;
+                var elapsedSeconds = writeTimestamp > 0
+                    ? Math.Clamp((_timestampProvider() - writeTimestamp) / (double)Stopwatch.Frequency, 0.0, 0.25)
+                    : 0.0;
+                var idealEnd = baseEnd + (long)Math.Round(elapsedSeconds * processor.SampleRate);
+                var minValidEnd = Math.Max((long)processor.FftSize, written - (RingCapacity - processor.FftSize));
+                var clampedIdeal = Math.Clamp(idealEnd, minValidEnd, written);
+
+                if (_displayCursor < minValidEnd || _displayCursor > written)
+                {
+                    _displayCursor = clampedIdeal;
+                }
+                else if (clampedIdeal > _displayCursor)
+                {
+                    _displayCursor = clampedIdeal;
+                }
+
+                var start = _displayCursor - processor.FftSize;
                 var input = _fftInput;
                 for (var i = 0; i < input.Length; i++)
                 {
@@ -259,7 +314,37 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     {
         _disposed = true;
         Volatile.Write(ref _wakeRequested, 0);
+        var seq = Volatile.Read(ref _writeSeq);
+        Volatile.Write(ref _writeSeq, seq + 1);
         Volatile.Write(ref _written, 0);
+        Volatile.Write(ref _lastBatchFrames, 0);
+        Volatile.Write(ref _lastWriteTimestamp, 0);
+        Volatile.Write(ref _writeSeq, seq + 2);
+    }
+
+    private void ReadWriteSnapshot(out long written, out int batchFrames, out long writeTimestamp)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var s1 = Volatile.Read(ref _writeSeq);
+            if ((s1 & 1) != 0)
+            {
+                continue;
+            }
+
+            written = Volatile.Read(ref _written);
+            batchFrames = Volatile.Read(ref _lastBatchFrames);
+            writeTimestamp = Volatile.Read(ref _lastWriteTimestamp);
+            var s2 = Volatile.Read(ref _writeSeq);
+            if (s1 == s2)
+            {
+                return;
+            }
+        }
+
+        written = Volatile.Read(ref _written);
+        batchFrames = Volatile.Read(ref _lastBatchFrames);
+        writeTimestamp = Volatile.Read(ref _lastWriteTimestamp);
     }
 
     private void RaiseActivityDetected()
