@@ -137,4 +137,49 @@ public sealed class SmoothVolumeSampleProviderTests
 
         Assert.All(buffer, sample => Assert.Equal(0f, sample));
     }
+
+    [Fact]
+    public async Task WaitForFadeOut_SignalsSynchronouslyWhenFadeOutCompletes()
+    {
+        var source = new ConstantSampleProvider(48000, 2, 1f);
+        var provider = new SmoothVolumeSampleProvider(source, 1f, rampMilliseconds: 8.0);
+        var warmup = new float[1024];
+        provider.Read(warmup, 0, warmup.Length);
+
+        provider.BeginFadeOut();
+        Assert.False(provider.WaitForFadeOut(0));
+
+        var drainTask = Task.Run(() =>
+        {
+            Thread.Sleep(15);
+            var fadeBuffer = new float[1024];
+            provider.Read(fadeBuffer, 0, fadeBuffer.Length);
+        });
+
+        Assert.True(provider.WaitForFadeOut(1000));
+        Assert.True(provider.IsFadeOutComplete);
+        await drainTask;
+    }
+
+    [Fact]
+    public void TargetGainChange_DuringFadeOut_DoesNotCancelFadeOut()
+    {
+        var source = new ConstantSampleProvider(48000, 2, 1f);
+        var provider = new SmoothVolumeSampleProvider(source, 1f, rampMilliseconds: 8.0);
+        var warmup = new float[1024];
+        provider.Read(warmup, 0, warmup.Length);
+
+        provider.BeginFadeOut();
+        provider.TargetGain = 0.5f;
+
+        var fadeBuffer = new float[1024];
+        provider.Read(fadeBuffer, 0, fadeBuffer.Length);
+
+        Assert.True(provider.IsFadeOutComplete);
+        Assert.Equal(0f, fadeBuffer[^1], 5);
+
+        provider.TriggerFadeIn();
+        provider.Read(fadeBuffer, 0, fadeBuffer.Length);
+        Assert.Equal(0.5f, fadeBuffer[^1], 4);
+    }
 }

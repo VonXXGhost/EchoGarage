@@ -11,6 +11,7 @@ public sealed class SmoothVolumeSampleProvider : ISampleProvider
 {
     private readonly ISampleProvider _source;
     private readonly int _rampFrames;
+    private readonly ManualResetEventSlim _fadeOutEvent = new(false);
     private float _currentGain;
     private float _targetGain;
     private int _fadeInRequested;
@@ -35,8 +36,6 @@ public sealed class SmoothVolumeSampleProvider : ISampleProvider
         {
             var clamped = float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
             Volatile.Write(ref _targetGain, clamped);
-            Volatile.Write(ref _fadingOut, 0);
-            Volatile.Write(ref _fadeOutCompleted, 0);
         }
     }
 
@@ -48,13 +47,26 @@ public sealed class SmoothVolumeSampleProvider : ISampleProvider
         Volatile.Write(ref _fadeInRequested, 1);
         Volatile.Write(ref _fadingOut, 0);
         Volatile.Write(ref _fadeOutCompleted, 0);
+        _fadeOutEvent.Reset();
     }
 
     /// <summary>开始向 0 增益微淡出（用于 Pause / Seek 暂停前消噪）。</summary>
     public void BeginFadeOut()
     {
         Volatile.Write(ref _fadeOutCompleted, 0);
+        _fadeOutEvent.Reset();
         Volatile.Write(ref _fadingOut, 1);
+    }
+
+    /// <summary>等待淡出完成到零增益；若已完成则立即返回 true。</summary>
+    public bool WaitForFadeOut(int timeoutMilliseconds)
+    {
+        if (IsFadeOutComplete)
+        {
+            return true;
+        }
+
+        return _fadeOutEvent.Wait(Math.Max(0, timeoutMilliseconds));
     }
 
     public int Read(float[] buffer, int offset, int count)
@@ -65,7 +77,7 @@ public sealed class SmoothVolumeSampleProvider : ISampleProvider
             if (Volatile.Read(ref _fadingOut) != 0)
             {
                 _currentGain = 0f;
-                Volatile.Write(ref _fadeOutCompleted, 1);
+                MarkFadeOutComplete();
             }
 
             return read;
@@ -86,12 +98,12 @@ public sealed class SmoothVolumeSampleProvider : ISampleProvider
             _currentGain = goal;
             if (fadingOut)
             {
-                Array.Clear(buffer, offset, read);
-                Volatile.Write(ref _fadeOutCompleted, 1);
+                ClearSamples(buffer, offset, read);
+                MarkFadeOutComplete();
             }
             else if (_currentGain == 0f)
             {
-                Array.Clear(buffer, offset, read);
+                ClearSamples(buffer, offset, read);
             }
             else if (_currentGain != 1f)
             {
@@ -129,9 +141,25 @@ public sealed class SmoothVolumeSampleProvider : ISampleProvider
         if (fadingOut && MathF.Abs(_currentGain) < 1e-6f)
         {
             _currentGain = 0f;
-            Volatile.Write(ref _fadeOutCompleted, 1);
+            MarkFadeOutComplete();
         }
 
         return read;
+    }
+
+    private void MarkFadeOutComplete()
+    {
+        if (Interlocked.Exchange(ref _fadeOutCompleted, 1) == 0)
+        {
+            _fadeOutEvent.Set();
+        }
+    }
+
+    private static void ClearSamples(float[] buffer, int offset, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            buffer[offset + i] = 0f;
+        }
     }
 }

@@ -1,0 +1,575 @@
+using System.Runtime.InteropServices;
+using EchoGarage.Core.Abstractions;
+using NAudio.Wave;
+
+namespace EchoGarage.Infrastructure.Audio;
+
+/// <summary>
+/// 带后台预解码环形缓冲的音频采样提供器：将阻塞式解码 / Media Foundation COM /
+/// 磁盘 IO / Seek / WDL 重采样从 WASAPI 实时音频回调线程剥离到独立解码线程，
+/// 并在暂停 / 跳转期间由不断流输出静音保持硬件时钟稳定，消除独占模式杂音与卡顿。
+/// </summary>
+public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
+{
+    private const int ModePlaying = 0;
+    private const int ModePaused = 1;
+    private const int ModeSeeking = 2;
+
+    private readonly object _bufferGate = new();
+    private readonly Func<ISampleProvider> _sourceFactory;
+    private readonly Action<TimeSpan> _seekSource;
+    private readonly TimeSpan _totalDuration;
+    private readonly IAudioSampleSink? _sampleSink;
+    private readonly Action? _onBeforeResumeFromSeek;
+    private readonly IAppLogger? _logger;
+    private readonly bool _enableMmcss;
+
+    private readonly int _sampleRate;
+    private readonly int _channels;
+    private readonly float[] _ring;
+    private readonly float[] _decodeChunk;
+    private readonly int _prebufferSamples;
+    private readonly int _chunkSamples;
+
+    private readonly AutoResetEvent _decodeWakeEvent = new(false);
+    private readonly ManualResetEventSlim _initialReadyEvent = new(false);
+    private readonly Thread _decodeThread;
+
+    private int _readPos;
+    private int _writePos;
+    private int _count;
+    private bool _sourceEof;
+    private int _mode = ModePlaying;
+
+    private int _seekGeneration;
+    private TimeSpan _pendingSeekTarget;
+    private bool _resumeAfterSeek = true;
+    private TimeSpan _anchorTime;
+    private long _playedFrames;
+
+    private long _underrunCount;
+    private int _mmcssInitialized;
+    private IntPtr _mmcssHandle;
+    private int _mmcssThreadId;
+    private volatile bool _disposed;
+
+    public BufferedAudioSampleProvider(
+        Func<ISampleProvider> sourceFactory,
+        Action<TimeSpan> seekSource,
+        WaveFormat waveFormat,
+        TimeSpan initialPosition,
+        TimeSpan totalDuration,
+        IAudioSampleSink? sampleSink = null,
+        Action? onBeforeResumeFromSeek = null,
+        IAppLogger? logger = null,
+        int bufferMilliseconds = 500,
+        int prebufferMilliseconds = 60,
+        bool enableMmcss = false)
+    {
+        _sourceFactory = sourceFactory ?? throw new ArgumentNullException(nameof(sourceFactory));
+        _seekSource = seekSource ?? throw new ArgumentNullException(nameof(seekSource));
+        WaveFormat = waveFormat ?? throw new ArgumentNullException(nameof(waveFormat));
+        _sampleRate = Math.Max(8000, waveFormat.SampleRate);
+        _channels = Math.Max(1, waveFormat.Channels);
+        _anchorTime = ClampPosition(initialPosition, totalDuration);
+        _totalDuration = totalDuration > TimeSpan.Zero ? totalDuration : TimeSpan.Zero;
+        _sampleSink = sampleSink;
+        _onBeforeResumeFromSeek = onBeforeResumeFromSeek;
+        _logger = logger;
+        _enableMmcss = enableMmcss;
+
+        var capacityFrames = Math.Max(1024, (int)Math.Ceiling(_sampleRate * Math.Clamp(bufferMilliseconds, 100, 4000) / 1000.0));
+        _ring = new float[capacityFrames * _channels];
+
+        var prebufferFrames = Math.Clamp(
+            (int)Math.Ceiling(_sampleRate * Math.Clamp(prebufferMilliseconds, 10, 500) / 1000.0),
+            64,
+            capacityFrames / 2);
+        _prebufferSamples = prebufferFrames * _channels;
+
+        var chunkFrames = Math.Clamp(_sampleRate * 40 / 1000, 256, capacityFrames / 4);
+        _chunkSamples = chunkFrames * _channels;
+        _decodeChunk = new float[_chunkSamples];
+
+        _decodeThread = new Thread(DecodeLoop)
+        {
+            IsBackground = true,
+            Name = "EchoGarage.AudioDecode",
+            Priority = ThreadPriority.AboveNormal
+        };
+        _decodeThread.Start();
+    }
+
+    public WaveFormat WaveFormat { get; }
+
+    /// <summary>当前已播放出去的时间戳（按实际渲染帧数累进，不受预解码超前量影响）。</summary>
+    public TimeSpan CurrentPosition
+    {
+        get
+        {
+            lock (_bufferGate)
+            {
+                var elapsed = TimeSpan.FromSeconds((double)_playedFrames / _sampleRate);
+                return ClampPosition(_anchorTime + elapsed, _totalDuration);
+            }
+        }
+    }
+
+    /// <summary>累计发生的欠载次数（仅测试或诊断观测）。</summary>
+    public long UnderrunCount => Interlocked.Read(ref _underrunCount);
+
+    /// <summary>等待开播前的首批预缓冲解码就绪，避免刚启动就遇到首帧欠载。</summary>
+    public bool WaitForInitialPrebuffer(int timeoutMilliseconds = 200) =>
+        _initialReadyEvent.Wait(Math.Max(0, timeoutMilliseconds));
+
+    public void SetPaused(bool paused)
+    {
+        lock (_bufferGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _resumeAfterSeek = !paused;
+            if (_mode != ModeSeeking)
+            {
+                _mode = paused ? ModePaused : ModePlaying;
+            }
+        }
+    }
+
+    public void RequestSeek(TimeSpan target, bool resumeAfterSeek)
+    {
+        var clamped = ClampPosition(target, _totalDuration);
+        lock (_bufferGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _mode = ModeSeeking;
+            _seekGeneration++;
+            _pendingSeekTarget = clamped;
+            _resumeAfterSeek = resumeAfterSeek;
+            _readPos = 0;
+            _writePos = 0;
+            _count = 0;
+            _sourceEof = false;
+            _anchorTime = clamped;
+            _playedFrames = 0;
+        }
+
+        _decodeWakeEvent.Set();
+    }
+
+    public int Read(float[] buffer, int offset, int count)
+    {
+        EnsureRenderThreadPriority();
+
+        var requested = count - (count % _channels);
+        if (requested <= 0)
+        {
+            return 0;
+        }
+
+        int toCopy;
+        bool eofAfterCopy;
+        bool shouldWake;
+        lock (_bufferGate)
+        {
+            if (_disposed)
+            {
+                RevertMmcssIfOnRenderThread();
+                return 0;
+            }
+
+            if (_mode != ModePlaying)
+            {
+                ClearSamples(buffer, offset, count);
+                return count;
+            }
+
+            if (_count == 0)
+            {
+                if (_sourceEof)
+                {
+                    RevertMmcssIfOnRenderThread();
+                    return 0;
+                }
+
+                // 临时欠载：补静音维持 WASAPI 硬件时钟不断流，不返回 0 以防误判曲目结束。
+                var underruns = Interlocked.Increment(ref _underrunCount);
+                if (underruns == 1 || underruns % 50 == 0)
+                {
+                    _logger?.Debug($"Audio ring buffer underrun #{underruns}; outputting silence while decode catches up.");
+                }
+
+                _decodeWakeEvent.Set();
+                ClearSamples(buffer, offset, count);
+                return count;
+            }
+
+            toCopy = Math.Min(requested, _count);
+            toCopy -= toCopy % _channels;
+            ReadFromRingLocked(buffer, offset, toCopy);
+            _playedFrames += toCopy / _channels;
+            eofAfterCopy = _sourceEof && _count == 0;
+            shouldWake = (_ring.Length - _count) >= _chunkSamples;
+        }
+
+        if (shouldWake)
+        {
+            _decodeWakeEvent.Set();
+        }
+
+        if (toCopy > 0)
+        {
+            _sampleSink?.Write(buffer, offset, toCopy);
+        }
+
+        if (toCopy < requested)
+        {
+            if (eofAfterCopy)
+            {
+                RevertMmcssIfOnRenderThread();
+                return toCopy;
+            }
+
+            ClearSamples(buffer, offset + toCopy, requested - toCopy);
+            _decodeWakeEvent.Set();
+            return requested;
+        }
+
+        return toCopy;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _initialReadyEvent.Set();
+        _decodeWakeEvent.Set();
+
+        if (_decodeThread.IsAlive && !ReferenceEquals(Thread.CurrentThread, _decodeThread))
+        {
+            _decodeThread.Join(TimeSpan.FromSeconds(2));
+        }
+
+        _decodeWakeEvent.Dispose();
+        _initialReadyEvent.Dispose();
+    }
+
+    private void DecodeLoop()
+    {
+        var handledGeneration = 0;
+        float[] stagingBuffer = [];
+        try
+        {
+            var source = _sourceFactory();
+
+            while (!_disposed)
+            {
+                var currentGeneration = Volatile.Read(ref _seekGeneration);
+                if (handledGeneration != currentGeneration)
+                {
+                    TimeSpan target;
+                    int gen;
+                    lock (_bufferGate)
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
+
+                        gen = _seekGeneration;
+                        target = _pendingSeekTarget;
+                    }
+
+                    _seekSource(target);
+                    source = _sourceFactory();
+
+                    if (stagingBuffer.Length < _prebufferSamples)
+                    {
+                        stagingBuffer = new float[_prebufferSamples];
+                    }
+
+                    var staged = 0;
+                    var hitEof = false;
+                    while (staged < _prebufferSamples && !_disposed)
+                    {
+                        if (Volatile.Read(ref _seekGeneration) != gen)
+                        {
+                            break;
+                        }
+
+                        var need = _prebufferSamples - staged;
+                        var read = source.Read(stagingBuffer, staged, need);
+                        read -= read % _channels;
+                        if (read <= 0)
+                        {
+                            hitEof = true;
+                            break;
+                        }
+
+                        staged += read;
+                    }
+
+                    lock (_bufferGate)
+                    {
+                        if (_disposed || _seekGeneration != gen)
+                        {
+                            continue;
+                        }
+
+                        _readPos = 0;
+                        _writePos = 0;
+                        _count = 0;
+                        WriteToRingLocked(stagingBuffer, 0, staged);
+                        _sourceEof = hitEof;
+                        handledGeneration = gen;
+
+                        if (_resumeAfterSeek)
+                        {
+                            _onBeforeResumeFromSeek?.Invoke();
+                            _mode = ModePlaying;
+                        }
+                        else
+                        {
+                            _mode = ModePaused;
+                        }
+                    }
+
+                    _initialReadyEvent.Set();
+                    continue;
+                }
+
+                int toRead;
+                bool shouldWait;
+                lock (_bufferGate)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    if (_seekGeneration != handledGeneration)
+                    {
+                        continue;
+                    }
+
+                    var free = _ring.Length - _count;
+                    if (_sourceEof || free < _channels || (free < _chunkSamples && _count >= _prebufferSamples))
+                    {
+                        shouldWait = true;
+                        toRead = 0;
+                    }
+                    else
+                    {
+                        shouldWait = false;
+                        toRead = Math.Min(_chunkSamples, free);
+                        toRead -= toRead % _channels;
+                    }
+                }
+
+                if (shouldWait || toRead <= 0)
+                {
+                    _decodeWakeEvent.WaitOne(50);
+                    continue;
+                }
+
+                var decoded = source.Read(_decodeChunk, 0, toRead);
+                decoded -= decoded % _channels;
+
+                lock (_bufferGate)
+                {
+                    if (_disposed || _seekGeneration != handledGeneration)
+                    {
+                        continue;
+                    }
+
+                    if (decoded <= 0)
+                    {
+                        _sourceEof = true;
+                        _initialReadyEvent.Set();
+                    }
+                    else
+                    {
+                        WriteToRingLocked(_decodeChunk, 0, decoded);
+                        if (_count >= _prebufferSamples)
+                        {
+                            _initialReadyEvent.Set();
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error("Audio decode thread failed", ex);
+            lock (_bufferGate)
+            {
+                _sourceEof = true;
+                if (_mode == ModeSeeking)
+                {
+                    if (_resumeAfterSeek)
+                    {
+                        _onBeforeResumeFromSeek?.Invoke();
+                        _mode = ModePlaying;
+                    }
+                    else
+                    {
+                        _mode = ModePaused;
+                    }
+                }
+            }
+
+            _initialReadyEvent.Set();
+        }
+    }
+
+    private void WriteToRingLocked(float[] source, int offset, int sampleCount)
+    {
+        if (sampleCount <= 0)
+        {
+            return;
+        }
+
+        var capacity = _ring.Length;
+        var firstPart = Math.Min(sampleCount, capacity - _writePos);
+        Array.Copy(source, offset, _ring, _writePos, firstPart);
+        var remaining = sampleCount - firstPart;
+        if (remaining > 0)
+        {
+            Array.Copy(source, offset + firstPart, _ring, 0, remaining);
+        }
+
+        _writePos = (_writePos + sampleCount) % capacity;
+        _count += sampleCount;
+    }
+
+    private void ReadFromRingLocked(float[] destination, int offset, int sampleCount)
+    {
+        if (sampleCount <= 0)
+        {
+            return;
+        }
+
+        // NAudio 的 SampleToWaveProvider* 通过 WaveBuffer 联合体把 byte[] 强转成 float[] 传入；
+        // Array.Copy / Array.Clear 会因运行时数组类型仍是 byte[] 而抛 ArrayTypeMismatchException
+        // 或只清 1/4 长度，因此对调用方 destination 统一逐元素写入。
+        var capacity = _ring.Length;
+        var firstPart = Math.Min(sampleCount, capacity - _readPos);
+        CopySamples(_ring, _readPos, destination, offset, firstPart);
+        var remaining = sampleCount - firstPart;
+        if (remaining > 0)
+        {
+            CopySamples(_ring, 0, destination, offset + firstPart, remaining);
+        }
+
+        _readPos = (_readPos + sampleCount) % capacity;
+        _count -= sampleCount;
+    }
+
+    private static void CopySamples(
+        float[] source,
+        int sourceOffset,
+        float[] destination,
+        int destinationOffset,
+        int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            destination[destinationOffset + i] = source[sourceOffset + i];
+        }
+    }
+
+    private static void ClearSamples(float[] buffer, int offset, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            buffer[offset + i] = 0f;
+        }
+    }
+
+    private void EnsureRenderThreadPriority()
+    {
+        if (!_enableMmcss || Interlocked.Exchange(ref _mmcssInitialized, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            uint taskIndex = 0;
+            var handle = AvSetMmThreadCharacteristicsW("Pro Audio", ref taskIndex);
+            if (handle != IntPtr.Zero)
+            {
+                _mmcssHandle = handle;
+                _mmcssThreadId = Environment.CurrentManagedThreadId;
+                _logger?.Debug($"Registered WASAPI render thread with MMCSS 'Pro Audio' (taskIndex={taskIndex}).");
+                return;
+            }
+        }
+        catch
+        {
+            // Fall through to thread priority boost when avrt.dll is unavailable.
+        }
+
+        try
+        {
+            Thread.CurrentThread.Priority = ThreadPriority.Highest;
+            _logger?.Debug("MMCSS registration unavailable; boosted WASAPI render thread to ThreadPriority.Highest.");
+        }
+        catch
+        {
+            // Ignore thread priority adjustment failures.
+        }
+    }
+
+    private void RevertMmcssIfOnRenderThread()
+    {
+        var handle = _mmcssHandle;
+        if (handle == IntPtr.Zero || Environment.CurrentManagedThreadId != _mmcssThreadId)
+        {
+            return;
+        }
+
+        _mmcssHandle = IntPtr.Zero;
+        try
+        {
+            AvRevertMmThreadCharacteristics(handle);
+        }
+        catch
+        {
+            // Ignore MMCSS revert failures.
+        }
+    }
+
+    private static TimeSpan ClampPosition(TimeSpan position, TimeSpan totalDuration)
+    {
+        if (position < TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        if (totalDuration > TimeSpan.Zero && position > totalDuration)
+        {
+            return totalDuration;
+        }
+
+        return position;
+    }
+
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr AvSetMmThreadCharacteristicsW(string taskName, ref uint taskIndex);
+
+    [DllImport("avrt.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
+}
