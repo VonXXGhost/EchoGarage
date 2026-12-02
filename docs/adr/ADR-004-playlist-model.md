@@ -1,7 +1,7 @@
 # ADR-004：播放列表模型（普通 / 智能 / 默认）
 
-- 状态：已批准（Accepted，2026-11-09，owner）
-- 日期：2026-11-09
+- 状态：已批准（Accepted，2026-11-09，owner；2026-12-02 增补 schema v7 索引）
+- 日期：2026-11-09（2026-12-02 修订）
 
 ## 背景
 
@@ -13,7 +13,8 @@
 
 - `playlists`：`Kind`（Normal/Smart）、`IsDefault`、`SmartRulesJson`、`ViewLayoutJson`、`SortOrder`。
 - `playlist_items`：`PlaylistId`、`TrackPath`、`Position`、以及用于展示的快照字段
-  （`TitleSnapshot`、`ArtistSnapshot`、`AlbumSnapshot`、`DurationMsSnapshot`、`CoverKeySnapshot`）。
+  （`TitleSnapshot`、`ArtistSnapshot`、`AlbumSnapshot`、`DurationMsSnapshot`、`CoverKeySnapshot`）；
+  SQLite schema v7 新增 `IX_playlist_items_TrackPath ON playlist_items(TrackPath)`（`COLLATE NOCASE`）索引，加速按文件路径更新或删除播放列表条目（`UpdateTrackPathAsync` / `RemovePlaylistItemsByPathAsync`）。
 - 普通播放列表引用 `TrackPath`，查询时 `LEFT JOIN tracks`；外部文件（不在媒体库）也能正常显示。
 - 智能播放列表不存条目，每次按 `SmartRulesJson` 生成 SQL（`SmartQueryBuilder`），只查询媒体库内、
   未丢失的歌曲。

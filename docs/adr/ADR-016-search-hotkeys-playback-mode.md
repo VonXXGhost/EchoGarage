@@ -1,7 +1,7 @@
 # ADR-016：列表搜索、可配置与全局快捷键、播放模式、年份原文显示、媒体键、播放列表管理与单曲循环
 
 - 状态：Accepted（2026-11-14 批准；2026-11-19 并入原 ADR-026，该 ADR 于 2026-11-17 批准；
-  2026-11-24 批准修订 A1：标点键捕获与音量快捷键）
+  2026-11-24 批准修订 A1：标点键捕获与音量快捷键；2026-12-02 批准增补 Windows SMTC 系统媒体控制集成）
 - 日期：2026-11-14（2026-11-19 并入原 ADR-026）
 - 相关：ADR-013（列表行次要信息）、ADR-014（schema v3 缓存修复，已批准）、ADR-019（标签编辑页）、
   ADR-021（文件操作）、ADR-025（标签规范化）、AGENTS.md §4 / §5 / §7
@@ -218,6 +218,20 @@ Owner 在验收后提出四组需求（2026-11-16）：
 - 主窗口音量条滚轮改为调用 `MainViewModel.AdjustVolume`，不再保留重复公式；快捷键与滚轮共用
   同一套步进与解除静音行为，`OnVolumeChanged` 的设备音量记忆、模式上限与持久化逻辑不变。
 
+#### 5.5 Windows SMTC 系统媒体传输控制集成（2026-12-02 增补）
+
+- Core `Abstractions/Interfaces.cs` 新增 `SystemMediaCommand`（`Play` / `Pause` / `Stop` / `Next` / `Previous`）与
+  `ISystemMediaControls : IDisposable`（`CommandReceived`、`AttachWindow(nint)`、`UpdatePlaybackState`、
+  `UpdateMetadata`、`ClearMetadata`）。
+- Infrastructure 新增 `WindowsSmtcService`：通过 `combase.dll`（`WindowsCreateString` / `WindowsDeleteString` /
+  `RoGetActivationFactory`）与纯 WinRT COM vtable 互操作对接 `SystemMediaTransportControls`，
+  **不引入任何新 NuGet 包**（保持单文件 / 便携发布体积与零 CsWinRT 投影开销）。
+- 能力边界：发布播放状态（Playing / Paused / Changing / Stopped）、Play/Pause/Stop/Next/Previous 按钮使能、
+  歌曲元数据（标题 / 艺术家 / 专辑标题）及本地封面缩略图 URI 流引用；通过纯托管构建的
+  `ITypedEventHandler` + `IAgileObject` COM vtable 接收 `ButtonPressed` 回调并转发为 `SystemMediaCommand`
+  （异常不越过 COM 边界，事件在锁外触发）。
+- 容错降级：零句柄、未附加前调用、重复 `Dispose()` 以及不支持 SMTC 的环境均安全无副作用，初始化失败仅记一次 `Warn`。
+
 ### 6. 播放列表管理
 
 - 顶部“播放列表”菜单已移除，其内容迁移到左侧媒体库 / 播放列表导航的右键菜单
@@ -352,3 +366,4 @@ Owner 在验收后提出四组需求（2026-11-16）：
 - 2026-11-24：owner 批准修订 A1（标点键捕获与音量 ±5% 快捷键）；更新 §5.1 / §5.2，新增 §5.4，
   补充影响与验证；提案文件 `docs/proposals/ADR-016-A1-hotkey-punctuation-and-volume-actions.md`
   已删除并并入本文。
+- 2026-12-02：owner 批准增补 §5.5（Windows SMTC 系统媒体传输控制集成，纯 WinRT COM 互操作、零新增依赖）。

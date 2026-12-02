@@ -14,18 +14,18 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-001](ADR-001-platform-and-stack.md) | 平台与技术栈 | Accepted | 2026-11-09（2026-11-16 修订主题；2026-11-25 增补 BPM 离线分析依赖） | .NET 10 + WPF + NAudio + TagLib# + SQLite；支持多主题（ADR-024）；BPM 离线测量按需懒加载 ONNX Runtime DirectML + Beat This! small0（ADR-034，非 BPM 零开销） |
 | [ADR-002](ADR-002-layered-architecture.md) | 分层架构与组合根 | Accepted | 2026-11-09 | Core / Infrastructure / App 单向依赖，能力经接口暴露，AppHost 统一装配 |
 | [ADR-003](ADR-003-files-are-truth.md) | 文件即真相——标签、封面与元数据缓存 | Accepted | 2026-11-09（2026-11-21 补充容量上限；2026-11-25 增补手动 BPM 状态） | 标签 / 时长 / 封面从文件读取，数据库只做缓存；播放计数 / 评分及未落盘手动修正 BPM（ADR-034）等软件状态除外；封面缓存键由 `CoverKeyFactory` 生成；封面缓存内存上限 1 GB（字节 LRU）+ 磁盘上限默认 2 GB，解码尺寸随 DPI |
-| [ADR-004](ADR-004-playlist-model.md) | 播放列表模型（普通 / 智能 / 默认） | Accepted | 2026-11-09 | 普通列表存显式条目，智能列表存条件；默认列表由外部打开覆盖；媒体库外条目由 ADR-018 刷新 |
+| [ADR-004](ADR-004-playlist-model.md) | 播放列表模型（普通 / 智能 / 默认） | Accepted | 2026-11-09（2026-12-02 增补 schema v7 索引） | 普通列表存显式条目，智能列表存条件；默认列表由外部打开覆盖；媒体库外条目由 ADR-018 刷新；schema v7 新增 `IX_playlist_items_TrackPath` |
 | [ADR-005](ADR-005-playlist-view-layouts.md) | 每个播放列表独立的显示布局与预设 | Accepted | 2026-11-09 | 每个播放列表独立记忆列显示 / 宽度 / 顺序 / 排序，全局预设可复用；排序列只需能映射到 `ColumnCatalog`，允许隐藏列排序 |
 | [ADR-006](ADR-006-settings-vs-library.md) | 配置与媒体库分离、缓存目录可配置 | Accepted | 2026-11-09 | `settings.json` 与 `library.db` 分离；默认便携到 exe 旁 `EchoGarageData`；导出配置不含媒体库内容 |
 | [ADR-007](ADR-007-file-watching.md) | 文件监听与缓存失效 | Accepted | 2026-11-09 | FileSystemWatcher + 去抖，增量比对大小与修改时间；封面失效规则见 ADR-003 |
 | [ADR-008](ADR-008-single-instance-default-player.md) | 单实例与默认播放器行为 | Accepted | 2026-11-09 | 命名互斥体 + 管道转发；文件关联是可选、手动、按格式勾选的操作，只写打开方式候选，不覆盖默认处理程序 |
-| [ADR-009](ADR-009-wasapi-audio-pipeline.md) | WASAPI 音频管线 | Accepted | 2026-11-09 | 共享模式走混音格式；独占模式按设备格式阶梯重采样，失败回退共享；解码器为共享句柄的 `SharedAudioFileReader`（ADR-020） |
+| [ADR-009](ADR-009-wasapi-audio-pipeline.md) | WASAPI 音频管线 | Accepted | 2026-11-09（2026-11-22 修订 §8；2026-12-02 修订 §4 独占回退共享） | 共享模式走混音格式；独占模式按设备格式阶梯重采样，失败临时回退共享（不改写设置并状态栏提示）；解码器为共享句柄的 `SharedAudioFileReader`（ADR-020） |
 | [ADR-010](ADR-010-metadata-cache-invalidation.md) | 媒体库缓存的“可用性”失效条件 | Accepted | 2026-11-11 | 缓存行缺少时长（`DurationMs <= 0`）视为失效并在扫描时重建；启动时自动修复旧缓存 |
 | [ADR-012](ADR-012-test-playback-volume.md) | 测试运行时的输出音量 | Accepted | 2026-11-12 | 实际运行并播放音频的测试必须先静音 / 调到最低音量（音量相关测试除外），并使用独立数据目录副本 |
 | [ADR-013](ADR-013-secondary-row-info-and-composer.md) | 列表行次要信息与作曲家标签 | Accepted | 2026-11-14 | 每列可选次行复合格式（20 个占位符，默认关闭、填格式自动启用）；Composer 标签贯通文件 / 缓存 / 编辑；SQLite schema v2（v3 / v4 见 ADR-014）；两行渲染 |
 | [ADR-014](ADR-014-cache-repair-migrations.md) | 缓存修复迁移：schema v3 回填作曲家 / schema v4 Apple 音轨号自愈 | Accepted | 2026-11-14（2026-11-18 并入 schema v4，原 ADR-029） | 统一以 `DurationMs <= 0` = 缓存失效：schema v3 把 `FolderId IS NOT NULL` 的旧行清零回填 Composer；schema v4 把 `.m4a/.mp4/.m4b` 且 `TrackNumber = 0` 的行清零，重读旧式 Apple 音轨号 |
 | [ADR-015](ADR-015-waveform-seekbar.md) | 播放进度条的波形视图（Waveform Seek Bar） | Accepted | 2026-11-14（2026-11-16 并入原 ADR-015-A1 / A2；2026-11-21 修订几何与已播放区绘制） | 进度条可切整曲三频段波形：三层堆叠、动态范围窗口只向下放宽（`MinimumStretchDb` 30 dB）、已播放区 26% 观感（单遍绘制 + 轨道底色覆盖）、每频段一条阶梯折线 `StreamGeometry`、50 列/秒 EGWV 缓存 + LRU、点击 / 拖动跳转 |
-| [ADR-016](ADR-016-search-hotkeys-playback-mode.md) | 列表搜索、可配置与全局快捷键、播放模式、年份原文显示、媒体键、播放列表管理与单曲循环 | Accepted | 2026-11-14（2026-11-19 并入原 ADR-026；2026-11-24 批准修订 A1） | 列宽拖拽即时落盘；内联搜索 + Ctrl+F 高级搜索；快捷键可配置且可选全局注册；播放模式三态（顺序 / 随机 / 单曲循环）；年份保留原文 `YearText`（不落库）；媒体键默认控制播放；媒体库 / 播放列表导航右键管理；标点键与小键盘运算符可绑定；音量 ±5% 快捷键与滚轮共用步进 |
+| [ADR-016](ADR-016-search-hotkeys-playback-mode.md) | 列表搜索、可配置与全局快捷键、播放模式、年份原文显示、媒体键、播放列表管理与单曲循环 | Accepted | 2026-11-14（2026-11-19 并入原 ADR-026；2026-11-24 批准修订 A1；2026-12-02 增补 SMTC） | 列宽拖拽即时落盘；内联搜索 + Ctrl+F 高级搜索；快捷键可配置且可选全局注册；播放模式三态（顺序 / 随机 / 单曲循环）；年份保留原文 `YearText`（不落库）；媒体键默认控制播放；媒体库 / 播放列表导航右键管理；标点键与小键盘运算符可绑定；音量 ±5% 快捷键与滚轮共用步进；纯 WinRT COM 互操作集成 Windows SMTC |
 | [ADR-017](ADR-017-audio-conversion.md) | 音频转换（编码转换） | Accepted | 2026-11-14（2026-11-19 由 ADR-028 修订；2026-11-27 修订文件名清洗与结果窗口） | 预设驱动的转换器：格式 / 输出位置 / 文件名模板 / 高质量重采样 / 标签复制，右键与快捷键触发；响度增益与 SSRC 延迟补偿见 ADR-028；`*` 清洗为 `x`，完成 / 取消提示并入进度窗口结果列表 |
 | [ADR-018](ADR-018-track-metadata-refresh.md) | 播放列表外部文件的标签缓存刷新策略 | Accepted | 2026-11-14 | 外部文件缓存行按 `FileSize` + `ModifiedAtUtc` 比对，窗口激活 / 切换来源时后台刷新标签，不阻塞列表加载 |
 | [ADR-019](ADR-019-tag-editor-and-cover-conversion.md) | 标签编辑页重设计、额外标签展示、封面 JPG 转换与多文件批量编辑 | Accepted | 2026-11-14（2026-11-15 修订） | `#` 列显示「碟片号.音轨号」；标签编辑改两列表格 + 其他标签可编辑；封面可转 JPG 并限制最大边长；支持多文件批量编辑 |
@@ -39,7 +39,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-030](ADR-030-file-association-tolerant-registration.md) | 文件关联注册的容错与 Windows 11 候选来源 | Accepted | 2026-11-21（修订 ADR-008 §3） | 逐个扩展名容错注册（单条失败不再中止整批）、按格式回报结果、注册表异常写日志；候选来源补充 Windows 11 的 `UserChoice` / `OpenWithProgids` 判定 |
 | [ADR-031](ADR-031-now-playing-page-and-cover-glow.md) | 「正在播放」页与封面柔光取色 | Accepted | 2026-11-22 | 顶栏 TAB 切换的平行「正在播放」页：左侧封面 + 元数据 + 标签卡片 + 频谱，右侧播放列表按当前播放顺序快照（不分组、不可排序）；封面柔光用 OKLCH 中位切分取色，无彩/失败回退主题强调色，透明度由主题令牌控制，切歌交叉淡入 |
 | [ADR-032](ADR-032-audio-output-device-hotplug.md) | 输出设备热插拔检测与“上次使用的设备”记忆 | Accepted | 2026-11-22（修订 ADR-009 §8） | 专用后台线程 + `IMMNotificationClient` + 250 ms 去抖 + 10 s 兜底轮询；`OutputDeviceId` 只存用户偏好、缺失时回退系统默认且退出不改写、设备恢复后自动切回；播放中切换设备在后台重建输出并从原位置续播，暂停只释放输出、恢复时再重建 |
-| [ADR-033](ADR-033-output-volume-memory-and-ceiling.md) | 按输出设备与模式记忆音量，并按模式设置音量上限 | Accepted | 2026-11-22 | `Volume` 保留全局回落；`DeviceVolumes` 按“实际端点 ID + 模式”记忆显示音量（无记忆回落全局）；`VolumeCeilings` 按模式设 5%–100% 上限，实际增益 = 显示音量 × 上限（滑块 100% = 上限）；不升 schema，旧配置行为不变 |
+| [ADR-033](ADR-033-output-volume-memory-and-ceiling.md) | 按输出设备与模式记忆音量，并按模式设置音量上限 | Accepted | 2026-11-22（2026-12-02 增补音量曲线） | `Volume` 保留全局回落；`DeviceVolumes` 按“实际端点 ID + 模式”记忆显示音量（无记忆回落全局）；`VolumeCeilings` 按模式设 5%–100% 上限，实际增益支持线性（默认）或可选对数感知曲线（0%→0、100%→上限）；不升 schema，旧配置行为不变 |
 | [ADR-034](ADR-034-bpm-measurement-and-caching.md) | 「正在播放」页 BPM 测量、ONNX/DirectML 推理、缓存持久化与 Tap 修正 | Accepted | 2026-11-25（2026-11-26 并入分段 BPM 与 schema v6；2026-11-30 增补 10 段上限与渐变段落聚合；2026-12-02 增补规则半速/倍速计入主 BPM 与 100–200 优选） | 「正在播放」页手动「BPM 测量」按钮；ONNX Runtime DirectML GPU 加速 + CPU 回退，内置 `beat_this_small0.onnx`（MIT）并在设置页提供 `final0` 下载安装指引；懒加载 + 60 s 空闲卸载保非 BPM 零影响；SQLite schema v5/v6 新增 `track_bpm_cache` 表（含速度段落明细、渐变起止速度与半速/倍速标记，清空缓存保护手动修正）；默认 1 位小数；标签卡片内联修正含进度条比例可视化 + 明细列表（>10 有效变速段自动隐藏提示；同向连续渐变聚合为一段，整段计一次变速；规则半速/倍速归入主 BPM 不计变速，时长未超一倍时优先取 100–200 BPM 为主速）+ `÷2`/`×2` + OLS Tap 轻点测速 + 可选 ADR-020 无中断写入文件标签（同步修复 M4A `tmpo`） |
 
 ## 相关长期知识（KB）
@@ -84,3 +84,6 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - 2026-11-30：批准 ADR-034 增补（变速段落上限 5→10 段、渐变段落聚合为一次变速、渐变段以起止速度展示与 JSON 兼容处理）；增补已并入 ADR-034 §10，`2–5` 段旧规则标注为已被取代，提案文件已删除。
 - 2026-12-02：批准 ADR-034 增补（规则半速 / 倍速归入主 BPM 家族、不计入整体变速判断与变速段落计数，详情列表保留半速/倍速提示；较长速度未超过半速/倍速伙伴一倍以上时优先取 `100–200 BPM` 为主速；`BpmSegment` 新增 `IsHalfTime` / `IsDoubleTime` 且不升 schema）；增补已并入 ADR-034 §10，提案文件已删除。
 - 2026-11-27：按 owner 要求修订 ADR-017：文件名清洗中 `*` 单独映射为 `x`（其余非法字符仍为 `_`）；转换完成 / 取消提示并入进度窗口，列表逐行展示 `源文件 → 转换后文件名` 与状态，不再弹完成 / 失败对话框。
+- 2026-12-02：修订 ADR-009 §4：独占模式所有候选格式失败时临时回退共享模式（不改写用户独占设置），记录 `Warn` 日志并通过状态栏提示，仅共享回退也失败时报错。
+- 2026-12-02：增补 ADR-004（经 owner 批准）：SQLite schema v7 为 `playlist_items(TrackPath)` 新增索引 `IX_playlist_items_TrackPath`，加速按路径清理与改名同步。
+- 2026-12-02：增补 ADR-016 §5.5（纯 WinRT COM 互操作集成 Windows SMTC，零新增依赖）与 ADR-033（可选对数音量曲线 `VolumeCurve`，保留模式上限语义与配置向后兼容）。
