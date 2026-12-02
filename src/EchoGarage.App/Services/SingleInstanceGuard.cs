@@ -14,6 +14,7 @@ public sealed class SingleInstanceGuard : IDisposable
 {
     private const string MutexName = @"Local\EchoGarage.SingleInstance";
     private const string PipeNamePrefix = "EchoGarage.Ipc.";
+    private const string ActivateToken = "\u0001ACTIVATE";
 
     private Mutex? _mutex;
     private CancellationTokenSource? _serverCts;
@@ -42,16 +43,13 @@ public sealed class SingleInstanceGuard : IDisposable
     public bool ForwardToPrimary(IReadOnlyList<string> args)
     {
         var files = FileArgumentParser.ExtractAudioFiles(args);
-        if (files.Count == 0)
-        {
-            return true;
-        }
 
         try
         {
             using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
             client.Connect(1500);
             using var writer = new StreamWriter(client, Encoding.UTF8);
+            writer.WriteLine(ActivateToken);
             foreach (var file in files)
             {
                 writer.WriteLine(file);
@@ -92,9 +90,14 @@ public sealed class SingleInstanceGuard : IDisposable
                     }
                 }
 
-                if (lines.Count > 0)
+                var activated = lines.Any(item => string.Equals(item, ActivateToken, StringComparison.Ordinal));
+                var files = lines
+                    .Where(item => !string.Equals(item, ActivateToken, StringComparison.Ordinal))
+                    .ToList();
+
+                if (lines.Count > 0 || activated)
                 {
-                    onFilesReceived(lines);
+                    onFilesReceived(files);
                 }
             }
             catch (OperationCanceledException)

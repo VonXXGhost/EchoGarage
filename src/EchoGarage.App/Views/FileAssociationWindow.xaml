@@ -26,8 +26,8 @@
         </StackPanel>
 
         <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,14,0,6">
-            <Button Content="全选" Style="{StaticResource FlatButton}" Click="OnSelectAll" />
-            <Button Content="全不选" Style="{StaticResource FlatButton}" Click="OnSelectNone" />
+            <Button Content="全选" Style="{StaticResource SecondaryButton}" Click="OnSelectAll" Margin="0,0,8,0" />
+            <Button Content="全不选" Style="{StaticResource SecondaryButton}" Click="OnSelectNone" />
         </StackPanel>
 
         <Border Grid.Row="2" Background="{DynamicResource PanelBackgroundBrush}"
@@ -43,10 +43,10 @@
             <TextBlock x:Name="StatusText" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11"
                        TextWrapping="Wrap" Margin="0,6,0,0" />
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
-                <Button Content="打开 Windows 默认应用" Style="{StaticResource FlatButton}" Click="OnOpenDefaultApps" />
-                <Button Content="取消注册" Style="{StaticResource FlatButton}" Click="OnUnregister" Margin="8,0,0,0" />
+                <Button Content="打开 Windows 默认应用" Style="{StaticResource SecondaryButton}" Click="OnOpenDefaultApps" />
+                <Button Content="取消注册" Style="{StaticResource DangerButton}" Click="OnUnregister" Margin="8,0,0,0" />
+                <Button Content="关闭" Style="{StaticResource SecondaryButton}" Click="OnClose" IsCancel="True" Margin="8,0,0,0" />
                 <Button Content="注册选中格式" Style="{StaticResource AccentButton}" Click="OnRegister" Margin="8,0,0,0" />
-                <Button Content="关闭" Style="{StaticResource FlatButton}" Click="OnClose" IsCancel="True" Margin="8,0,0,0" />
             </StackPanel>
         </StackPanel>
     </Grid>

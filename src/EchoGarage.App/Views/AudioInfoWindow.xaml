@@ -44,9 +44,14 @@
                                TextTrimming="CharacterEllipsis"
                                ToolTip="{Binding Summary}" />
                 </StackPanel>
-                <Button Grid.Column="1" Content="关闭" Style="{StaticResource FlatButton}"
-                        VerticalAlignment="Top" Click="OnCloseClick"
-                        AutomationProperties.AutomationId="AudioInfoClose" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                    <Button x:Name="CopyReportButton" Content="复制诊断信息" Style="{StaticResource SecondaryButton}"
+                            Click="OnCopyReportClick" Margin="0,0,8,0"
+                            AutomationProperties.AutomationId="AudioInfoCopyReport" />
+                    <Button Content="关闭" Style="{StaticResource SecondaryButton}"
+                            Click="OnCloseClick"
+                            AutomationProperties.AutomationId="AudioInfoClose" />
+                </StackPanel>
             </Grid>
         </Border>
 

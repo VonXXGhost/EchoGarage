@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     private double _albumPanelWidth = 320;
     private double _sidebarWidth = 236;
     private bool _closing;
+    private bool _shutdownCompleted;
     private DateTime _scrollBurstWindow = DateTime.MinValue;
     private int _scrollBurstEvents;
     private double _scrollBurstTravel;
@@ -217,9 +218,16 @@ public partial class MainWindow : Window
     private void ApplyNowPlayingPageChrome()
     {
         var nowPlaying = _vm.IsNowPlayingPageActive;
-        if (!nowPlaying && SidebarColumn.Width.Value >= 170)
+        if (nowPlaying)
         {
-            _sidebarWidth = Math.Clamp(SidebarColumn.Width.Value, 170, 420);
+            if (SidebarColumn.ActualWidth >= 170)
+            {
+                _sidebarWidth = Math.Clamp(SidebarColumn.ActualWidth, 170, 420);
+            }
+            else if (SidebarColumn.Width.Value >= 170)
+            {
+                _sidebarWidth = Math.Clamp(SidebarColumn.Width.Value, 170, 420);
+            }
         }
 
         SidebarColumn.MinWidth = nowPlaying ? 0 : 170;
@@ -332,17 +340,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            var width = Math.Max(1, (int)Math.Round(ActualWidth));
-            var height = Math.Max(1, (int)Math.Round(ActualHeight));
-            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(
-                width, height, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-            bitmap.Render(this);
-
-            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-            using var stream = File.Create(path);
-            encoder.Save(stream);
+            var (width, height) = Diagnostics.SaveWindowVisual(this, path);
             _host.Logger.Info($"Screenshot saved to {path} ({width}x{height}).");
         }
         catch (Exception ex)
@@ -374,7 +372,8 @@ public partial class MainWindow : Window
 
         Left = left;
         Top = top;
-        SidebarColumn.Width = new GridLength(Math.Clamp(settings.SidebarWidth, 170, 420));
+        _sidebarWidth = Math.Clamp(settings.SidebarWidth, 170, 420);
+        SidebarColumn.Width = new GridLength(_sidebarWidth);
         _albumPanelWidth = Math.Clamp(settings.AlbumPanelWidth, 240, 520);
         ApplyAlbumPanelWidth(_vm.ShowPlaylistAlbumPanel);
 
@@ -864,6 +863,19 @@ public partial class MainWindow : Window
         }
 
         var items = menu.Items.OfType<MenuItem>().ToList();
+        var hasPlayableTargets = _vm.GetFileOperationTargets().Any(r => !r.IsMissing);
+        var enqueueNext = items.FirstOrDefault(item => item.Header as string == "下一首播放");
+        if (enqueueNext is not null)
+        {
+            enqueueNext.IsEnabled = hasPlayableTargets;
+        }
+
+        var enqueueLast = items.FirstOrDefault(item => item.Header as string == "加入待播队列");
+        if (enqueueLast is not null)
+        {
+            enqueueLast.IsEnabled = hasPlayableTargets;
+        }
+
         var remove = items.FirstOrDefault(item => item.Header as string == "移除列表");
         if (remove is not null)
         {
@@ -1286,32 +1298,40 @@ public partial class MainWindow : Window
         if (_marqueeGrid is not null)
         {
             var desired = new HashSet<object>();
-            for (var i = 0; i < _marqueeGrid.Items.Count; i++)
+            foreach (var row in EnumerateDescendants<DataGridRow>(_marqueeGrid))
             {
-                if (_marqueeGrid.ItemContainerGenerator.ContainerFromIndex(i) is DataGridRow row &&
-                    row.IsVisible &&
-                    Intersects(row, rect))
+                if (row.IsVisible && Intersects(row, rect))
                 {
                     desired.Add(row.Item);
                 }
             }
 
-            foreach (var item in _marqueeGrid.SelectedItems.Cast<object>().ToList())
+            var currentSelected = new HashSet<object>(_marqueeGrid.SelectedItems.Cast<object>());
+            _suppressSelectionSync = true;
+            try
             {
-                if (!desired.Contains(item) && !(_marqueeAdditive && _marqueeBaseItems.Contains(item)))
+                foreach (var item in currentSelected)
                 {
-                    _marqueeGrid.SelectedItems.Remove(item);
+                    if (!desired.Contains(item) && !(_marqueeAdditive && _marqueeBaseItems.Contains(item)))
+                    {
+                        _marqueeGrid.SelectedItems.Remove(item);
+                    }
+                }
+
+                foreach (var item in desired)
+                {
+                    if (!currentSelected.Contains(item))
+                    {
+                        _marqueeGrid.SelectedItems.Add(item);
+                    }
                 }
             }
-
-            foreach (var item in desired)
+            finally
             {
-                if (!_marqueeGrid.SelectedItems.Contains(item))
-                {
-                    _marqueeGrid.SelectedItems.Add(item);
-                }
+                _suppressSelectionSync = false;
             }
 
+            SyncSelectedRows(_marqueeGrid.SelectedItems, Array.Empty<object>());
             return;
         }
 
@@ -1320,20 +1340,30 @@ public partial class MainWindow : Window
             return;
         }
 
-        foreach (var item in EnumerateDescendants<ListViewItem>(_marqueeList))
+        _suppressSelectionSync = true;
+        try
         {
-            if (!item.IsVisible)
+            foreach (var item in EnumerateDescendants<ListViewItem>(_marqueeList))
             {
-                continue;
-            }
+                if (!item.IsVisible)
+                {
+                    continue;
+                }
 
-            var shouldSelect = Intersects(item, rect) ||
-                               (_marqueeAdditive && _marqueeBaseItems.Contains(item.DataContext));
-            if (item.IsSelected != shouldSelect)
-            {
-                item.IsSelected = shouldSelect;
+                var shouldSelect = Intersects(item, rect) ||
+                                   (_marqueeAdditive && _marqueeBaseItems.Contains(item.DataContext));
+                if (item.IsSelected != shouldSelect)
+                {
+                    item.IsSelected = shouldSelect;
+                }
             }
         }
+        finally
+        {
+            _suppressSelectionSync = false;
+        }
+
+        SyncSelectedRows(_marqueeList.SelectedItems, Array.Empty<object>());
     }
 
     private bool Intersects(FrameworkElement element, Rect rect)
@@ -1967,6 +1997,32 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
+    private void OnEnqueueNextClick(object sender, RoutedEventArgs e) =>
+        _vm.EnqueueNext(_vm.GetFileOperationTargets());
+
+    private void OnEnqueueLastClick(object sender, RoutedEventArgs e) =>
+        _vm.EnqueueLast(_vm.GetFileOperationTargets());
+
+    private void OnQueueBadgeClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button || !_vm.HasQueuedTracks)
+        {
+            return;
+        }
+
+        var menu = new ContextMenu { DataContext = _vm };
+        var clearItem = new MenuItem
+        {
+            Header = "清空待播队列",
+            Command = _vm.ClearQueueCommand
+        };
+        menu.Items.Add(clearItem);
+        menu.PlacementTarget = button;
+        menu.Placement = PlacementMode.Top;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
     private async void OnAddToPlaylistClick(object sender, RoutedEventArgs e) =>
         await _vm.AddSelectedToPlaylistCommand.ExecuteAsync(null);
 
@@ -2343,14 +2399,37 @@ public partial class MainWindow : Window
     // =====================================================================
     // External files (Explorer "open with") and lifecycle
     // =====================================================================
-    public void HandleExternalFiles(IReadOnlyList<string> paths)
+    public void BringToForeground()
     {
+        if (!IsVisible)
+        {
+            Show();
+        }
+
         if (WindowState == WindowState.Minimized)
         {
             WindowState = WindowState.Normal;
         }
 
         Activate();
+        if (!IsActive)
+        {
+            Topmost = true;
+            Topmost = false;
+            Activate();
+        }
+
+        Focus();
+    }
+
+    public void HandleExternalFiles(IReadOnlyList<string> paths)
+    {
+        BringToForeground();
+        if (paths.Count == 0)
+        {
+            return;
+        }
+
         _ = _vm.HandleExternalFilesAsync(paths);
     }
 
@@ -2363,6 +2442,12 @@ public partial class MainWindow : Window
 
     private async void OnClosing(object? sender, CancelEventArgs e)
     {
+        if (_shutdownCompleted)
+        {
+            return;
+        }
+
+        e.Cancel = true;
         if (_closing)
         {
             return;
@@ -2380,6 +2465,7 @@ public partial class MainWindow : Window
             {
                 _vm.PersistCurrentLayout();
             }
+
             var settings = _host.Settings.Current;
             settings.WindowMaximized = WindowState == WindowState.Maximized;
             if (WindowState == WindowState.Normal)
@@ -2390,7 +2476,12 @@ public partial class MainWindow : Window
                 settings.WindowTop = Top;
             }
 
-            settings.SidebarWidth = SidebarColumn.ActualWidth;
+            if (!_vm.IsNowPlayingPageActive && SidebarColumn.ActualWidth >= 170)
+            {
+                _sidebarWidth = Math.Clamp(SidebarColumn.ActualWidth, 170, 420);
+            }
+
+            settings.SidebarWidth = _sidebarWidth;
             if (_vm.ShowAlbumPanel && AlbumPanelColumn.ActualWidth > 0)
             {
                 _albumPanelWidth = Math.Clamp(AlbumPanelColumn.ActualWidth, 240, 520);
@@ -2407,6 +2498,8 @@ public partial class MainWindow : Window
         finally
         {
             _vm.Dispose();
+            _shutdownCompleted = true;
+            _ = Dispatcher.BeginInvoke(new Action(Close));
         }
     }
 
@@ -2416,6 +2509,7 @@ public partial class MainWindow : Window
         TryEnableDarkTitleBar();
         // Global hotkeys need the window handle, which only exists from this point on.
         _hotkeys.Initialize(this);
+        _host.SystemMediaControls.AttachWindow(new WindowInteropHelper(this).Handle);
     }
 
     private void TryEnableDarkTitleBar()

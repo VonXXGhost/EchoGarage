@@ -1,0 +1,1583 @@
+using System.Diagnostics;
+using System.Windows.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using EchoGarage.Core.Abstractions;
+using EchoGarage.Core.Models;
+using EchoGarage.Core.Services;
+
+namespace EchoGarage.App.ViewModels;
+
+public sealed partial class MainViewModel
+{
+    private readonly DispatcherTimer _watcherTimer;
+    private readonly HashSet<string> _pendingWatchPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pendingRescanFolders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pendingDeletedDirChecks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _suppressedWatchPaths = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _scanCts;
+    private bool _refreshingTracks;
+    private DateTime _lastTrackRefreshUtc = DateTime.MinValue;
+
+    [ObservableProperty]
+    private double _scanProgress;
+
+    [ObservableProperty]
+    private bool _isScanning;
+
+    [ObservableProperty]
+    private string _librarySummary = "媒体库 0 首";
+
+    // =====================================================================
+    // Library, scanning and file watching
+    // =====================================================================
+
+    [RelayCommand]
+    private async Task AddLibraryFolderAsync()
+    {
+        var folder = _dialogs.PickFolder("选择要加入媒体库的文件夹");
+        if (folder is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var existingFolders = await _host.LibraryRepository.GetFoldersAsync();
+            var overlapping = existingFolders.FirstOrDefault(f => PathUtil.FoldersOverlap(f.Path, folder));
+            if (overlapping is not null &&
+                !_dialogs.Confirm($"该文件夹与媒体库中已有的目录重叠：\n{overlapping.Path}\n\n重叠会导致同一批文件被重复扫描，仍要添加吗？"))
+            {
+                return;
+            }
+
+            var added = await _host.LibraryRepository.AddFolderAsync(folder);
+            await ReloadSourcesAsync();
+            var node = Sources.FirstOrDefault(s => s.Kind == SourceKind.Folder && s.Folder?.Id == added.Id);
+            if (node is not null)
+            {
+                await SelectSourceAsync(node);
+            }
+
+            _host.Watcher.Stop();
+            _host.Watcher.Start(await _host.LibraryRepository.GetFoldersAsync());
+            await ScanFolderAsync(added);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Adding library folder failed", ex);
+            _dialogs.Error($"添加文件夹失败：{ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private async Task ScanLibraryAsync()
+    {
+        await ScanLibraryAsync(silent: false);
+    }
+
+    private async Task ScanLibraryAsync(bool silent, bool repair = false)
+    {
+        if (IsScanning)
+        {
+            return;
+        }
+
+        var folders = await _host.LibraryRepository.GetFoldersAsync();
+        if (folders.Count == 0)
+        {
+            if (!silent)
+            {
+                SetStatus("媒体库还没有文件夹，请先添加");
+            }
+
+            return;
+        }
+
+        IsScanning = true;
+        IsBusy = true;
+        if (repair)
+        {
+            SetStatus("正在修复媒体库标签…");
+        }
+
+        _scanCts?.Dispose();
+        _scanCts = new CancellationTokenSource();
+        var token = _scanCts.Token;
+        try
+        {
+            var progress = new Progress<ScanProgress>(p =>
+            {
+                ScanProgress = p.Percent;
+                if (!string.IsNullOrEmpty(p.CurrentFile))
+                {
+                    SetStatus($"扫描中 {p.Processed}/{p.Total}：{System.IO.Path.GetFileName(p.CurrentFile)}");
+                }
+            });
+
+            var changedTracks = 0;
+            foreach (var folder in folders)
+            {
+                token.ThrowIfCancellationRequested();
+                var result = await _host.Scanner.ScanFolderAsync(folder, progress, token);
+                changedTracks += result.Added + result.Removed;
+                _host.Logger.Info($"Folder scan {folder.Path}: +{result.Added}/-{result.Removed} in {result.Elapsed.TotalSeconds:F1}s");
+            }
+
+            // 扫描没有实际变化时不要重载列表：重启后的首次扫描通常什么也没变，
+            // 重载会把启动时已经定位好的选中行滚出可视区域（还会白白重建一次列表）。
+            if (changedTracks > 0)
+            {
+                await ReloadSourcesAsync();
+                await RefreshCurrentSourceAsync(preserveSelection: true);
+            }
+            else
+            {
+                _host.Logger.Debug("Library scan found no changes; keeping the current list");
+            }
+
+            SetStatus(repair ? "媒体库标签已修复" : "媒体库扫描完成");
+            if (repair)
+            {
+                _host.Logger.Info("Metadata repair scan completed.");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus("扫描已取消");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Library scan failed", ex);
+            SetStatus($"扫描失败：{ex.Message}");
+        }
+        finally
+        {
+            IsScanning = false;
+            IsBusy = false;
+            ScanProgress = 0;
+        }
+    }
+
+    private async Task ScanFolderAsync(LibraryFolder folder)
+    {
+        IsScanning = true;
+        var progress = new Progress<ScanProgress>(p =>
+        {
+            ScanProgress = p.Percent;
+            if (!string.IsNullOrEmpty(p.CurrentFile))
+            {
+                SetStatus($"导入中 {p.Processed}/{p.Total}");
+            }
+        });
+        try
+        {
+            var result = await _host.Scanner.ScanFolderAsync(folder, progress, CancellationToken.None);
+            await ReloadSourcesAsync();
+            await RefreshCurrentSourceAsync(preserveSelection: true);
+            SetStatus($"已导入 {result.Added} 首歌曲（{result.Elapsed.TotalSeconds:F1} 秒）");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error($"Scanning {folder.Path} failed", ex);
+            SetStatus($"扫描失败：{ex.Message}");
+        }
+        finally
+        {
+            IsScanning = false;
+            ScanProgress = 0;
+        }
+    }
+
+    [RelayCommand]
+    private async Task RescanAsync()
+    {
+        await ScanLibraryAsync();
+    }
+
+    private void SuppressWatchPath(string path, TimeSpan? duration = null)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        var expiry = DateTime.UtcNow + (duration ?? TimeSpan.FromSeconds(3));
+        lock (_pendingWatchPaths)
+        {
+            PruneSuppressedWatchPaths();
+            _suppressedWatchPaths[path] = expiry;
+        }
+    }
+
+    private void PruneSuppressedWatchPaths()
+    {
+        if (_suppressedWatchPaths.Count == 0)
+        {
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        var expired = _suppressedWatchPaths
+            .Where(kv => kv.Value <= now)
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (var key in expired)
+        {
+            _suppressedWatchPaths.Remove(key);
+        }
+    }
+
+    private void OnLibraryFileChanged(object? sender, LibraryTrackChangedEventArgs e)
+    {
+        lock (_pendingWatchPaths)
+        {
+            switch (e.Kind)
+            {
+                case LibraryChangeKind.Overflow:
+                    _pendingRescanFolders.Add(e.Path);
+                    break;
+                case LibraryChangeKind.DirectoryChanged:
+                    if (Directory.Exists(e.Path))
+                    {
+                        _pendingRescanFolders.Add(e.Path);
+                    }
+                    else
+                    {
+                        _pendingDeletedDirChecks.Add(e.Path);
+                    }
+
+                    break;
+                default:
+                    PruneSuppressedWatchPaths();
+                    if (_suppressedWatchPaths.TryGetValue(e.Path, out var until) && until > DateTime.UtcNow)
+                    {
+                        return;
+                    }
+
+                    _pendingWatchPaths.Add(e.Path);
+                    break;
+            }
+        }
+
+        _dispatcher.BeginInvoke(new Action(() =>
+        {
+            _watcherTimer.Stop();
+            _watcherTimer.Start();
+        }), DispatcherPriority.Background);
+    }
+
+    private void OnWatcherTick(object? sender, EventArgs e)
+    {
+        _watcherTimer.Stop();
+        List<string> paths;
+        List<string> rescanFolders;
+        List<string> deletedDirChecks;
+        lock (_pendingWatchPaths)
+        {
+            paths = _pendingWatchPaths.ToList();
+            rescanFolders = _pendingRescanFolders.ToList();
+            deletedDirChecks = _pendingDeletedDirChecks.ToList();
+            _pendingWatchPaths.Clear();
+            _pendingRescanFolders.Clear();
+            _pendingDeletedDirChecks.Clear();
+        }
+
+        if (paths.Count == 0 && rescanFolders.Count == 0 && deletedDirChecks.Count == 0)
+        {
+            return;
+        }
+
+        _ = ProcessWatchedChangesAsync(paths, rescanFolders, deletedDirChecks);
+    }
+
+    private async Task ProcessWatchedChangesAsync(
+        IReadOnlyList<string> paths,
+        IReadOnlyList<string> rescanPaths,
+        IReadOnlyList<string> deletedDirChecks)
+    {
+        try
+        {
+            var folders = await _host.LibraryRepository.GetFoldersAsync();
+            var foldersToScan = new Dictionary<long, LibraryFolder>();
+            foreach (var rescanPath in rescanPaths)
+            {
+                var folder = folders.FirstOrDefault(f =>
+                    PathUtil.IsUnderFolder(rescanPath, f.Path) ||
+                    string.Equals(rescanPath, f.Path, StringComparison.OrdinalIgnoreCase));
+                if (folder is not null)
+                {
+                    foldersToScan[folder.Id] = folder;
+                }
+            }
+
+            foreach (var dirPath in deletedDirChecks)
+            {
+                var tracked = await _host.LibraryRepository.GetTracksInDirectoryAsync(dirPath);
+                if (tracked.Count == 0)
+                {
+                    continue;
+                }
+
+                var folder = folders.FirstOrDefault(f =>
+                    PathUtil.IsUnderFolder(dirPath, f.Path) ||
+                    string.Equals(dirPath, f.Path, StringComparison.OrdinalIgnoreCase));
+                if (folder is not null)
+                {
+                    foldersToScan[folder.Id] = folder;
+                }
+            }
+
+            var changed = false;
+            var changeCount = 0;
+            foreach (var folder in foldersToScan.Values)
+            {
+                var result = await _host.Scanner.ScanFolderAsync(folder);
+                changeCount += result.Added + result.Updated + result.Removed;
+                changed = true;
+            }
+
+            foreach (var path in paths)
+            {
+                if (foldersToScan.Values.Any(f => PathUtil.IsUnderFolder(path, f.Path)))
+                {
+                    continue;
+                }
+
+                var existing = await _host.LibraryRepository.GetTrackByPathAsync(path);
+                _host.Covers?.Invalidate(existing?.CoverKey);
+                _host.CoverImages.Invalidate(existing?.CoverKey);
+                _host.Waveforms.Invalidate(path);
+
+                if (File.Exists(path))
+                {
+                    var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(path, f.Path));
+                    if (folder is null)
+                    {
+                        continue;
+                    }
+
+                    var updated = await _host.Scanner.IndexFileAsync(path, inLibrary: true, folder.Id);
+                    if (updated is not null)
+                    {
+                        _host.Covers?.Invalidate(updated.CoverKey);
+                        _host.CoverImages.Invalidate(updated.CoverKey);
+                        if (CurrentRow is { } current &&
+                            string.Equals(current.Track.Path, path, StringComparison.OrdinalIgnoreCase))
+                        {
+                            current.UpdateTrack(updated);
+                            UpdateNowPlayingMetadata(current);
+                            BeginNowPlayingCoverLoad(updated);
+                            BeginNowPlayingBpmLoad(updated);
+                        }
+                    }
+
+                    changed = true;
+                    changeCount++;
+                }
+                else
+                {
+                    await _host.LibraryRepository.MarkTrackMissingAsync(path);
+                    changed = true;
+                    changeCount++;
+                }
+            }
+
+            if (changed)
+            {
+                _host.TagSuggestions.Invalidate();
+                await ReloadSourcesAsync();
+                await RefreshCurrentSourceAsync(preserveSelection: true);
+                _host.Logger.Info($"Library synchronized after external change(s): {changeCount} item(s).");
+                SetStatus(changeCount > 0
+                    ? $"媒体库已同步：{changeCount} 个文件变化"
+                    : "媒体库已重新同步");
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Processing watched file changes failed", ex);
+        }
+    }
+
+    public async Task RefreshCurrentSourceAsync(bool preserveSelection = false)
+    {
+        if (SelectedSource is null)
+        {
+            return;
+        }
+
+        var selectedRowPath = preserveSelection ? SelectedRow?.Track.Path : null;
+        var selectedPaths = preserveSelection
+            ? Tracks.Where(t => IsRowSelected(t)).Select(t => t.Track.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
+        // SelectedRow is normally also flagged in SelectedRows, but startup restoration assigns
+        // it directly before the controls have synchronized, so preserve it explicitly.
+        if (selectedPaths is not null && selectedRowPath is not null)
+        {
+            selectedPaths.Add(selectedRowPath);
+        }
+
+        var source = SelectedSource;
+        var loadStopwatch = Stopwatch.StartNew();
+        var tracks = await LoadTracksForSourceAsync(source);
+        var databaseMilliseconds = loadStopwatch.Elapsed.TotalMilliseconds;
+
+        // The user may have switched to another source while the rows were loading; applying the
+        // old rows now would overwrite the newly selected list.
+        if (!IsSameSource(source, SelectedSource))
+        {
+            return;
+        }
+
+        await ApplyTracksAsync(tracks, source, databaseMilliseconds: databaseMilliseconds);
+        if (selectedPaths is { Count: > 0 })
+        {
+            foreach (var row in Tracks.Where(r => selectedPaths.Contains(r.Track.Path)))
+            {
+                row.IsSelected = true;
+            }
+        }
+
+        if (selectedRowPath is not null)
+        {
+            SelectedRow = Tracks.FirstOrDefault(r =>
+                string.Equals(r.Track.Path, selectedRowPath, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>
+    /// Re-indexes visible rows whose cached metadata no longer matches the file on disk.
+    /// Files outside every library folder (for example files added directly to a playlist) are
+    /// never visited by the library scanner or the file watcher, so their tags would otherwise
+    /// stay stale forever. Runs in the background and is throttled because it is also triggered
+    /// when the window is activated.
+    /// </summary>
+    public async Task RefreshStaleTracksAsync(bool force = false)
+    {
+        if (_refreshingTracks || _isDisposed || Tracks.Count == 0)
+        {
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (!force && now - _lastTrackRefreshUtc < TimeSpan.FromSeconds(2))
+        {
+            return;
+        }
+
+        _refreshingTracks = true;
+        _lastTrackRefreshUtc = now;
+        try
+        {
+            var source = SelectedSource;
+            var rows = Tracks.ToList();
+            // FileInfo lookups and tag reads must not block the UI thread for large playlists.
+            var changed = await Task.Run(async () =>
+            {
+                var count = 0;
+                foreach (var row in rows)
+                {
+                    var track = row.Track;
+                    FileInfo info;
+                    try
+                    {
+                        info = new FileInfo(track.Path);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (!info.Exists || !TrackRefresh.NeedsRefresh(track, info.Length, info.LastWriteTimeUtc))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        await _host.Scanner.IndexFileAsync(track.Path, track.IsInLibrary, track.FolderId);
+                        count++;
+                    }
+                    catch (Exception ex)
+                    {
+                        _host.Logger.Warn($"Refreshing track metadata failed: {track.Path} ({ex.Message})");
+                    }
+                }
+
+                return count;
+            });
+
+            if (changed > 0 && IsSameSource(source, SelectedSource))
+            {
+                await RefreshCurrentSourceAsync(preserveSelection: true);
+                _host.Logger.Info($"Refreshed metadata for {changed} track(s) from disk.");
+                SetStatus($"已刷新 {changed} 个文件的标签信息");
+            }
+        }
+        finally
+        {
+            _refreshingTracks = false;
+        }
+    }
+
+    // =====================================================================
+    // Files and playlist items
+    // =====================================================================
+
+    [RelayCommand]
+    private async Task AddFilesAsync()
+    {
+        var files = _dialogs.PickAudioFiles();
+        if (files.Count > 0)
+        {
+            await AddFilesToCurrentPlaylistAsync(files);
+        }
+    }
+
+    public async Task AddFilesToCurrentPlaylistAsync(
+        IEnumerable<string> paths,
+        bool playFirst = false,
+        bool skipExisting = false)
+    {
+        if (SelectedSource?.Kind == SourceKind.Playlist && SelectedSource.IsSmart)
+        {
+            SetStatus("智能播放列表不允许手动添加歌曲");
+            return;
+        }
+
+        // 先确定目标播放列表：当前选中普通播放列表则写入该列表，否则按 ADR-004 追加到默认播放列表。
+        var isCurrentPlaylist = SelectedSource?.Kind == SourceKind.Playlist && SelectedSource.Playlist is not null;
+        var targetPlaylist = isCurrentPlaylist
+            ? SelectedSource!.Playlist
+            : await _host.PlaylistRepository.GetDefaultPlaylistAsync();
+        if (targetPlaylist is null)
+        {
+            SetStatus("找不到默认播放列表");
+            return;
+        }
+
+        IReadOnlyList<string> files;
+        var skippedExisting = 0;
+        if (skipExisting)
+        {
+            var existingPaths = await _host.PlaylistRepository.GetPlaylistItemPathsAsync(targetPlaylist.Id);
+            var filtered = PlaylistImportFilter.FilterNewAudioPaths(paths, existingPaths);
+            files = filtered.PathsToAdd;
+            skippedExisting = filtered.SkippedExistingCount;
+        }
+        else
+        {
+            files = PlaylistImportFilter.FilterNewAudioPaths(paths, []).PathsToAdd;
+        }
+
+        if (files.Count == 0)
+        {
+            if (skippedExisting > 0)
+            {
+                _host.Logger.Debug($"Skipped {skippedExisting} duplicate file(s) already in playlist {targetPlaylist.Id}.");
+                SetStatus($"已忽略 {skippedExisting} 首已存在的歌曲");
+            }
+
+            return;
+        }
+
+        SetStatus($"正在导入 {files.Count} 个文件…");
+        var indexed = await IndexFilesAsync(files);
+
+        var addedCount = await _host.PlaylistRepository.AddPlaylistItemsAsync(
+            targetPlaylist.Id, indexed, skipExisting: skipExisting);
+
+        // 若并发导入导致部分曲目在写库事务内再次被去重，也计入忽略数，保持状态提示准确。
+        if (skipExisting && indexed.Count > addedCount)
+        {
+            skippedExisting += indexed.Count - addedCount;
+        }
+
+        if (addedCount > 0)
+        {
+            var viewingTargetPlaylist = SelectedSource?.Kind == SourceKind.Playlist &&
+                                        SelectedSource.Playlist?.Id == targetPlaylist.Id;
+            if (viewingTargetPlaylist)
+            {
+                await RefreshCurrentSourceAsync();
+            }
+            else if (!isCurrentPlaylist)
+            {
+                await RefreshCurrentSourceAsync(preserveSelection: true);
+            }
+
+            await ReloadSourcesAsync();
+        }
+
+        if (skippedExisting > 0)
+        {
+            _host.Logger.Debug($"Skipped {skippedExisting} duplicate file(s) already in playlist {targetPlaylist.Id}.");
+        }
+
+        if (addedCount == 0 && skippedExisting > 0)
+        {
+            SetStatus($"已忽略 {skippedExisting} 首已存在的歌曲");
+        }
+        else if (skippedExisting > 0)
+        {
+            SetStatus($"已导入 {addedCount} 首歌曲（已忽略 {skippedExisting} 首重复）");
+        }
+        else
+        {
+            SetStatus($"已导入 {addedCount} 首歌曲");
+        }
+
+        if (playFirst && addedCount > 0 && indexed.Count > 0)
+        {
+            var first = Tracks.FirstOrDefault(t =>
+                string.Equals(t.Track.Path, indexed[0].Path, StringComparison.OrdinalIgnoreCase));
+            if (first is not null)
+            {
+                await PlayRowAsync(first);
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<Track>> IndexFilesAsync(IReadOnlyList<string> files)
+    {
+        var folders = await _host.LibraryRepository.GetFoldersAsync();
+        var libraryFiles = new List<string>();
+        var externalFiles = new List<string>();
+        foreach (var file in files)
+        {
+            var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(file, f.Path));
+            if (folder is null)
+            {
+                externalFiles.Add(file);
+            }
+            else
+            {
+                libraryFiles.Add(file);
+            }
+        }
+
+        var result = new List<Track>();
+        if (libraryFiles.Count > 0)
+        {
+            result.AddRange(await _host.Scanner.IndexFilesAsync(libraryFiles, inLibrary: true));
+        }
+
+        if (externalFiles.Count > 0)
+        {
+            result.AddRange(await _host.Scanner.IndexFilesAsync(externalFiles, inLibrary: false));
+        }
+
+        return result;
+    }
+
+    public async Task HandleExternalFilesAsync(IReadOnlyList<string> paths)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var files = paths.Where(PathUtil.IsSupportedAudio).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (files.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var defaultPlaylist = await _host.PlaylistRepository.GetDefaultPlaylistAsync();
+            if (defaultPlaylist is null)
+            {
+                SetStatus("找不到默认播放列表");
+                return;
+            }
+
+            var indexed = await IndexFilesAsync(files);
+            var t1 = stopwatch.ElapsedMilliseconds;
+            await _host.PlaylistRepository.ClearPlaylistAsync(defaultPlaylist.Id);
+            await _host.PlaylistRepository.AddPlaylistItemsAsync(defaultPlaylist.Id, indexed);
+            var t2 = stopwatch.ElapsedMilliseconds;
+            await ReloadSourcesAsync();
+            var t3 = stopwatch.ElapsedMilliseconds;
+
+            var node = Sources.FirstOrDefault(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == defaultPlaylist.Id);
+            if (node is not null)
+            {
+                await SelectSourceAsync(node);
+                var t4 = stopwatch.ElapsedMilliseconds;
+                var first = Tracks.FirstOrDefault();
+                if (first is not null)
+                {
+                    await PlayRowAsync(first);
+                }
+
+                _host.Logger.Info($"External open phases: index={t1}, playlist={t2 - t1}, sources={t3 - t2}, " +
+                                  $"select={t4 - t3}, play={stopwatch.ElapsedMilliseconds - t4} ms");
+            }
+
+            _host.Logger.Info($"External files handled in {stopwatch.ElapsedMilliseconds} ms ({indexed.Count} files).");
+            SetStatus($"已用 {indexed.Count} 个文件替换默认播放列表");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Handling external files failed", ex);
+            SetStatus($"打开文件失败：{ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private async Task RemoveSelectedAsync()
+    {
+        if (SelectedSource?.Kind != SourceKind.Playlist || SelectedSource.Playlist is null)
+        {
+            SetStatus("只能在播放列表中移除歌曲（媒体库请通过移除文件夹或文件管理）");
+            return;
+        }
+
+        if (SelectedSource.IsSmart)
+        {
+            SetStatus("智能播放列表不允许手动移除歌曲");
+            return;
+        }
+
+        var items = Tracks.Where(t => SelectedRows.Contains(t)).ToList();
+        if (items.Count == 0)
+        {
+            return;
+        }
+
+        var ids = items.Select(i => i.Track.PlaylistItemId).Where(id => id > 0).ToList();
+        if (ids.Count > 0)
+        {
+            await _host.PlaylistRepository.RemovePlaylistItemsAsync(ids);
+        }
+
+        await RefreshCurrentSourceAsync();
+        await ReloadSourcesAsync();
+        SetStatus($"已从播放列表移除 {items.Count} 首歌曲");
+    }
+
+    [RelayCommand]
+    private async Task AddSelectedToPlaylistAsync()
+    {
+        var playlists = (await _host.PlaylistRepository.GetPlaylistsAsync())
+            .Where(p => !p.IsSmart && p.Id != SelectedSource?.Playlist?.Id)
+            .ToList();
+        if (playlists.Count == 0)
+        {
+            _dialogs.Info("没有其他普通播放列表，请先新建一个。");
+            return;
+        }
+
+        var playlistId = _dialogs.PickPlaylist(playlists, "添加到播放列表");
+        if (playlistId is null)
+        {
+            return;
+        }
+
+        var selected = Tracks.Where(IsRowSelected).ToList();
+        if (selected.Count == 0 && SelectedRow is not null)
+        {
+            selected.Add(SelectedRow);
+        }
+
+        if (selected.Count == 0)
+        {
+            return;
+        }
+
+        await _host.PlaylistRepository.AddPlaylistItemsAsync(playlistId.Value, selected.Select(t => t.Track).ToList());
+        await ReloadSourcesAsync();
+        SetStatus($"已添加 {selected.Count} 首歌曲到播放列表");
+    }
+
+    // =====================================================================
+    // Tag editing, normalization & web tags
+    // =====================================================================
+
+    [RelayCommand]
+    private async Task EditTagsAsync(TrackRowViewModel? row)
+    {
+        var rows = Tracks.Where(IsRowSelected).ToList();
+        if (rows.Count <= 1)
+        {
+            row ??= SelectedRow;
+            rows = row is null ? [] : [row];
+        }
+
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
+        var tracks = rows.Select(r => r.Track).ToList();
+        try
+        {
+            var tags = await Task.Run(() => tracks.Select(track => _host.TagService.Read(track.Path)).ToList());
+            var edit = _dialogs.EditTags(tracks, tags);
+            if (edit is null)
+            {
+                return;
+            }
+
+            await ApplyTagEditsAsync(rows, tags, rows.Select(_ => edit).ToList(), "标签");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Tag edit failed", ex);
+            _dialogs.Error($"保存标签失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 「正在播放」页的标签属性入口：只编辑当前播放曲目，避免误用播放列表页残留的多选状态。
+    /// </summary>
+    public async Task EditCurrentTrackTagsAsync()
+    {
+        if (CurrentRow is not { } row)
+        {
+            return;
+        }
+
+        var track = row.Track;
+        try
+        {
+            var tags = await Task.Run(() => new List<AudioTagData> { _host.TagService.Read(track.Path) });
+            var edit = _dialogs.EditTags([track], tags);
+            if (edit is null)
+            {
+                return;
+            }
+
+            await ApplyTagEditsAsync([row], tags, [edit], "标签");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Current track tag edit failed", ex);
+            _dialogs.Error($"保存标签失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>Web 搜索标签（ADR-022）：选择字段与匹配后，复用本地标签写入/刷新闭环。</summary>
+    [RelayCommand]
+    private async Task SearchWebTagsAsync(TrackRowViewModel? row)
+    {
+        var rows = Tracks.Where(IsRowSelected).ToList();
+        if (rows.Count <= 1)
+        {
+            row ??= SelectedRow;
+            rows = row is null ? [] : [row];
+        }
+
+        if (rows.Count == 0)
+        {
+            _dialogs.Info("请先选择要搜索标签的歌曲。");
+            return;
+        }
+
+        var tracks = rows.Select(r => r.Track).ToList();
+        try
+        {
+            var plan = _dialogs.SearchWebTags(tracks);
+            if (plan is null || plan.Edits.Count == 0)
+            {
+                return;
+            }
+
+            // 计划只包含真正有字段变化的文件；按路径找回对应行（窗口使用同一批 Track 对象）。
+            var planned = new List<(TrackRowViewModel Row, TagBatchEdit Edit)>();
+            foreach (var edit in plan.Edits)
+            {
+                var target = rows.FirstOrDefault(r =>
+                    ReferenceEquals(r.Track, edit.Track) ||
+                    string.Equals(r.Track.Path, edit.Track.Path, StringComparison.OrdinalIgnoreCase));
+                if (target is not null)
+                {
+                    planned.Add((target, edit.Edit));
+                }
+            }
+
+            if (planned.Count == 0)
+            {
+                SetStatus("没有可写入的 Web 标签字段");
+                return;
+            }
+
+            var tags = await Task.Run(() =>
+                planned.Select(p => _host.TagService.Read(p.Row.Track.Path)).ToList());
+            await ApplyTagEditsAsync(
+                planned.Select(p => p.Row).ToList(),
+                tags,
+                planned.Select(p => p.Edit).ToList(),
+                "Web 标签");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Web tag apply failed", ex);
+            _dialogs.Error($"写入 Web 标签失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 标签规范化（ADR-025）：按设置页配置的正则规则批量改写选中歌曲的标签。
+    /// ruleId 为 null 时应用全部启用规则；读取标签与规则匹配在后台完成，
+    /// 写入复用 <see cref="ApplyTagEditsAsync"/> 的完整标签闭环（写文件、重新索引、刷新封面与列表）。
+    /// </summary>
+    public async Task ApplyTagNormalizationAsync(string? ruleId)
+    {
+        var rows = Tracks.Where(IsRowSelected).ToList();
+        if (rows.Count == 0 && SelectedRow is not null)
+        {
+            rows.Add(SelectedRow);
+        }
+
+        if (rows.Count == 0)
+        {
+            SetStatus("请先选择要规范化的歌曲");
+            return;
+        }
+
+        var configured = Settings.TagNormalizationRules;
+        List<TagNormalizationRule> rules;
+        string ruleLabel;
+        if (ruleId is null)
+        {
+            rules = configured.Where(rule => rule.Enabled).Select(rule => rule.Clone()).ToList();
+            ruleLabel = "全部启用规则";
+        }
+        else
+        {
+            var rule = configured.FirstOrDefault(item => string.Equals(item.Id, ruleId, StringComparison.Ordinal));
+            if (rule is null)
+            {
+                SetStatus("找不到该规范化规则，可能已在设置页删除");
+                return;
+            }
+
+            if (!rule.Enabled)
+            {
+                SetStatus($"规则「{rule.Name}」已停用");
+                return;
+            }
+
+            rules = [rule.Clone()];
+            ruleLabel = $"{rule.Id} / {rule.Name}";
+        }
+
+        // 非法正则的规则在 Core 里本来也会被跳过；这里提前过滤，
+        // 避免整批歌曲都因“无变化”被跳过却没有任何提示。
+        rules = rules.Where(rule => TagNormalization.IsValidPattern(rule.Pattern, out _)).ToList();
+        if (rules.Count == 0)
+        {
+            SetStatus(ruleId is null ? "没有可用的规范化规则，请先在设置页检查" : "该规则的正则表达式无效，未应用");
+            return;
+        }
+
+        SetStatus("正在检查标签…");
+        try
+        {
+            var plan = await Task.Run(() =>
+            {
+                var targets = new List<TrackRowViewModel>();
+                var sourceTags = new List<AudioTagData>();
+                var edits = new List<TagBatchEdit>();
+                var skipped = 0;
+                var changes = 0;
+                foreach (var row in rows)
+                {
+                    AudioTagData tag;
+                    try
+                    {
+                        tag = _host.TagService.Read(row.Track.Path);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 单个文件读标签失败不影响其余文件：记录后计入跳过数。
+                        _host.Logger.Warn($"Tag normalization skipped (read failed) {row.Track.Path}: {ex.Message}");
+                        skipped++;
+                        continue;
+                    }
+
+                    var result = TagNormalization.ApplyToTag(rules, tag);
+                    if (result is null || !result.HasChanges)
+                    {
+                        skipped++;
+                        continue;
+                    }
+
+                    var edit = new TagBatchEdit();
+                    result.ApplyTo(edit);
+                    targets.Add(row);
+                    sourceTags.Add(tag);
+                    edits.Add(edit);
+                    changes += result.Count;
+                }
+
+                return (Targets: targets, Tags: sourceTags, Edits: edits, Skipped: skipped, Changes: changes);
+            });
+
+            _host.Logger.Info(
+                $"Tag normalization planned: rule={ruleLabel}, " +
+                $"rules={string.Join(", ", rules.Select(r => $"{r.Id}/{r.Name}"))}, " +
+                $"files={plan.Targets.Count}, changes={plan.Changes}, skipped={plan.Skipped}");
+
+            if (plan.Targets.Count == 0)
+            {
+                SetStatus(plan.Skipped > 0
+                    ? $"没有需要规范化的标签（检查了 {plan.Skipped} 首歌曲）"
+                    : "没有需要规范化的标签");
+                return;
+            }
+
+            var saved = await ApplyTagEditsAsync(plan.Targets, plan.Tags, plan.Edits, "标签规范化");
+            if (saved == plan.Targets.Count)
+            {
+                SetStatus($"已规范化 {saved} 首歌曲的标签（{plan.Changes} 处修改）");
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Tag normalization failed", ex);
+            _dialogs.Error($"标签规范化失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 标签写入闭环：以每个文件当前标签为底稿合并编辑，写入后重新索引、失效封面缓存并刷新列表。
+    /// 标签编辑与 Web 搜索共用，避免复制第二份写文件代码。
+    /// </summary>
+    private async Task<int> ApplyTagEditsAsync(
+        IReadOnlyList<TrackRowViewModel> rows,
+        IReadOnlyList<AudioTagData> tags,
+        IReadOnlyList<TagBatchEdit> edits,
+        string operation)
+    {
+        var saved = 0;
+        var failures = new List<string>();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var target = rows[i];
+            try
+            {
+                var model = TagBatchEditor.CreateEdit(tags[i], edits[i]);
+                model.RoundId3BpmToInteger = Settings.Bpm.RoundId3BpmToInteger;
+                var oldCover = target.Track.CoverKey;
+                SuppressWatchPath(target.Track.Path);
+                await Task.Run(() => _host.TagService.Write(target.Track.Path, model));
+                if (model.BpmChanged)
+                {
+                    await _host.BpmCache.ClearManualAsync(target.Track.Path);
+                }
+                var updated = await _host.Scanner.IndexFileAsync(target.Track.Path, target.Track.IsInLibrary, target.Track.FolderId);
+                if (updated is not null)
+                {
+                    target.UpdateTrack(updated);
+                    _host.Covers?.Invalidate(oldCover);
+                    _host.Covers?.Invalidate(updated.CoverKey);
+                    _host.CoverImages.Invalidate(oldCover);
+                    _host.CoverImages.Invalidate(updated.CoverKey);
+                    await LoadRowCoverAsync(target, force: true);
+                    if (ReferenceEquals(CurrentRow, target))
+                    {
+                        UpdateNowPlayingMetadata(target);
+                        BeginNowPlayingCoverLoad(updated);
+                        BeginNowPlayingBpmLoad(updated);
+                    }
+                }
+
+                saved++;
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Error($"Tag edit failed for {target.Track.Path}", ex);
+                failures.Add($"{System.IO.Path.GetFileName(target.Track.Path)}：{ex.Message}");
+            }
+        }
+
+        await ReloadSourcesAsync();
+        if (failures.Count > 0)
+        {
+            _dialogs.Error($"{operation}保存完成：成功 {saved} 个，失败 {failures.Count} 个。\n" +
+                           string.Join("\n", failures.Take(5)));
+            SetStatus($"{operation}保存：成功 {saved} 个，失败 {failures.Count} 个");
+        }
+        else
+        {
+            _host.Logger.Info($"{operation} saved: {saved} file(s)");
+            SetStatus(saved > 1 ? $"已保存 {saved} 个文件的{operation}" : $"{operation}已保存");
+        }
+
+        return saved;
+    }
+
+    // =====================================================================
+    // 文件操作（ADR-021）：复制到 / 移动到 / 删除到回收站
+    // =====================================================================
+
+    /// <summary>「文件操作」菜单作用到的行：优先多选，否则回退到当前行。</summary>
+    public IReadOnlyList<TrackRowViewModel> GetFileOperationTargets()
+    {
+        var rows = Tracks.Where(IsRowSelected).ToList();
+        if (rows.Count == 0 && SelectedRow is not null)
+        {
+            rows.Add(SelectedRow);
+        }
+
+        return rows;
+    }
+
+    /// <summary>记住「复制到 / 移动到」的目标文件夹（去重、限量，见 <see cref="FileDestinations"/>）。</summary>
+    public void RememberFileDestination(string directory)
+    {
+        if (!FileDestinations.Add(Settings.FileDestinations, directory))
+        {
+            return;
+        }
+
+        QueueSettingsSave();
+        SetStatus($"已记住目标文件夹：{directory}");
+    }
+
+    public Task CopySelectedFilesAsync(string? destinationDirectory = null) =>
+        TransferSelectedFilesAsync(move: false, destinationDirectory);
+
+    public Task MoveSelectedFilesAsync(string? destinationDirectory = null) =>
+        TransferSelectedFilesAsync(move: true, destinationDirectory);
+
+    /// <summary>把选中的文件移到回收站（可还原），并同步媒体库/播放列表状态。</summary>
+    public async Task DeleteSelectedFilesAsync()
+    {
+        var rows = GetFileOperationTargets();
+        if (rows.Count == 0)
+        {
+            SetStatus("请先在列表中选择歌曲");
+            return;
+        }
+
+        var paths = rows
+            .Select(r => r.Track.Path)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (paths.Count == 0)
+        {
+            return;
+        }
+
+        var message = paths.Count == 1
+            ? $"将文件“{System.IO.Path.GetFileName(paths[0])}”移到回收站？\n\n可以随时从回收站还原。"
+            : $"将 {paths.Count} 个文件移到回收站？\n\n可以随时从回收站还原。";
+        if (!_dialogs.Confirm(message, "删除文件"))
+        {
+            return;
+        }
+
+        SetStatus($"正在把 {paths.Count} 个文件移到回收站…");
+        try
+        {
+            var result = await _host.Files.DeleteToRecycleBinAsync(paths);
+            var deleted = result.Items.Where(i => i.Succeeded).Select(i => i.SourcePath).ToList();
+            var playlistRemoved = 0;
+            if (deleted.Count > 0)
+            {
+                await _host.LibraryRepository.MarkTracksMissingAsync(deleted);
+                try
+                {
+                    // ADR-021（A1 修订）：删除到回收站是用户确认过的删除，播放列表里的条目也一并移除，
+                    // 避免列表里留下永远无法播放的缺失行。
+                    playlistRemoved = await _host.PlaylistRepository.RemovePlaylistItemsByPathAsync(deleted);
+                }
+                catch (Exception ex)
+                {
+                    // 播放列表清理失败不阻断“已删除文件”状态：文件已经进回收站、曲目行已标记缺失，
+                    // 这里只降级为 WARN，界面刷新与部分失败提示保持原行为。
+                    _host.Logger.Warn($"Removing deleted files from playlists failed: {ex.Message}");
+                }
+
+                if (playlistRemoved > 0)
+                {
+                    // INFO 日志独立于“是否整体成功”分支记录移除数，部分失败时也能追溯。
+                    _host.Logger.Info($"Playlist items removed for deleted files: {playlistRemoved} item(s)");
+                }
+
+                foreach (var path in deleted)
+                {
+                    _host.Waveforms.Invalidate(path);
+                }
+
+                try
+                {
+                    await _host.BpmCache.DeletePathsAsync(deleted);
+                }
+                catch (Exception ex)
+                {
+                    _host.Logger.Warn($"Removing BPM cache for deleted files failed: {ex.Message}");
+                }
+
+                StopPlaybackIfAffected(deleted);
+                await ReloadSourcesAsync();
+                await RefreshCurrentSourceAsync(preserveSelection: true);
+            }
+
+            if (result.Failed == 0)
+            {
+                _host.Logger.Info($"Files moved to recycle bin: {deleted.Count} file(s)");
+                SetStatus(playlistRemoved > 0
+                    ? $"已把 {deleted.Count} 个文件移到回收站，并从播放列表移除 {playlistRemoved} 项"
+                    : $"已把 {deleted.Count} 个文件移到回收站");
+            }
+            else
+            {
+                var details = string.Join("\n", result.Items.Where(i => !i.Succeeded)
+                    .Take(5)
+                    .Select(i => $"{System.IO.Path.GetFileName(i.SourcePath)}：{i.Error}"));
+                _host.Logger.Warn($"Recycle bin delete failed: {result.Failed} of {paths.Count} file(s)");
+                _dialogs.Error($"删除完成：成功 {deleted.Count} 个，失败 {result.Failed} 个。\n{details}");
+                SetStatus($"删除到回收站：成功 {deleted.Count} 个，失败 {result.Failed} 个");
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Delete to recycle bin failed", ex);
+            _dialogs.Error($"删除文件失败：{ex.Message}");
+            SetStatus("删除文件失败");
+        }
+    }
+
+    private async Task TransferSelectedFilesAsync(bool move, string? destinationDirectory)
+    {
+        var rows = GetFileOperationTargets();
+        if (rows.Count == 0)
+        {
+            SetStatus("请先在列表中选择歌曲");
+            return;
+        }
+
+        var paths = rows
+            .Select(r => r.Track.Path)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (paths.Count == 0)
+        {
+            return;
+        }
+
+        var destination = destinationDirectory;
+        if (string.IsNullOrWhiteSpace(destination))
+        {
+            destination = _dialogs.PickFolder(move ? "选择移动到的文件夹" : "选择复制到的文件夹");
+            if (string.IsNullOrWhiteSpace(destination))
+            {
+                return;
+            }
+
+            RememberFileDestination(destination);
+        }
+
+        var verb = move ? "移动" : "复制";
+        if (move)
+        {
+            var message = paths.Count == 1
+                ? $"将文件“{System.IO.Path.GetFileName(paths[0])}”移动到：\n{destination}\n\n原位置的文件会被移除。"
+                : $"将 {paths.Count} 个文件移动到：\n{destination}\n\n原位置的文件会被移除。";
+            if (!_dialogs.Confirm(message, "移动文件"))
+            {
+                return;
+            }
+        }
+
+        SetStatus($"正在{verb} {paths.Count} 个文件…");
+        try
+        {
+            var result = move
+                ? await _host.Files.MoveAsync(paths, destination)
+                : await _host.Files.CopyAsync(paths, destination);
+            await ApplyFileTransferResultAsync(move, result);
+
+            if (result.Failed == 0)
+            {
+                SetStatus($"已{verb} {result.Succeeded} 个文件到 {destination}");
+            }
+            else
+            {
+                var details = string.Join("\n", result.Items.Where(i => !i.Succeeded)
+                    .Take(5)
+                    .Select(i => $"{System.IO.Path.GetFileName(i.SourcePath)}：{i.Error}"));
+                _host.Logger.Warn($"File transfer failed: {result.Failed} of {paths.Count} file(s)");
+                _dialogs.Error($"{verb}完成：成功 {result.Succeeded} 个，失败 {result.Failed} 个。\n{details}");
+                SetStatus($"{verb}：成功 {result.Succeeded} 个，失败 {result.Failed} 个");
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error($"File transfer failed (move={move})", ex);
+            _dialogs.Error($"{verb}文件失败：{ex.Message}");
+            SetStatus($"{verb}文件失败");
+        }
+    }
+
+    /// <summary>文件已成功复制/移动后，同步数据库与当前列表（复制入库、移动改路径）。</summary>
+    private async Task ApplyFileTransferResultAsync(bool move, FileOperationResult result)
+    {
+        var succeeded = result.Items
+            .Where(i => i.Succeeded && !string.IsNullOrWhiteSpace(i.TargetPath))
+            .ToList();
+        if (succeeded.Count == 0)
+        {
+            return;
+        }
+
+        var folders = await _host.LibraryRepository.GetFoldersAsync();
+        var changedPaths = new List<string>(succeeded.Count);
+        foreach (var item in succeeded)
+        {
+            var target = item.TargetPath!;
+            changedPaths.Add(item.SourcePath);
+            var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(target, f.Path));
+            if (move)
+            {
+                await _host.LibraryRepository.UpdateTrackPathAsync(item.SourcePath, target, folder?.Id);
+                _host.Waveforms.Invalidate(item.SourcePath);
+            }
+            else if (folder is not null)
+            {
+                // 复制到媒体库文件夹内的文件应当立即被索引；复制到库外则只留文件。
+                await _host.Scanner.IndexFileAsync(target, inLibrary: true, folder.Id);
+            }
+        }
+
+        if (move)
+        {
+            StopPlaybackIfAffected(changedPaths);
+        }
+
+        await ReloadSourcesAsync();
+        await RefreshCurrentSourceAsync(preserveSelection: true);
+    }
+
+    /// <summary>正在播放的文件被移动/删除后停止播放（否则当前行与磁盘上的文件会对不上）。</summary>
+    private void StopPlaybackIfAffected(IReadOnlyCollection<string> affectedPaths)
+    {
+        var playing = _host.Player.CurrentTrackPath;
+        if (playing is null || !affectedPaths.Contains(playing, StringComparer.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        Stop();
+        SetStatus("正在播放的文件已被移动或删除，播放已停止");
+    }
+
+    [RelayCommand]
+    private void RevealInExplorer(TrackRowViewModel? row)
+    {
+        row ??= SelectedRow;
+        if (row is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{row.Track.Path}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"无法打开资源管理器：{ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private void OpenLogs()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", _host.Paths.LogsDirectory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"无法打开日志目录：{ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private void OpenConfigFolder()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", _host.Paths.ConfigDirectory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"无法打开配置目录：{ex.Message}");
+        }
+    }
+
+    // =====================================================================
+    // M3U8 播放列表导入导出与失效条目清理（B4-07）
+    // =====================================================================
+
+    [RelayCommand]
+    private async Task ExportPlaylistM3u8Async()
+    {
+        var tracks = GetPlaybackOrder().Select(r => r.Track).ToList();
+        if (tracks.Count == 0)
+        {
+            tracks = Tracks.Select(r => r.Track).ToList();
+        }
+
+        if (tracks.Count == 0)
+        {
+            SetStatus("当前列表为空，无可导出的歌曲");
+            return;
+        }
+
+        var path = _dialogs.PickSaveFile(
+            "M3U8 播放列表|*.m3u8|M3U 播放列表|*.m3u",
+            $"{SanitizeFileName(PlaylistTitle)}.m3u8");
+        if (path is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.Run(() => M3u8PlaylistSerializer.WriteFile(path, tracks));
+            SetStatus($"已导出 {tracks.Count} 首歌曲到：{path}");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Exporting M3U8 playlist failed", ex);
+            _dialogs.Error($"导出 M3U8 失败：{ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private async Task ImportPlaylistM3u8Async()
+    {
+        var path = _dialogs.PickOpenFile("M3U8 / M3U 播放列表|*.m3u8;*.m3u|所有文件|*.*");
+        if (path is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var parsedPaths = await Task.Run(() => M3u8PlaylistSerializer.ReadFile(path));
+            if (parsedPaths.Count == 0)
+            {
+                SetStatus("所选 M3U8 文件中没有有效的歌曲路径");
+                return;
+            }
+
+            var existing = parsedPaths.Where(File.Exists).ToList();
+            var missingCount = parsedPaths.Count - existing.Count;
+            if (existing.Count == 0)
+            {
+                SetStatus($"所选 M3U8 中的 {parsedPaths.Count} 个文件均不存在于磁盘");
+                return;
+            }
+
+            var baseName = Path.GetFileNameWithoutExtension(path)?.Trim();
+            if (string.IsNullOrWhiteSpace(baseName))
+            {
+                baseName = "导入播放列表";
+            }
+
+            var name = baseName;
+            var suffix = 2;
+            while (PlaylistNameExists(name))
+            {
+                name = $"{baseName} ({suffix++})";
+            }
+
+            SetStatus($"正在导入 M3U8“{name}”（{existing.Count} 首）…");
+            var existingByPath = await _host.LibraryRepository.GetTracksByPathsAsync(existing);
+            var missingFromDb = existing.Where(p => !existingByPath.ContainsKey(p)).ToList();
+            var indexed = missingFromDb.Count > 0 ? await IndexFilesAsync(missingFromDb) : [];
+
+            var trackMap = new Dictionary<string, Track>(existingByPath, StringComparer.OrdinalIgnoreCase);
+            foreach (var track in indexed)
+            {
+                trackMap[track.Path] = track;
+            }
+
+            var tracks = existing
+                .Select(p => trackMap.TryGetValue(p, out var track) ? track : null)
+                .Where(t => t is not null)
+                .Select(t => t!)
+                .ToList();
+
+            if (tracks.Count == 0)
+            {
+                SetStatus($"未能读取“{name}”中的任何音频文件");
+                return;
+            }
+
+            var playlist = await _host.PlaylistRepository.CreatePlaylistAsync(name, PlaylistKind.Normal, null);
+            await _host.PlaylistRepository.AddPlaylistItemsAsync(playlist.Id, tracks, skipExisting: true);
+            await ReloadSourcesAsync();
+
+            var node = Sources.FirstOrDefault(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlist.Id);
+            if (node is not null)
+            {
+                await SelectSourceAsync(node);
+            }
+
+            SetStatus(missingCount > 0
+                ? $"已导入 M3U8“{name}”：{tracks.Count} 首（跳过 {missingCount} 个不存在文件）"
+                : $"已导入 M3U8“{name}”：{tracks.Count} 首");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Importing M3U8 playlist failed", ex);
+            _dialogs.Error($"导入 M3U8 失败：{ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private async Task CleanupMissingEntriesAsync()
+    {
+        try
+        {
+            if (SelectedSource is { Kind: SourceKind.Playlist, Playlist: { IsSmart: false } playlist })
+            {
+                if (!_dialogs.Confirm(
+                        $"将从播放列表“{playlist.Name}”中移除所有本地文件已不存在的失效条目。是否继续？",
+                        "清理失效条目"))
+                {
+                    return;
+                }
+
+                var removed = await _host.PlaylistRepository.RemoveMissingPlaylistItemsAsync(playlist.Id);
+                await ReloadSourcesAsync();
+                await RefreshCurrentSourceAsync();
+                SetStatus(removed == 0 ? "当前播放列表没有失效条目" : $"已清理 {removed} 条失效条目");
+                return;
+            }
+
+            if (!_dialogs.Confirm(
+                    "将从媒体库索引中清理所有已失效（文件不存在）的歌曲记录，并刷新当前列表。是否继续？",
+                    "清理失效条目"))
+            {
+                return;
+            }
+
+            var purged = await _host.LibraryRepository.PurgeMissingTracksAsync();
+            _host.TagSuggestions.Invalidate();
+            await ReloadSourcesAsync();
+            await RefreshCurrentSourceAsync();
+            SetStatus(purged == 0 ? "媒体库没有失效条目" : $"已清理 {purged} 条失效条目");
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Cleaning up missing entries failed", ex);
+            _dialogs.Error($"清理失效条目失败：{ex.Message}");
+        }
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(name.Select(ch => Array.IndexOf(invalid, ch) >= 0 ? '_' : ch).ToArray()).Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? "playlist" : cleaned;
+    }
+}

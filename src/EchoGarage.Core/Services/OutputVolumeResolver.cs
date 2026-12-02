@@ -69,7 +69,33 @@ public static class OutputVolumeResolver
 
     /// <summary>实际输出增益 = 显示音量 × 上限，两者都规范到 0–1。</summary>
     public static double GetEffectiveGain(double displayVolume, double ceiling) =>
-        Math.Clamp(double.IsFinite(displayVolume) ? displayVolume : 0, 0, 1) * ClampCeiling(ceiling);
+        GetEffectiveGain(displayVolume, ceiling, VolumeCurve.Linear);
+
+    /// <summary>
+    /// 按指定音量曲线把显示音量（0–1）与模式上限（0–1）映射为实际输出线性增益（0–1）。
+    /// 对数模式采用约 48 dB 动态范围的指数感知曲线：0% 严格为 0，100% 严格等于上限。
+    /// </summary>
+    public static double GetEffectiveGain(double displayVolume, double ceiling, VolumeCurve curve)
+    {
+        var d = Math.Clamp(double.IsFinite(displayVolume) ? displayVolume : 0, 0, 1);
+        var c = ClampCeiling(ceiling);
+        if (curve == VolumeCurve.Logarithmic)
+        {
+            if (d <= 0)
+            {
+                return 0;
+            }
+
+            if (d >= 1)
+            {
+                return c;
+            }
+
+            return ((Math.Pow(10.0, 2.4 * d) - 1.0) / (Math.Pow(10.0, 2.4) - 1.0)) * c;
+        }
+
+        return d * c;
+    }
 
     /// <summary>
     /// 记住用户对“当前设备 + 当前模式”设置的显示音量，并同步更新全局回落音量。

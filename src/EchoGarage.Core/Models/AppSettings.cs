@@ -54,6 +54,9 @@ public sealed class AppSettings
     /// <summary>按模式配置的音量上限（0–1），默认 100%。ADR-033。</summary>
     public OutputVolumeCeilings VolumeCeilings { get; set; } = new();
 
+    /// <summary>音量曲线模式（线性默认 / 对数感知曲线）。ADR-033。</summary>
+    public VolumeCurve VolumeCurve { get; set; } = VolumeCurve.Linear;
+
     public PlaybackMode PlaybackMode { get; set; } = PlaybackMode.Sequential;
     public SeekBarMode SeekBarMode { get; set; } = SeekBarMode.Slider;
 

@@ -13,6 +13,9 @@ public sealed class SpectrumProcessor
 {
     private readonly int[] _bandStartBins;
     private readonly int[] _bandEndBins;
+    private readonly int[] _bandInterpLowBin;
+    private readonly int[] _bandInterpHighBin;
+    private readonly double[] _bandInterpWeight;
     private readonly double[] _bandGainDb;
     private readonly float[] _window;
     private readonly Complex[] _fft;
@@ -45,22 +48,41 @@ public sealed class SpectrumProcessor
         _bandDb = new double[options.BandCount];
         _bandStartBins = new int[options.BandCount];
         _bandEndBins = new int[options.BandCount];
+        _bandInterpLowBin = new int[options.BandCount];
+        _bandInterpHighBin = new int[options.BandCount];
+        _bandInterpWeight = new double[options.BandCount];
         _bandGainDb = new double[options.BandCount];
 
         var maxBin = FftSize / 2;
         var edges = options.BandEdges;
-        var previousEnd = 1; // 跳过直流分量，避免偏置把最低频段顶起来
         for (var band = 0; band < options.BandCount; band++)
         {
             var lower = edges[band];
             var upper = edges[band + 1];
-            var start = (int)Math.Round(lower * FftSize / SampleRate, MidpointRounding.AwayFromZero);
-            var end = (int)Math.Round(upper * FftSize / SampleRate, MidpointRounding.AwayFromZero);
-            start = Math.Clamp(Math.Max(start, previousEnd), 1, maxBin);
-            end = Math.Clamp(Math.Max(end, start + 1), start + 1, maxBin + 1);
-            _bandStartBins[band] = start;
-            _bandEndBins[band] = end;
-            previousEnd = end;
+            var lowerBin = lower * FftSize / SampleRate;
+            var upperBin = upper * FftSize / SampleRate;
+            var start = Math.Clamp((int)Math.Ceiling(lowerBin), 1, maxBin);
+            var end = Math.Clamp((int)Math.Floor(upperBin) + 1, 1, maxBin + 1);
+            if (start < end)
+            {
+                _bandStartBins[band] = start;
+                _bandEndBins[band] = end;
+            }
+            else
+            {
+                // 低频窄段可能落在相邻两个 FFT bin 之间：按中心频率在最近 bins 之间线性插值功率，
+                // 跳过 bin 0（直流偏置），避免强推 bin 序号造成低频柱整体右移。
+                var centerFreq = SpectrumMath.BandCenter(lower, upper);
+                var centerBin = Math.Clamp(centerFreq * FftSize / SampleRate, 1.0, maxBin);
+                var lo = Math.Clamp((int)Math.Floor(centerBin), 1, maxBin);
+                var hi = Math.Min(lo + 1, maxBin);
+                _bandStartBins[band] = -1;
+                _bandEndBins[band] = 0;
+                _bandInterpLowBin[band] = lo;
+                _bandInterpHighBin[band] = hi;
+                _bandInterpWeight[band] = centerBin - lo;
+            }
+
             _bandGainDb[band] = SpectrumMath.SlopeGainDb(
                 SpectrumMath.BandCenter(lower, upper),
                 options.SlopeDbPerOctave);
@@ -115,23 +137,51 @@ public sealed class SpectrumProcessor
         {
             var start = _bandStartBins[band];
             var end = _bandEndBins[band];
-            double peakAmplitude = 0.0;
-            double powerSum = 0.0;
-            for (var bin = start; bin < end; bin++)
+            double bandAmplitude;
+            if (start >= 0)
             {
-                var real = _fft[bin].X;
-                var imaginary = _fft[bin].Y;
-                var amplitude = Math.Sqrt(real * real + imaginary * imaginary) * _amplitudeScale;
-                powerSum += amplitude * amplitude;
-                if (amplitude > peakAmplitude)
+                double peakMagSq = 0.0;
+                double powerSum = 0.0;
+                for (var bin = start; bin < end; bin++)
                 {
-                    peakAmplitude = amplitude;
+                    var real = _fft[bin].X;
+                    var imaginary = _fft[bin].Y;
+                    var magSq = (double)real * real + (double)imaginary * imaginary;
+                    powerSum += magSq;
+                    if (magSq > peakMagSq)
+                    {
+                        peakMagSq = magSq;
+                    }
                 }
+
+                bandAmplitude = (Options.Summation == SpectrumSummation.Peak
+                    ? Math.Sqrt(peakMagSq)
+                    : Math.Sqrt(powerSum / (end - start))) * _amplitudeScale;
+            }
+            else
+            {
+                var lo = _bandInterpLowBin[band];
+                var hi = _bandInterpHighBin[band];
+                var weight = _bandInterpWeight[band];
+                var r0 = _fft[lo].X;
+                var i0 = _fft[lo].Y;
+                var magSq0 = (double)r0 * r0 + (double)i0 * i0;
+                double magSq;
+                if (hi == lo || weight <= 0.0)
+                {
+                    magSq = magSq0;
+                }
+                else
+                {
+                    var r1 = _fft[hi].X;
+                    var i1 = _fft[hi].Y;
+                    var magSq1 = (double)r1 * r1 + (double)i1 * i1;
+                    magSq = (1.0 - weight) * magSq0 + weight * magSq1;
+                }
+
+                bandAmplitude = Math.Sqrt(magSq) * _amplitudeScale;
             }
 
-            var bandAmplitude = Options.Summation == SpectrumSummation.Peak
-                ? peakAmplitude
-                : Math.Sqrt(powerSum / (end - start));
             _bandDb[band] = SpectrumMath.AmplitudeToDb(bandAmplitude) + _bandGainDb[band];
         }
 

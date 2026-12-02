@@ -49,9 +49,9 @@
                              BorderThickness="0"
                              SelectionChanged="OnPresetSelectionChanged" />
                     <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,8,0,0">
-                        <Button Content="新建" Style="{StaticResource FlatButton}" Click="OnNewPresetClick" Margin="0,0,6,0" />
-                        <Button Content="复制" Style="{StaticResource FlatButton}" Click="OnDuplicatePresetClick" Margin="0,0,6,0" />
-                        <Button Content="删除" Style="{StaticResource FlatButton}" Click="OnDeletePresetClick" />
+                        <Button Content="新建" Style="{StaticResource SecondaryButton}" Click="OnNewPresetClick" Margin="0,0,6,0" />
+                        <Button Content="复制" Style="{StaticResource SecondaryButton}" Click="OnDuplicatePresetClick" Margin="0,0,6,0" />
+                        <Button Content="删除" Style="{StaticResource DangerButton}" Click="OnDeletePresetClick" />
                     </StackPanel>
                 </Grid>
             </Border>
@@ -89,7 +89,7 @@
                             <ComboBox Grid.Row="1" Grid.Column="1" x:Name="FormatBox" Height="26" Margin="0,4" SelectionChanged="OnFormatSelectionChanged" />
 
                             <TextBlock Grid.Row="2" Grid.Column="0" x:Name="RateModeLabel" Text="码率模式" VerticalAlignment="Center" Margin="0,6" />
-                            <ComboBox Grid.Row="2" Grid.Column="1" x:Name="RateModeBox" Height="26" Margin="0,4" SelectionChanged="OnFormatSelectionChanged" />
+                            <ComboBox Grid.Row="2" Grid.Column="1" x:Name="RateModeBox" Height="26" Margin="0,4" SelectionChanged="OnRateModeSelectionChanged" />
 
                             <TextBlock Grid.Row="3" Grid.Column="0" x:Name="QualityLabel" Text="质量" VerticalAlignment="Center" Margin="0,6" />
                             <TextBox Grid.Row="3" Grid.Column="1" x:Name="QualityBox" Height="26" Margin="0,4" />
@@ -120,6 +120,7 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
                             <TextBlock Grid.Row="0" Grid.Column="0" Text="输出位置" VerticalAlignment="Center" Margin="0,6" />
@@ -127,13 +128,21 @@
 
                             <TextBlock Grid.Row="1" Grid.Column="0" x:Name="OutputFolderLabel" Text="自定义文件夹" VerticalAlignment="Center" Margin="0,6" />
                             <TextBox Grid.Row="1" Grid.Column="1" x:Name="OutputFolderBox" Height="26" Margin="0,4" />
-                            <Button Grid.Row="1" Grid.Column="2" x:Name="BrowseOutputFolderButton" Content="浏览…" Style="{StaticResource FlatButton}" Click="OnBrowseOutputFolderClick" Margin="8,4,0,4" />
+                            <Button Grid.Row="1" Grid.Column="2" x:Name="BrowseOutputFolderButton" Content="浏览…" Style="{StaticResource SecondaryButton}" Click="OnBrowseOutputFolderClick" Margin="8,4,0,4" />
 
                             <TextBlock Grid.Row="2" Grid.Column="0" Text="文件名模板" VerticalAlignment="Center" Margin="0,6" />
                             <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" x:Name="TemplateBox" Height="26" Margin="0,4" ToolTip="可用：%title% %artist% %album% %albumartist% %composer% %genre% %year% %track% %disc% %filename% %codec%；文件名中的 * 会写作 x" />
 
-                            <TextBlock Grid.Row="3" Grid.Column="0" Text="冲突处理" VerticalAlignment="Center" Margin="0,6" />
-                            <ComboBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" x:Name="ConflictBox" Height="26" Margin="0,4" />
+                            <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2"
+                                       x:Name="TemplatePreviewText"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource TextMutedBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="0,0,0,4" />
+
+                            <TextBlock Grid.Row="4" Grid.Column="0" Text="冲突处理" VerticalAlignment="Center" Margin="0,6" />
+                            <ComboBox Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2" x:Name="ConflictBox" Height="26" Margin="0,4" />
                         </Grid>
                     </Border>
 
@@ -195,7 +204,7 @@
         </Grid>
 
         <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
-            <Button Content="关闭" Style="{StaticResource FlatButton}" Click="OnCloseClick" Margin="0,0,8,0" MinWidth="88" />
+            <Button Content="关闭" Style="{StaticResource SecondaryButton}" IsCancel="True" Click="OnCloseClick" Margin="0,0,8,0" MinWidth="88" />
             <Button Content="保存" Style="{StaticResource AccentButton}" IsDefault="True" Click="OnSaveClick" MinWidth="88" />
         </StackPanel>
     </Grid>

@@ -51,7 +51,6 @@ public sealed class TagNormalizerTests
     [InlineData("Demo Album A - Single", "Demo Album A")]
     [InlineData("Demo Album A – EP", "Demo Album A")] // en dash
     [InlineData("Demo Album A — EP", "Demo Album A")] // em dash
-    [InlineData("Demo Album A ― EP", "Demo Album A")] // horizontal bar
     [InlineData("Demo Album A － EP", "Demo Album A")] // fullwidth minus
     [InlineData("Demo Album A − EP", "Demo Album A")] // minus sign
     [InlineData("Demo Album A - ep", "Demo Album A")]

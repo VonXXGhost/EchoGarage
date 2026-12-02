@@ -142,6 +142,28 @@ public sealed class FileOperationTests : IDisposable
     }
 
     [Fact]
+    public async Task Move_CrossVolume_WhenSourceDeleteFails_RollsBackTargetCopy()
+    {
+        var source = _workspace.Combine("music", "locked.wav");
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        File.WriteAllText(source, "data");
+        var destination = _workspace.CreateFolder("dest");
+        var expectedTarget = Path.Combine(destination, "locked.wav");
+
+        var crossVolume = new FileOperationService(_logger, _recycleBin, (_, _) => false);
+
+        // 保持只读共享句柄：File.Copy 可以成功读走内容，但随后的 File.Delete(source) 会抛 IOException。
+        using var readLock = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var result = await crossVolume.MoveAsync([source], destination);
+
+        var item = Assert.Single(result.Items);
+        Assert.False(item.Succeeded);
+        Assert.Equal(1, result.Failed);
+        Assert.True(File.Exists(source));
+        Assert.False(File.Exists(expectedTarget));
+    }
+
+    [Fact]
     public async Task Copy_SameDirectory_IsRejected()
     {
         var directory = _workspace.CreateFolder("music");

@@ -41,7 +41,7 @@ public sealed class HotkeyCaptureButton : Button
 
     public HotkeyCaptureButton()
     {
-        IsTabStop = false;
+        IsTabStop = true;
         ToolTip = "点击后按下组合键完成绑定；Esc 取消并恢复原值，Backspace 或 Delete 清除。"
                   + "支持字母、数字、功能键、方向键与标点符号（如 Ctrl+;），"
                   + "以及媒体键（播放/暂停、上一首/下一首、停止等）。";
@@ -141,6 +141,7 @@ public sealed class HotkeyCaptureButton : Button
         }
 
         _captureWindow.PreviewKeyDown += OnCaptureWindowPreviewKeyDown;
+        _captureWindow.PreviewKeyUp += OnCaptureWindowPreviewKeyUp;
         _captureWindow.Deactivated += OnCaptureWindowDeactivated;
         _captureWindow.Closing += OnCaptureWindowClosing;
     }
@@ -153,6 +154,7 @@ public sealed class HotkeyCaptureButton : Button
         }
 
         _captureWindow.PreviewKeyDown -= OnCaptureWindowPreviewKeyDown;
+        _captureWindow.PreviewKeyUp -= OnCaptureWindowPreviewKeyUp;
         _captureWindow.Deactivated -= OnCaptureWindowDeactivated;
         _captureWindow.Closing -= OnCaptureWindowClosing;
         _captureWindow = null;
@@ -204,6 +206,21 @@ public sealed class HotkeyCaptureButton : Button
         }
 
         CommitGesture(new HotkeyGesture(ToHotkeyModifiers(modifiers), keyName).ToString());
+    }
+
+    private void OnCaptureWindowPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (!_sessionOpen)
+        {
+            return;
+        }
+
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (IsModifierKey(key))
+        {
+            _pendingModifiers = ToHotkeyModifiers(Keyboard.Modifiers);
+            UpdateDisplay();
+        }
     }
 
     /// <summary>Called by the low-level hook on the UI thread while this button is capturing.</summary>

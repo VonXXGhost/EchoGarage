@@ -84,6 +84,22 @@ public static class SecondaryTextFormat
             return string.Empty;
         }
 
+        ArgumentNullException.ThrowIfNull(values);
+        return Format(format, key => values.TryGetValue(key, out var raw) ? raw : null);
+    }
+
+    /// <summary>
+    /// Renders a format by lazily resolving only the token keys actually referenced in <paramref name="format"/>.
+    /// </summary>
+    public static string Format(string? format, Func<string, string?> valueResolver)
+    {
+        if (string.IsNullOrWhiteSpace(format))
+        {
+            return string.Empty;
+        }
+
+        ArgumentNullException.ThrowIfNull(valueResolver);
+
         var rendered = new StringBuilder(format.Length + 32);
         var hasValue = false;
         var literal = new StringBuilder();
@@ -122,7 +138,7 @@ public static class SecondaryTextFormat
                 var key = format[(i + 1)..close].Trim();
                 if (key.Length > 0 && TokensByKey.TryGetValue(key, out var token))
                 {
-                    var value = values.TryGetValue(token.Key, out var raw) ? raw?.Trim() : null;
+                    var value = valueResolver(token.Key)?.Trim();
                     if (!string.IsNullOrEmpty(value))
                     {
                         rendered.Append(value);

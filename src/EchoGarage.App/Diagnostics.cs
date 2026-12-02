@@ -29,7 +29,7 @@ internal static class Diagnostics
         vm.IsNowPlayingPageActive = true;
         await main.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         await Task.Delay(500);
-        SaveVisual(main, Path.Combine(directory, "page-now-playing.png"), (int)main.ActualWidth, (int)main.ActualHeight);
+        SaveWindowVisual(main, Path.Combine(directory, "page-now-playing.png"));
 
         if (vm.HasCurrentTrack)
         {
@@ -39,9 +39,7 @@ internal static class Diagnostics
             if (main.NowPlayingBpmPopup.Child is FrameworkElement popupContent &&
                 popupContent.ActualWidth > 0 && popupContent.ActualHeight > 0)
             {
-                SaveVisual(popupContent, Path.Combine(directory, "popup-bpm.png"),
-                    (int)Math.Ceiling(popupContent.ActualWidth),
-                    (int)Math.Ceiling(popupContent.ActualHeight));
+                SaveElementVisual(popupContent, Path.Combine(directory, "popup-bpm.png"));
             }
 
             main.NowPlayingBpmPopup.IsOpen = false;
@@ -111,7 +109,7 @@ internal static class Diagnostics
 
         await CaptureWindowAsync(new ColumnsWindow(vm.CurrentLayout, vm.Presets.ToList()), directory, "dialog-columns.png", main);
         await CaptureWindowAsync(
-            new SearchWindow(new SearchQuery("kizuna", [SearchField.Composer, SearchField.Artist])),
+            new SearchWindow(new SearchQuery("Demo Artist", [SearchField.Composer, SearchField.Artist])),
             directory,
             "dialog-search.png",
             main);
@@ -193,11 +191,12 @@ internal static class Diagnostics
             window.Show();
             await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             await Task.Delay(delayMs);
-            SaveVisual(window, Path.Combine(directory, fileName), (int)window.ActualWidth, (int)window.ActualHeight);
+            SaveWindowVisual(window, Path.Combine(directory, fileName));
         }
         catch (Exception ex)
         {
-            owner.Dispatcher.Invoke(() => MessageBox.Show(ex.ToString(), "Diagnostics"));
+            owner.Dispatcher.Invoke(() =>
+                ThemedMessageWindow.Show(owner, ex.ToString(), "Diagnostics", MessageBoxButton.OK, MessageBoxImage.Error));
         }
         finally
         {
@@ -205,15 +204,61 @@ internal static class Diagnostics
         }
     }
 
-    private static void SaveVisual(Visual visual, string path, int width, int height)
+    internal static (int PixelWidth, int PixelHeight) SaveWindowVisual(Window window, string path)
     {
-        width = Math.Max(1, width);
-        height = Math.Max(1, height);
-        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
-        bitmap.Render(visual);
+        var root = VisualTreeHelper.GetChildrenCount(window) > 0
+            ? VisualTreeHelper.GetChild(window, 0) as FrameworkElement
+            : null;
+        var target = root ?? (window.Content as FrameworkElement) ?? window;
+        return SaveElementVisual(target, path, window.Background);
+    }
+
+    internal static (int PixelWidth, int PixelHeight) SaveElementVisual(
+        FrameworkElement element,
+        string path,
+        Brush? fallbackBackground = null)
+    {
+        var dipW = element.ActualWidth > 0 ? element.ActualWidth : element.RenderSize.Width;
+        var dipH = element.ActualHeight > 0 ? element.ActualHeight : element.RenderSize.Height;
+        var dpi = VisualTreeHelper.GetDpi(element);
+        var dpiX = dpi.DpiScaleX > 0 ? dpi.PixelsPerInchX : 96.0;
+        var dpiY = dpi.DpiScaleY > 0 ? dpi.PixelsPerInchY : 96.0;
+        var scaleX = dpiX / 96.0;
+        var scaleY = dpiY / 96.0;
+        var pixelW = Math.Max(1, (int)Math.Ceiling(dipW * scaleX));
+        var pixelH = Math.Max(1, (int)Math.Ceiling(dipH * scaleY));
+
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var rect = new Rect(0, 0, Math.Max(1, dipW), Math.Max(1, dipH));
+            if (fallbackBackground is not null)
+            {
+                dc.DrawRectangle(fallbackBackground, null, rect);
+            }
+
+            var brush = new VisualBrush(element)
+            {
+                Stretch = Stretch.None,
+                AlignmentX = AlignmentX.Left,
+                AlignmentY = AlignmentY.Top,
+            };
+            dc.DrawRectangle(brush, null, rect);
+        }
+
+        var bitmap = new RenderTargetBitmap(pixelW, pixelH, dpiX, dpiY, PixelFormats.Pbgra32);
+        bitmap.Render(dv);
+
+        var parent = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parent))
+        {
+            Directory.CreateDirectory(parent);
+        }
+
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bitmap));
         using var stream = File.Create(path);
         encoder.Save(stream);
+        return (pixelW, pixelH);
     }
 }

@@ -441,10 +441,17 @@ public sealed class WaveformSeekBar : FrameworkElement
             return;
         }
 
+        var inset = 0.5 / _dpiScale;
+        var rectWidth = width - 2 * inset;
+        var rectHeight = height - 2 * inset;
+        if (rectWidth <= 0 || rectHeight <= 0)
+        {
+            return;
+        }
+
         var pen = new Pen(focusBrush, 1 / _dpiScale);
         pen.Freeze();
-        var inset = 0.5 / _dpiScale;
-        dc.DrawRoundedRectangle(null, pen, new Rect(inset, inset, width - 2 * inset, height - 2 * inset), 2, 2);
+        dc.DrawRoundedRectangle(null, pen, new Rect(inset, inset, rectWidth, rectHeight), 2, 2);
     }
 
     private int PlayheadDeviceX(int deviceWidth)
@@ -918,6 +925,18 @@ public sealed class WaveformSeekBar : FrameworkElement
         {
             CommitGesture(double.IsNaN(_previewSeconds) ? Position : _previewSeconds);
         }
+    }
+
+    protected override void OnGotKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnGotKeyboardFocus(e);
+        InvalidateVisual();
+    }
+
+    protected override void OnLostKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnLostKeyboardFocus(e);
+        InvalidateVisual();
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

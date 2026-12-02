@@ -33,6 +33,7 @@ public static class SmartFieldCatalog
         new("artist", "艺术家", false, TextOperators),
         new("album", "专辑", false, TextOperators),
         new("albumArtist", "专辑艺术家", false, TextOperators),
+        new("composer", "作曲家", false, TextOperators),
         new("genre", "流派", false, TextOperators),
         new("comment", "备注", false, TextOperators),
         new("codec", "格式", false, TextOperators),
@@ -40,7 +41,11 @@ public static class SmartFieldCatalog
         new("directory", "文件目录", false, TextOperators),
         new("year", "年份", true, NumberOperators),
         new("durationSeconds", "时长（秒）", true, NumberOperators),
-        new("trackNumber", "音轨号", true, NumberOperators)
+        new("trackNumber", "音轨号", true, NumberOperators),
+        new("discNumber", "碟片号", true, NumberOperators),
+        new("bitrate", "比特率 (kbps)", true, NumberOperators),
+        new("sampleRate", "采样率 (Hz)", true, NumberOperators),
+        new("fileSize", "文件大小 (MB)", true, NumberOperators)
     ];
 
     public static SmartFieldDescriptor? Find(string key) =>
@@ -76,6 +81,7 @@ public static class SmartQueryBuilder
         ["artist"] = "t.Artist",
         ["album"] = "t.Album",
         ["albumArtist"] = "t.AlbumArtist",
+        ["composer"] = "t.Composer",
         ["genre"] = "t.Genre",
         ["comment"] = "t.Comment",
         ["codec"] = "t.Codec",
@@ -89,7 +95,11 @@ public static class SmartQueryBuilder
     {
         ["year"] = "COALESCE(t.Year, 0)",
         ["durationSeconds"] = "t.DurationMs / 1000.0",
-        ["trackNumber"] = "COALESCE(t.TrackNumber, 0)"
+        ["trackNumber"] = "COALESCE(t.TrackNumber, 0)",
+        ["discNumber"] = "COALESCE(t.DiscNumber, 0)",
+        ["bitrate"] = "COALESCE(t.Bitrate, 0)",
+        ["sampleRate"] = "COALESCE(t.SampleRate, 0)",
+        ["fileSize"] = "COALESCE(t.FileSize, 0) / 1048576.0"
     };
 
     public static SmartQuery Build(SmartPlaylistDefinition? definition)

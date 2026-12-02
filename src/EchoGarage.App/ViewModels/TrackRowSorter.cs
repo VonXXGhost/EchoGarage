@@ -1,6 +1,4 @@
 using System.ComponentModel;
-using System.Linq.Expressions;
-using System.Reflection;
 
 namespace EchoGarage.App.ViewModels;
 
@@ -9,22 +7,45 @@ namespace EchoGarage.App.ViewModels;
 /// <see cref="System.Windows.Data.ListCollectionView.SortDescriptions"/>.
 ///
 /// WPF sorts a collection view on the dispatcher as part of its refresh; with a large library that
-/// single refresh blocks the UI for hundreds of milliseconds (it was the dominant cost of a source
-/// switch and prevented the loading overlay from painting while it ran). Sorting the rows up front
-/// on a background thread and leaving the views without sort descriptors keeps the order identical
-/// while the dispatcher stays free to render the overlay and its spinner.
-///
-/// Property getters are compiled once per property name; the sort itself is a stable sort over
-/// pre-extracted keys so ties keep their original (database) order.
+/// single refresh blocks the UI for hundreds of milliseconds. Sorting the rows up front on a
+/// background thread using strongly typed comparisons eliminates value-type boxing and per-row
+/// <c>object?[]</c> allocations while keeping string comparisons aligned with SQLite <c>COLLATE NOCASE</c>.
 /// </summary>
 internal static class TrackRowSorter
 {
-    private static readonly Dictionary<string, Func<TrackRowViewModel, object?>> Getters = CreateGetters();
+    private static readonly StringComparer TextComparer = StringComparer.CurrentCultureIgnoreCase;
+
+    private static readonly IReadOnlyDictionary<string, Comparison<TrackRowViewModel>> Comparers =
+        new Dictionary<string, Comparison<TrackRowViewModel>>(StringComparer.Ordinal)
+        {
+            [nameof(TrackRowViewModel.RowNumber)] = static (a, b) => a.RowNumber.CompareTo(b.RowNumber),
+            [nameof(TrackRowViewModel.Title)] = static (a, b) => CompareText(a.Title, b.Title),
+            [nameof(TrackRowViewModel.Artist)] = static (a, b) => CompareText(a.Artist, b.Artist),
+            [nameof(TrackRowViewModel.Album)] = static (a, b) => CompareText(a.Album, b.Album),
+            [nameof(TrackRowViewModel.AlbumArtist)] = static (a, b) => CompareText(a.AlbumArtist, b.AlbumArtist),
+            [nameof(TrackRowViewModel.AlbumGroupKey)] = static (a, b) => CompareText(a.AlbumGroupKey, b.AlbumGroupKey),
+            [nameof(TrackRowViewModel.Genre)] = static (a, b) => CompareText(a.Genre, b.Genre),
+            [nameof(TrackRowViewModel.Comment)] = static (a, b) => CompareText(a.Comment, b.Comment),
+            [nameof(TrackRowViewModel.Codec)] = static (a, b) => CompareText(a.Codec, b.Codec),
+            [nameof(TrackRowViewModel.PathText)] = static (a, b) => CompareText(a.PathText, b.PathText),
+            [nameof(TrackRowViewModel.FileName)] = static (a, b) => CompareText(a.FileName, b.FileName),
+            [nameof(TrackRowViewModel.TrackNumberSort)] = static (a, b) => a.TrackNumberSort.CompareTo(b.TrackNumberSort),
+            [nameof(TrackRowViewModel.DiscNumberSort)] = static (a, b) => a.DiscNumberSort.CompareTo(b.DiscNumberSort),
+            [nameof(TrackRowViewModel.YearSort)] = static (a, b) => a.YearSort.CompareTo(b.YearSort),
+            [nameof(TrackRowViewModel.DurationSort)] = static (a, b) => a.DurationSort.CompareTo(b.DurationSort),
+            [nameof(TrackRowViewModel.BitrateSort)] = static (a, b) => a.BitrateSort.CompareTo(b.BitrateSort),
+            [nameof(TrackRowViewModel.SampleRateSort)] = static (a, b) => a.SampleRateSort.CompareTo(b.SampleRateSort),
+            [nameof(TrackRowViewModel.AddedSort)] = static (a, b) => a.AddedSort.CompareTo(b.AddedSort),
+            [nameof(TrackRowViewModel.ModifiedSort)] = static (a, b) => a.ModifiedSort.CompareTo(b.ModifiedSort),
+            [nameof(TrackRowViewModel.FileSizeSort)] = static (a, b) => a.FileSizeSort.CompareTo(b.FileSizeSort),
+            [nameof(TrackRowViewModel.SortIndex)] = static (a, b) => a.SortIndex.CompareTo(b.SortIndex),
+            [nameof(TrackRowViewModel.IsPlaying)] = static (a, b) => a.IsPlaying.CompareTo(b.IsPlaying),
+            [nameof(TrackRowViewModel.IsMissing)] = static (a, b) => a.IsMissing.CompareTo(b.IsMissing),
+        };
 
     /// <summary>
     /// Returns a new list with the rows ordered by <paramref name="descriptions"/>. Rows whose
-    /// property is not known (defensive: sort descriptors only ever use row view model properties)
-    /// are left at their original position relative to each other.
+    /// property is not known are left at their original position relative to each other.
     /// </summary>
     public static List<TrackRowViewModel> Sort(
         IReadOnlyList<TrackRowViewModel> rows,
@@ -39,13 +60,14 @@ internal static class TrackRowSorter
             return result;
         }
 
-        var keys = new (Func<TrackRowViewModel, object?> Getter, ListSortDirection Direction)[descriptions.Count];
+        var keys = new (Comparison<TrackRowViewModel> Comparer, ListSortDirection Direction)[descriptions.Count];
         var keyCount = 0;
         foreach (var description in descriptions)
         {
-            if (Getters.TryGetValue(description.PropertyName, out var getter))
+            if (!string.IsNullOrEmpty(description.PropertyName) &&
+                Comparers.TryGetValue(description.PropertyName, out var comparer))
             {
-                keys[keyCount++] = (getter, description.Direction);
+                keys[keyCount++] = (comparer, description.Direction);
             }
         }
 
@@ -62,14 +84,7 @@ internal static class TrackRowSorter
         var entries = new Entry[result.Count];
         for (var index = 0; index < result.Count; index++)
         {
-            var row = result[index];
-            var values = new object?[keys.Length];
-            for (var keyIndex = 0; keyIndex < keys.Length; keyIndex++)
-            {
-                values[keyIndex] = keys[keyIndex].Getter(row);
-            }
-
-            entries[index] = new Entry(index, row, values);
+            entries[index] = new Entry(index, result[index]);
         }
 
         Array.Sort(entries, (left, right) => Compare(left, right, keys));
@@ -81,11 +96,14 @@ internal static class TrackRowSorter
         return result;
     }
 
-    private static int Compare(Entry left, Entry right, (Func<TrackRowViewModel, object?> Getter, ListSortDirection Direction)[] keys)
+    private static int Compare(
+        Entry left,
+        Entry right,
+        (Comparison<TrackRowViewModel> Comparer, ListSortDirection Direction)[] keys)
     {
         for (var keyIndex = 0; keyIndex < keys.Length; keyIndex++)
         {
-            var compare = CompareValues(left.Values[keyIndex], right.Values[keyIndex]);
+            var compare = keys[keyIndex].Comparer(left.Row, right.Row);
             if (compare == 0)
             {
                 continue;
@@ -98,7 +116,7 @@ internal static class TrackRowSorter
         return left.OriginalIndex.CompareTo(right.OriginalIndex);
     }
 
-    private static int CompareValues(object? left, object? right)
+    private static int CompareText(string? left, string? right)
     {
         if (ReferenceEquals(left, right))
         {
@@ -115,34 +133,10 @@ internal static class TrackRowSorter
             return 1;
         }
 
-        if (left.GetType() == right.GetType() && left is IComparable comparable)
-        {
-            return comparable.CompareTo(right);
-        }
-
-        return string.Compare(left.ToString(), right.ToString(), StringComparison.CurrentCulture);
-    }
-
-    private static Dictionary<string, Func<TrackRowViewModel, object?>> CreateGetters()
-    {
-        var getters = new Dictionary<string, Func<TrackRowViewModel, object?>>(StringComparer.Ordinal);
-        foreach (var property in typeof(TrackRowViewModel).GetProperties(BindingFlags.Public | BindingFlags.Instance))
-        {
-            if (!property.CanRead || property.GetIndexParameters().Length != 0)
-            {
-                continue;
-            }
-
-            var parameter = Expression.Parameter(typeof(TrackRowViewModel), "row");
-            var body = Expression.Convert(Expression.Property(parameter, property), typeof(object));
-            getters[property.Name] = Expression.Lambda<Func<TrackRowViewModel, object?>>(body, parameter).Compile();
-        }
-
-        return getters;
+        return TextComparer.Compare(left, right);
     }
 
     private readonly record struct Entry(
         int OriginalIndex,
-        TrackRowViewModel Row,
-        object?[] Values);
+        TrackRowViewModel Row);
 }

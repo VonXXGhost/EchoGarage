@@ -58,11 +58,11 @@ public sealed class LibraryFileWatcher : IFileWatcherService
                         EnableRaisingEvents = true
                     };
 
-                    watcher.Created += OnCreated;
-                    watcher.Changed += OnChanged;
-                    watcher.Deleted += OnDeleted;
-                    watcher.Renamed += OnRenamed;
-                    watcher.Error += OnError;
+                    watcher.Created += (_, e) => OnCreated(folder.Path, e);
+                    watcher.Changed += (_, e) => OnChanged(folder.Path, e);
+                    watcher.Deleted += (_, e) => OnDeleted(folder.Path, e);
+                    watcher.Renamed += (_, e) => OnRenamed(folder.Path, e);
+                    watcher.Error += (_, e) => OnError(folder.Path, e);
                     _watchers.Add(watcher);
                     _logger.Info($"Watching library folder: {folder.Path}");
                 }
@@ -97,41 +97,114 @@ public sealed class LibraryFileWatcher : IFileWatcherService
 
     public void Dispose() => Stop();
 
-    private void OnCreated(object sender, FileSystemEventArgs e) =>
-        Raise(e.FullPath, TrackChangeReason.Created);
-
-    private void OnChanged(object sender, FileSystemEventArgs e) =>
-        Raise(e.FullPath, TrackChangeReason.Changed);
-
-    private void OnDeleted(object sender, FileSystemEventArgs e) =>
-        Raise(e.FullPath, TrackChangeReason.Deleted);
-
-    private void OnRenamed(object sender, RenamedEventArgs e)
+    private void OnCreated(string rootFolder, FileSystemEventArgs e)
     {
-        Raise(e.OldFullPath, TrackChangeReason.Deleted);
-        Raise(e.FullPath, TrackChangeReason.Created);
-    }
-
-    private void OnError(object sender, ErrorEventArgs e) =>
-        _logger.Warn($"File watcher error: {e.GetException().Message}");
-
-    private void Raise(string path, TrackChangeReason reason)
-    {
-        if (!PathUtil.IsSupportedAudio(path))
+        if (IsInternalTempFile(e.FullPath))
         {
             return;
         }
 
+        if (Directory.Exists(e.FullPath))
+        {
+            RaiseEvent(LibraryChangeKind.DirectoryChanged, rootFolder);
+            return;
+        }
+
+        RaiseFile(e.FullPath, TrackChangeReason.Created);
+    }
+
+    private void OnChanged(string rootFolder, FileSystemEventArgs e)
+    {
+        if (IsInternalTempFile(e.FullPath))
+        {
+            return;
+        }
+
+        if (Directory.Exists(e.FullPath))
+        {
+            return;
+        }
+
+        RaiseFile(e.FullPath, TrackChangeReason.Changed);
+    }
+
+    private void OnDeleted(string rootFolder, FileSystemEventArgs e)
+    {
+        if (IsInternalTempFile(e.FullPath))
+        {
+            return;
+        }
+
+        if (PathUtil.IsSupportedAudio(e.FullPath))
+        {
+            RaiseFile(e.FullPath, TrackChangeReason.Deleted);
+            return;
+        }
+
+        // 目录删除在事件触发时路径已不存在且可能带点号（如 "Album v1.0"）；先作为目录变更上报，
+        // 由消费端查询库中该前缀下是否有曲目后再决定是否补扫。
+        RaiseEvent(LibraryChangeKind.DirectoryChanged, e.FullPath);
+    }
+
+    private void OnRenamed(string rootFolder, RenamedEventArgs e)
+    {
+        if (Directory.Exists(e.FullPath))
+        {
+            RaiseEvent(LibraryChangeKind.DirectoryChanged, rootFolder);
+            return;
+        }
+
+        if (!IsInternalTempFile(e.OldFullPath))
+        {
+            RaiseFile(e.OldFullPath, TrackChangeReason.Deleted);
+        }
+
+        if (!IsInternalTempFile(e.FullPath))
+        {
+            RaiseFile(e.FullPath, TrackChangeReason.Created);
+        }
+    }
+
+    private void OnError(string rootFolder, ErrorEventArgs e)
+    {
+        _logger.Warn($"File watcher error ({rootFolder}): {e.GetException().Message}");
+        RaiseEvent(LibraryChangeKind.Overflow, rootFolder);
+    }
+
+    internal static bool IsInternalTempFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        var fileName = System.IO.Path.GetFileName(path);
+        return fileName.Contains(".echogarage-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void RaiseFile(string path, TrackChangeReason reason)
+    {
+        if (IsInternalTempFile(path) || !PathUtil.IsSupportedAudio(path))
+        {
+            return;
+        }
+
+        var kind = reason switch
+        {
+            TrackChangeReason.Created => LibraryChangeKind.Added,
+            TrackChangeReason.Deleted => LibraryChangeKind.Removed,
+            _ => LibraryChangeKind.Updated
+        };
+        RaiseEvent(kind, path);
+    }
+
+    private void RaiseEvent(LibraryChangeKind kind, string path)
+    {
         try
         {
             Changed?.Invoke(this, new LibraryTrackChangedEventArgs
             {
-                Kind = reason switch
-                {
-                    TrackChangeReason.Created => LibraryChangeKind.Added,
-                    TrackChangeReason.Deleted => LibraryChangeKind.Removed,
-                    _ => LibraryChangeKind.Updated
-                },
+                Kind = kind,
                 Path = path
             });
         }

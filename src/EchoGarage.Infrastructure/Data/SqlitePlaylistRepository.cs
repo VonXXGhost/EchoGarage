@@ -272,8 +272,15 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
         }
 
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        await connection.ExecuteAsync("DELETE FROM playlist_items WHERE Id IN @playlistItemIds;",
-            new { playlistItemIds });
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        foreach (var batch in playlistItemIds.Chunk(500))
+        {
+            await connection.ExecuteAsync(new CommandDefinition(
+                "DELETE FROM playlist_items WHERE Id IN @batch;",
+                new { batch }, transaction, cancellationToken: cancellationToken));
+        }
+
+        await transaction.CommitAsync(cancellationToken);
     }
 
     public async Task<int> RemovePlaylistItemsByPathAsync(IReadOnlyList<string> paths,
@@ -305,9 +312,14 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         // playlist_items.TrackPath 在建表时就是 COLLATE NOCASE（SqliteDatabase v1），这里显式写出来，
         // 保证磁盘路径大小写不同也能命中；整个删除放在一个事务里，要么全删要么不动。
-        var removed = await connection.ExecuteAsync(new CommandDefinition(
-            "DELETE FROM playlist_items WHERE TrackPath COLLATE NOCASE IN @paths;",
-            new { paths = normalized }, transaction, cancellationToken: cancellationToken));
+        var removed = 0;
+        foreach (var batch in normalized.Chunk(500))
+        {
+            removed += await connection.ExecuteAsync(new CommandDefinition(
+                "DELETE FROM playlist_items WHERE TrackPath COLLATE NOCASE IN @batch;",
+                new { batch }, transaction, cancellationToken: cancellationToken));
+        }
+
         await transaction.CommitAsync(cancellationToken);
 
         if (removed > 0)
@@ -337,13 +349,16 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
         var normalIds = playlists.Where(p => !p.IsSmart).Select(p => p.Id).ToList();
         if (normalIds.Count > 0)
         {
-            var rows = await connection.QueryAsync<(long PlaylistId, int Count)>("""
-                SELECT PlaylistId, COUNT(*) FROM playlist_items
-                WHERE PlaylistId IN @normalIds GROUP BY PlaylistId;
-                """, new { normalIds });
-            foreach (var row in rows)
+            foreach (var batch in normalIds.Chunk(500))
             {
-                counts[row.PlaylistId] = row.Count;
+                var rows = await connection.QueryAsync<(long PlaylistId, int Count)>(new CommandDefinition("""
+                    SELECT PlaylistId, COUNT(*) FROM playlist_items
+                    WHERE PlaylistId IN @batch GROUP BY PlaylistId;
+                    """, new { batch }, cancellationToken: cancellationToken));
+                foreach (var row in rows)
+                {
+                    counts[row.PlaylistId] = row.Count;
+                }
             }
         }
 
@@ -357,6 +372,65 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
         }
 
         return counts;
+    }
+
+    public async Task<int> RemoveMissingPlaylistItemsAsync(long playlistId, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
+        var items = (await connection.QueryAsync<(long Id, string TrackPath)>(new CommandDefinition(
+            "SELECT Id, TrackPath FROM playlist_items WHERE PlaylistId = @playlistId;",
+            new { playlistId },
+            cancellationToken: cancellationToken))).ToList();
+        if (items.Count == 0)
+        {
+            return 0;
+        }
+
+        var missingIds = new List<long>();
+        foreach (var (id, trackPath) in items)
+        {
+            if (string.IsNullOrWhiteSpace(trackPath))
+            {
+                missingIds.Add(id);
+                continue;
+            }
+
+            var checkPath = PathUtil.TryNormalize(trackPath, out var normalized) ? normalized : trackPath;
+            if (!File.Exists(checkPath))
+            {
+                missingIds.Add(id);
+            }
+        }
+
+        if (missingIds.Count == 0)
+        {
+            return 0;
+        }
+
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var removed = 0;
+        foreach (var batch in missingIds.Chunk(500))
+        {
+            removed += await connection.ExecuteAsync(new CommandDefinition(
+                "DELETE FROM playlist_items WHERE Id IN @batch;",
+                new { batch },
+                transaction,
+                cancellationToken: cancellationToken));
+        }
+
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE playlists SET UpdatedAtUtc = @now WHERE Id = @playlistId;",
+            new { playlistId, now = DateTime.UtcNow },
+            transaction,
+            cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
+
+        if (removed > 0)
+        {
+            _logger.Debug($"Removed {removed} missing item(s) from playlist {playlistId}.");
+        }
+
+        return removed;
     }
 
     private static async Task<Playlist> EnsureDefaultPlaylistAsync(System.Data.Common.DbConnection connection,

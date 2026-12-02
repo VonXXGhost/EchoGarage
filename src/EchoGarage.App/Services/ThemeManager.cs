@@ -1,3 +1,5 @@
+using System.Threading;
+using System.Windows;
 using System.Windows.Media;
 using EchoGarage.Core.Models;
 
@@ -23,24 +25,34 @@ public static class ThemeManager
             "pack://application:,,,/EchoGarage;component/Resources/Themes/SlateStudioTheme.xaml", UriKind.Absolute)
     };
 
+    private static int _accentColorArgb = unchecked((int)0xFF2563EBu);
+
     public static ThemeKind Current { get; private set; } = ThemeKind.PureStudio;
 
     public static bool IsDark => ThemeCatalog.IsDark(Current);
 
     /// <summary>
-    /// 当前主题的强调色。封面取色失败（纯黑 / 纯白 / 灰度封面）时用它派生柔光回退色，
-    /// 这样回退色也跟随主题，而不是在代码里写死一个蓝色。
+    /// 当前主题的强调色。在 UI 线程应用主题时缓存为值语义的 ARGB，后台线程（如封面取色）
+    /// 读取时不触碰 WPF 资源字典或画刷，彻底避免跨线程异常。
     /// </summary>
-    public static Color AccentColor =>
-        System.Windows.Application.Current?.TryFindResource("AccentBrush") is SolidColorBrush brush
-            ? brush.Color
-            : Color.FromRgb(0x25, 0x63, 0xEB);
+    public static Color AccentColor
+    {
+        get
+        {
+            var argb = unchecked((uint)Volatile.Read(ref _accentColorArgb));
+            return Color.FromArgb(
+                (byte)(argb >> 24),
+                (byte)(argb >> 16),
+                (byte)(argb >> 8),
+                (byte)argb);
+        }
+    }
 
     public static event EventHandler<ThemeKind>? ThemeApplied;
 
     public static void Apply(ThemeKind theme)
     {
-        var application = System.Windows.Application.Current;
+        var application = Application.Current;
         if (application is null)
         {
             Current = theme;
@@ -48,10 +60,25 @@ public static class ThemeManager
         }
 
         var dictionaries = application.Resources.MergedDictionaries;
-        var dictionary = new System.Windows.ResourceDictionary
+        var dictionary = new ResourceDictionary
         {
             Source = ThemeUris[theme]
         };
+
+        foreach (var value in dictionary.Values)
+        {
+            if (value is Freezable { CanFreeze: true, IsFrozen: false } freezable)
+            {
+                freezable.Freeze();
+            }
+        }
+
+        if (dictionary["AccentBrush"] is SolidColorBrush accentBrush)
+        {
+            var color = accentBrush.Color;
+            var argb = ((uint)color.A << 24) | ((uint)color.R << 16) | ((uint)color.G << 8) | color.B;
+            Volatile.Write(ref _accentColorArgb, unchecked((int)argb));
+        }
 
         if (dictionaries.Count > 0)
         {

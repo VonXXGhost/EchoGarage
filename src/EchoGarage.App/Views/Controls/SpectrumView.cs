@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
@@ -105,6 +106,9 @@ public sealed class SpectrumView : FrameworkElement
     private SpectrumFrame? _frame;
     private TimeSpan _lastRenderingTime;
     private bool _hooked;
+    private bool _sleeping;
+    private Window? _hostWindow;
+    private ISpectrumSource? _subscribedSource;
     private double _dpi = 1;
 
     private double _staticWidth;
@@ -140,6 +144,7 @@ public sealed class SpectrumView : FrameworkElement
         RenderOptions.SetEdgeMode(this, EdgeMode.Aliased);
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+        IsVisibleChanged += OnIsVisibleChanged;
     }
 
     public Brush? BarBottomBrush
@@ -312,7 +317,24 @@ public sealed class SpectrumView : FrameworkElement
         var levels = frame.Levels;
         var bandCount = levels.Length;
         var bandWidth = _plot.Width / bandCount;
-        if (bandWidth <= 0)
+        if (bandWidth <= 0 || _barFill is null)
+        {
+            return;
+        }
+
+        // 检查是否有至少一根大于 0.75px 的可绘制柱体；全静音时跳过 StreamGeometry 与 PushClip 分配。
+        var hasDrawableBar = false;
+        for (var i = 0; i < bandCount; i++)
+        {
+            var level = levels[i];
+            if (double.IsFinite(level) && level > 0 && Math.Min(1.0, level) * _plot.Height >= 0.75)
+            {
+                hasDrawableBar = true;
+                break;
+            }
+        }
+
+        if (!hasDrawableBar)
         {
             return;
         }
@@ -361,11 +383,6 @@ public sealed class SpectrumView : FrameworkElement
         // 短柱只露出渐变下端的深色，高柱才能一路爬到亮色——与 foobar2000 的观感一致。
         // 做法是用绘图区矩形铺渐变，再把绘制裁剪到柱体几何上（一次 DrawRectangle，开销可忽略）。
         // 渐变刷由 EnsureStaticLayer 按主题令牌缓存，这里只做一次绘制。
-        if (_barFill is null)
-        {
-            return;
-        }
-
         dc.PushClip(geometry);
         dc.DrawRectangle(_barFill, null, _plot);
         dc.Pop();
@@ -399,6 +416,22 @@ public sealed class SpectrumView : FrameworkElement
         var levels = frame.Levels;
         var peaks = frame.Peaks;
         var bandCount = levels.Length;
+        var hasDrawablePeak = false;
+        for (var i = 0; i < bandCount && i < peaks.Length; i++)
+        {
+            var peak = peaks[i];
+            if (double.IsFinite(peak) && peak > 0)
+            {
+                hasDrawablePeak = true;
+                break;
+            }
+        }
+
+        if (!hasDrawablePeak)
+        {
+            return;
+        }
+
         var bandWidth = _plot.Width / bandCount;
         var gap = ComputeBandGap(bandWidth);
         var height = 1 / _dpi;
@@ -649,9 +682,16 @@ public sealed class SpectrumView : FrameworkElement
             return;
         }
 
+        if (view.IsLoaded)
+        {
+            view.SubscribeSource(e.NewValue as ISpectrumSource);
+        }
+
+        view._sleeping = false;
         view.ResetFrameTiming();
         view._frame = null;
         view.InvalidateVisual();
+        view.UpdateHookState();
     }
 
     /// <summary>重置帧计时：下一个渲染 tick 不参与节流，且 dt 从 1/60 重新起算（换源 / 换参数 / 换上限后）。</summary>
@@ -663,8 +703,9 @@ public sealed class SpectrumView : FrameworkElement
 
     private void OnRendering(object? sender, EventArgs e)
     {
-        if (!IsVisible || Source is not { } source)
+        if (!IsVisible || (_hostWindow is { WindowState: WindowState.Minimized }) || Source is not { } source)
         {
+            Unhook();
             return;
         }
 
@@ -703,6 +744,91 @@ public sealed class SpectrumView : FrameworkElement
 
         _frame = source.NextFrame(dt);
         InvalidateVisual();
+
+        if (IsFrameCompletelySilent(_frame))
+        {
+            // 静音且柱体与峰值均已归零：挂起渲染循环并在源上登记唤醒通知，静止期零 CPU/GPU 唤醒。
+            _sleeping = true;
+            Unhook();
+            source.RequestWakeNotification();
+        }
+    }
+
+    private static bool IsFrameCompletelySilent(SpectrumFrame? frame) =>
+        frame is not null &&
+        frame.IsSilent &&
+        AreAllZero(frame.Levels) &&
+        AreAllZero(frame.Peaks);
+
+    private static bool AreAllZero(double[] values)
+    {
+        for (var i = 0; i < values.Length; i++)
+        {
+            var value = values[i];
+            if (double.IsFinite(value) && value > 1e-4)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void UpdateHookState()
+    {
+        var shouldHook = IsLoaded &&
+                         IsVisible &&
+                         _hostWindow?.WindowState != WindowState.Minimized &&
+                         Source is not null &&
+                         !_sleeping;
+        if (shouldHook)
+        {
+            Hook();
+        }
+        else
+        {
+            Unhook();
+        }
+    }
+
+    private void SubscribeSource(ISpectrumSource? source)
+    {
+        if (ReferenceEquals(_subscribedSource, source))
+        {
+            return;
+        }
+
+        UnsubscribeSource();
+        if (source is not null)
+        {
+            source.ActivityDetected += OnSourceActivityDetected;
+            _subscribedSource = source;
+        }
+    }
+
+    private void UnsubscribeSource()
+    {
+        if (_subscribedSource is not null)
+        {
+            _subscribedSource.ActivityDetected -= OnSourceActivityDetected;
+            _subscribedSource = null;
+        }
+    }
+
+    private void OnSourceActivityDetected(object? sender, EventArgs e)
+    {
+        _ = Dispatcher.BeginInvoke(new Action(WakeFromSleep), DispatcherPriority.Render);
+    }
+
+    private void WakeFromSleep()
+    {
+        if (!_sleeping)
+        {
+            return;
+        }
+
+        _sleeping = false;
+        UpdateHookState();
     }
 
     private void Hook()
@@ -730,9 +856,50 @@ public sealed class SpectrumView : FrameworkElement
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        _hostWindow = Window.GetWindow(this);
+        if (_hostWindow is not null)
+        {
+            _hostWindow.StateChanged -= OnHostWindowStateChanged;
+            _hostWindow.StateChanged += OnHostWindowStateChanged;
+        }
+
+        SubscribeSource(Source);
+        _sleeping = false;
         ResetFrameTiming();
-        Hook();
+        UpdateHookState();
     }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e) => Unhook();
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (_hostWindow is not null)
+        {
+            _hostWindow.StateChanged -= OnHostWindowStateChanged;
+            _hostWindow = null;
+        }
+
+        UnsubscribeSource();
+        Unhook();
+    }
+
+    private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (IsVisible)
+        {
+            _sleeping = false;
+        }
+
+        UpdateHookState();
+    }
+
+    private void OnHostWindowStateChanged(object? sender, EventArgs e)
+    {
+        if (_hostWindow?.WindowState == WindowState.Minimized)
+        {
+            Unhook();
+            return;
+        }
+
+        _sleeping = false;
+        UpdateHookState();
+    }
 }

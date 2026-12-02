@@ -63,13 +63,13 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
-        return Task.Run(async () =>
+        return Task.Factory.StartNew(() =>
         {
             var previousPriority = Thread.CurrentThread.Priority;
             try
             {
                 Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
-                return await AnalyzeCoreAsync(filePath, progress, cancellationToken).ConfigureAwait(false);
+                return AnalyzeCore(filePath, progress, cancellationToken);
             }
             finally
             {
@@ -82,10 +82,10 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
                     // Ignore thread priority restore failures.
                 }
             }
-        }, cancellationToken);
+        }, cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
-    private async Task<BpmAnalysisResult> AnalyzeCoreAsync(
+    private BpmAnalysisResult AnalyzeCore(
         string filePath,
         IProgress<BpmAnalysisProgress>? progress,
         CancellationToken cancellationToken)
@@ -114,7 +114,7 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
         float[] mono22k;
         try
         {
-            mono22k = await DecodeToMono22kAsync(filePath, progress, cancellationToken).ConfigureAwait(false);
+            mono22k = DecodeToMono22k(filePath, progress, cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -140,7 +140,7 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
         var (melData, frameCount) = MelSpectrogramMath.Compute(mono22k);
         // 尽早释放整曲单声道数组，降低峰值内存。
         mono22k = [];
-        await Task.Yield();
+        Thread.Yield();
         cancellationToken.ThrowIfCancellationRequested();
 
         // 3. 固定 1500 帧（30 s）重叠分块 ONNX 推理
@@ -185,7 +185,7 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
 
                 var fraction = 0.45 + 0.50 * (c + 1) / chunkStarts.Count;
                 progress?.Report(new BpmAnalysisProgress(fraction, $"分析节拍（{executionProvider}）"));
-                await Task.Yield();
+                Thread.Yield();
             }
         }
         catch (OperationCanceledException)
@@ -260,7 +260,7 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
         return starts;
     }
 
-    private static async Task<float[]> DecodeToMono22kAsync(
+    private static float[] DecodeToMono22k(
         string filePath,
         IProgress<BpmAnalysisProgress>? progress,
         CancellationToken cancellationToken)
@@ -282,23 +282,25 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
             ? (int)Math.Clamp(totalSeconds * MelSpectrogramMath.SampleRate + 4096, 4096, 200_000_000)
             : MelSpectrogramMath.SampleRate * 180;
 
-        var buffer = new float[ReadBlockFrames];
-        var chunks = new List<float[]>(Math.Max(16, estimatedSamples / ReadBlockFrames + 1));
-        var totalRead = 0L;
+        var samples = new float[estimatedSamples];
+        var totalRead = 0;
         var blocks = 0;
 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var read = resampled.Read(buffer, 0, buffer.Length);
+            if (totalRead + ReadBlockFrames > samples.Length)
+            {
+                var newLength = (int)Math.Min(Array.MaxLength, Math.Max((long)samples.Length * 2, (long)totalRead + ReadBlockFrames));
+                Array.Resize(ref samples, newLength);
+            }
+
+            var read = resampled.Read(samples, totalRead, ReadBlockFrames);
             if (read <= 0)
             {
                 break;
             }
 
-            var copy = new float[read];
-            Array.Copy(buffer, 0, copy, 0, read);
-            chunks.Add(copy);
             totalRead += read;
             blocks++;
 
@@ -308,19 +310,16 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
                     ? Math.Clamp((totalRead / (double)MelSpectrogramMath.SampleRate) / totalSeconds, 0.0, 1.0)
                     : 0.5;
                 progress?.Report(new BpmAnalysisProgress(0.02 + 0.24 * frac, "解码音频"));
-                await Task.Yield();
+                Thread.Yield();
             }
         }
 
-        var output = new float[totalRead];
-        var offset = 0;
-        foreach (var chunk in chunks)
+        if (totalRead != samples.Length)
         {
-            Array.Copy(chunk, 0, output, offset, chunk.Length);
-            offset += chunk.Length;
+            Array.Resize(ref samples, totalRead);
         }
 
-        return output;
+        return samples;
     }
 
     private static string FormatAlgorithmId(BpmModelKind kind) => kind switch

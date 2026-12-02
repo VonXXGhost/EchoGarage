@@ -2,14 +2,13 @@ using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
 using NAudio.Dsp;
-using NAudio.Wave;
 
 namespace EchoGarage.Infrastructure.Audio;
 
 /// <summary>
-/// ADR-015 §6 的波形分析器：AudioFileReader 解码 → 单声道下混 → STFT（2048 / Hann / 10 ms hop）
+/// ADR-015 §6 的波形分析器：SharedAudioFileReader 解码 → 单声道下混 → STFT（2048 / Hann / 10 ms hop）
 /// → 三频段 RMS + 总 RMS → 10 ms 包络 → 20 ms 一列 → 逐曲 dB 分位拉伸 → 高度与份额。
-/// 纯计算：自己不 Task.Run（由 WaveformService 包在后台线程里），测试可以直接同步调用。
+/// 纯计算：自己不 Task.Run（由 WaveformService 包在低优先级后台线程里），测试可以直接同步调用。
 /// </summary>
 public sealed class WaveformAnalyzer : IWaveformAnalyzer
 {
@@ -35,7 +34,7 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
 
     public int Version => AnalyzerVersion;
 
-    public async Task<WaveformPeaks> AnalyzeAsync(
+    public Task<WaveformPeaks> AnalyzeAsync(
         string filePath,
         IProgress<WaveformPeaks>? progress = null,
         CancellationToken cancellationToken = default)
@@ -47,7 +46,7 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
             throw new FileNotFoundException($"音频文件不存在：{filePath}", filePath);
         }
 
-        using var reader = new AudioFileReader(filePath);
+        using var reader = new SharedAudioFileReader(filePath);
         var sampleRate = reader.WaveFormat.SampleRate;
         var channels = Math.Max(1, reader.WaveFormat.Channels);
         var hop = WaveformMath.HopSize(sampleRate);
@@ -65,7 +64,7 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
             // 短于一个 FFT 窗口（46 ms）：没有可绘制的列，直接给出完成的空快照。
             var empty = WaveformPeaks.Empty(duration, sampleRate);
             progress?.Report(empty);
-            return empty;
+            return Task.FromResult(empty);
         }
 
         var state = new AnalysisState(sampleRate, columnCapacity, duration);
@@ -153,8 +152,8 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
 
             if (publishDue)
             {
-                // 每段结束让出线程，播放解码优先（ADR-015 §6.10 的调度要求）。
-                await Task.Yield();
+                // 每段结束让出线程时间片，保持播放解码优先（ADR-015 §6.10），同时留在当前低优先级线程上。
+                Thread.Yield();
             }
         }
 
@@ -167,7 +166,7 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
         var finalWindow = WaveformMath.StretchWindow(state.CollectDecibels(state.Columns));
         var final = state.CreateSnapshot(columnCapacity, finalWindow.FloorDb, finalWindow.CeilingDb);
         progress?.Report(final);
-        return final;
+        return Task.FromResult(final);
     }
 
     /// <summary>一次分析的累加状态（只在分析线程上访问）。</summary>

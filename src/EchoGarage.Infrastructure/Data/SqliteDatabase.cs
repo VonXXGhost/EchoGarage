@@ -34,7 +34,7 @@ public sealed class SqliteDatabase
         {
             DataSource = paths.DatabaseFile,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Default,
             Pooling = true,
             ForeignKeys = true,
             DefaultTimeout = 8
@@ -83,6 +83,12 @@ public sealed class SqliteDatabase
         if (version < 6)
         {
             await MigrateToVersion6Async(connection, cancellationToken);
+            version = 6;
+        }
+
+        if (version < 7)
+        {
+            await MigrateToVersion7Async(connection, cancellationToken);
         }
     }
 
@@ -167,10 +173,12 @@ public sealed class SqliteDatabase
     {
         // Composer is a cached tag value derived from the file (see ADR-003); existing rows
         // start empty and are repaired by the next scan that touches the file.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await connection.ExecuteAsync(new CommandDefinition("""
             ALTER TABLE tracks ADD COLUMN Composer TEXT NOT NULL DEFAULT '';
             PRAGMA user_version = 2;
-            """, cancellationToken: cancellationToken));
+            """, transaction: transaction, cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
         _logger.Info("SQLite schema migrated to version 2 (Composer).");
     }
 
@@ -180,10 +188,12 @@ public sealed class SqliteDatabase
         // libraries created before that migration keep an empty Composer until a file changes.
         // Resetting DurationMs marks every library row as stale (ADR-010: DurationMs <= 0 means
         // the cache row must be rebuilt), and the next startup scan re-reads the file tags.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await connection.ExecuteAsync(new CommandDefinition("""
             UPDATE tracks SET DurationMs = 0 WHERE FolderId IS NOT NULL;
             PRAGMA user_version = 3;
-            """, cancellationToken: cancellationToken));
+            """, transaction: transaction, cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
         _logger.Info("SQLite schema migrated to version 3 (metadata repair for Composer).");
     }
 
@@ -198,12 +208,14 @@ public sealed class SqliteDatabase
         // Apple-container rows as stale (ADR-010: DurationMs <= 0 means the row must be
         // rebuilt), so the startup repair scan re-reads their tags once. Rows that genuinely
         // have no track number are re-read once too and simply stay at 0.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await connection.ExecuteAsync(new CommandDefinition("""
             UPDATE tracks SET DurationMs = 0
             WHERE TrackNumber = 0
               AND (Path LIKE '%.m4a' OR Path LIKE '%.mp4' OR Path LIKE '%.m4b');
             PRAGMA user_version = 4;
-            """, cancellationToken: cancellationToken));
+            """, transaction: transaction, cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
         _logger.Info("SQLite schema migrated to version 4 (metadata repair for legacy Apple track numbers).");
     }
 
@@ -246,6 +258,33 @@ public sealed class SqliteDatabase
         _logger.Info("SQLite schema migrated to version 6 (track_bpm_cache segments).");
     }
 
+    private async Task MigrateToVersion7Async(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        // ADR-004：为 playlist_items(TrackPath) 建立索引，避免按路径删除/改名时全表扫描。
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var hasPlaylistItems = await connection.ExecuteScalarAsync<long>(new CommandDefinition(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'playlist_items';",
+            transaction: transaction,
+            cancellationToken: cancellationToken)) > 0;
+        if (hasPlaylistItems)
+        {
+            await connection.ExecuteAsync(new CommandDefinition("""
+                CREATE INDEX IF NOT EXISTS IX_playlist_items_TrackPath ON playlist_items(TrackPath);
+                PRAGMA user_version = 7;
+                """, transaction: transaction, cancellationToken: cancellationToken));
+        }
+        else
+        {
+            await connection.ExecuteAsync(new CommandDefinition(
+                "PRAGMA user_version = 7;",
+                transaction: transaction,
+                cancellationToken: cancellationToken));
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        _logger.Info("SQLite schema migrated to version 7 (IX_playlist_items_TrackPath).");
+    }
+
     public async Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken = default)
     {
         var connection = new SqliteConnection(_connectionString);
@@ -253,6 +292,9 @@ public sealed class SqliteDatabase
         // 连接池里每次 Open 都是一次新的 SQLite 连接，用户函数属于连接级状态，
         // 必须在 Open 之后重新注册（否则智能列表的 dirname/regexp 会报 no such function）。
         RegisterQueryFunctions(connection);
+        await connection.ExecuteAsync(new CommandDefinition(
+            "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;",
+            cancellationToken: cancellationToken));
         return connection;
     }
 

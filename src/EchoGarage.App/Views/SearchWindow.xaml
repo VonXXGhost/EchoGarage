@@ -3,8 +3,8 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:views="clr-namespace:EchoGarage.App.Views"
                     Title="高级搜索"
-                    Width="600" Height="580"
-                    MinWidth="520" MinHeight="500"
+                    Width="600" Height="430"
+                    MinWidth="520" MinHeight="380"
                     WindowStartupLocation="CenterOwner"
                     Background="{DynamicResource WindowBackgroundBrush}"
                     Foreground="{DynamicResource TextPrimaryBrush}"
@@ -26,7 +26,7 @@
             <TextBox x:Name="KeywordBox"
                      Height="30"
                      VerticalContentAlignment="Center"
-                     ToolTip="空格分隔多个关键词；英文双引号可保留短语中的空格，例如 &quot;kizuna ai&quot;。" />
+                     ToolTip="空格分隔多个关键词；英文双引号可保留短语中的空格，例如 &quot;Demo Artist&quot;。" />
             <TextBlock Text="搜索范围：当前播放列表"
                        Foreground="{DynamicResource TextMutedBrush}"
                        FontSize="11"
@@ -90,11 +90,11 @@
                     HorizontalAlignment="Right"
                     Margin="0,12,0,0">
             <Button Content="清除搜索"
-                    Style="{StaticResource FlatButton}"
+                    Style="{StaticResource SecondaryButton}"
                     Click="OnClearClick"
                     Margin="0,0,8,0" />
             <Button Content="取消"
-                    Style="{StaticResource FlatButton}"
+                    Style="{StaticResource SecondaryButton}"
                     IsCancel="True"
                     Margin="0,0,8,0" />
             <Button Content="搜索"

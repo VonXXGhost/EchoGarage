@@ -1,80 +1,83 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-                    xmlns:sys="clr-namespace:System;assembly=System.Runtime">
+                    xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
+                    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                    xmlns:sys="clr-namespace:System;assembly=System.Runtime"
+                    mc:Ignorable="po">
     <!-- 主题：Pure Studio（纯净极简白）（由 UI 主题规范定义；所有界面颜色必须引用这里的令牌） -->
 
     <!-- 背景 -->
-    <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="ToolbarBackgroundBrush" Color="#F6F8FA" />
-    <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#F6F8FA" />
-    <SolidColorBrush x:Key="MainBackgroundBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="PanelBackgroundBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="TransportBackgroundBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="HeaderBackgroundBrush" Color="#FAFBFD" />
-    <SolidColorBrush x:Key="PopupBackgroundBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="PanelAltBackgroundBrush" Color="#F4F7FA" />
-    <SolidColorBrush x:Key="SearchBackgroundBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="GroupHeaderBackgroundBrush" Color="#F2F5F9" />
+    <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="ToolbarBackgroundBrush" Color="#F6F8FA" po:Freeze="True" />
+    <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#F6F8FA" po:Freeze="True" />
+    <SolidColorBrush x:Key="MainBackgroundBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="PanelBackgroundBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="TransportBackgroundBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="HeaderBackgroundBrush" Color="#FAFBFD" po:Freeze="True" />
+    <SolidColorBrush x:Key="PopupBackgroundBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="PanelAltBackgroundBrush" Color="#F4F7FA" po:Freeze="True" />
+    <SolidColorBrush x:Key="SearchBackgroundBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="GroupHeaderBackgroundBrush" Color="#F2F5F9" po:Freeze="True" />
 
     <!-- 分隔线与描边 -->
-    <SolidColorBrush x:Key="BorderBrush" Color="#E5E9F0" />
-    <SolidColorBrush x:Key="RowSeparatorBrush" Color="#EDF0F5" />
-    <SolidColorBrush x:Key="BorderStrongBrush" Color="#DCE1E8" />
-    <SolidColorBrush x:Key="ControlHoverBorderBrush" Color="#B9C4D4" />
-    <SolidColorBrush x:Key="CoverStrokeBrush" Color="#E2E8F0" />
+    <SolidColorBrush x:Key="BorderBrush" Color="#E5E9F0" po:Freeze="True" />
+    <SolidColorBrush x:Key="RowSeparatorBrush" Color="#EDF0F5" po:Freeze="True" />
+    <SolidColorBrush x:Key="BorderStrongBrush" Color="#C6D0DC" po:Freeze="True" />
+    <SolidColorBrush x:Key="ControlHoverBorderBrush" Color="#9AA8BC" po:Freeze="True" />
+    <SolidColorBrush x:Key="CoverStrokeBrush" Color="#E2E8F0" po:Freeze="True" />
 
     <!-- 文字 -->
-    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#0F172A" />
-    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#64748B" />
-    <SolidColorBrush x:Key="TextMutedBrush" Color="#94A3B8" />
-    <SolidColorBrush x:Key="NavIconBrush" Color="#334155" />
-    <SolidColorBrush x:Key="AlbumGroupForegroundBrush" Color="#1D4ED8" />
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#0F172A" po:Freeze="True" />
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#4E5D73" po:Freeze="True" />
+    <SolidColorBrush x:Key="TextMutedBrush" Color="#6E7F96" po:Freeze="True" />
+    <SolidColorBrush x:Key="NavIconBrush" Color="#334155" po:Freeze="True" />
+    <SolidColorBrush x:Key="AlbumGroupForegroundBrush" Color="#1D4ED8" po:Freeze="True" />
 
     <!-- 强调与交互 -->
-    <SolidColorBrush x:Key="AccentBrush" Color="#2563EB" />
-    <SolidColorBrush x:Key="AccentHoverBrush" Color="#1D4ED8" />
-    <SolidColorBrush x:Key="AccentPressedBrush" Color="#1E40AF" />
-    <SolidColorBrush x:Key="AccentSoftBrush" Color="#EBF3FF" />
-    <SolidColorBrush x:Key="AccentContrastBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="CheckGlyphBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="RowHoverBrush" Color="#F8FAFC" />
-    <SolidColorBrush x:Key="RowSelectedBrush" Color="#E8F1FE" />
-    <SolidColorBrush x:Key="PlayingRowBrush" Color="#EFF6FF" />
-    <SolidColorBrush x:Key="PlayingLeftBarBrush" Color="#2563EB" />
-    <SolidColorBrush x:Key="PlayingTitleBrush" Color="#1E40AF" />
-    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#EDF2F7" />
-    <SolidColorBrush x:Key="SidebarSelectedBackgroundBrush" Color="#EBF3FF" />
-    <SolidColorBrush x:Key="SidebarSelectedForegroundBrush" Color="#1D4ED8" />
+    <SolidColorBrush x:Key="AccentBrush" Color="#2563EB" po:Freeze="True" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#1D4ED8" po:Freeze="True" />
+    <SolidColorBrush x:Key="AccentPressedBrush" Color="#1E40AF" po:Freeze="True" />
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="#EBF3FF" po:Freeze="True" />
+    <SolidColorBrush x:Key="AccentContrastBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="CheckGlyphBrush" Color="#FFFFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="RowHoverBrush" Color="#F8FAFC" po:Freeze="True" />
+    <SolidColorBrush x:Key="RowSelectedBrush" Color="#E8F1FE" po:Freeze="True" />
+    <SolidColorBrush x:Key="PlayingRowBrush" Color="#EFF6FF" po:Freeze="True" />
+    <SolidColorBrush x:Key="PlayingLeftBarBrush" Color="#2563EB" po:Freeze="True" />
+    <SolidColorBrush x:Key="PlayingTitleBrush" Color="#1E40AF" po:Freeze="True" />
+    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#EDF2F7" po:Freeze="True" />
+    <SolidColorBrush x:Key="SidebarSelectedBackgroundBrush" Color="#EBF3FF" po:Freeze="True" />
+    <SolidColorBrush x:Key="SidebarSelectedForegroundBrush" Color="#1D4ED8" po:Freeze="True" />
 
     <!-- 控件 -->
-    <SolidColorBrush x:Key="SliderTrackBrush" Color="#E2E8F0" />
-    <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="#CBD5E1" />
-    <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="#A9B6C8" />
-    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#E2E8F0" />
-    <SolidColorBrush x:Key="CoverPlaceholderBrush" Color="#E9EEF5" />
-    <SolidColorBrush x:Key="CoverBoxBrush" Color="#E7ECF3" />
-    <SolidColorBrush x:Key="EmptyGlyphBrush" Color="#CBD5E1" />
-    <SolidColorBrush x:Key="CoverNoteBrush" Color="#B9C6D6" />
-    <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#CBD5E1" po:Freeze="True" />
+    <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="#CBD5E1" po:Freeze="True" />
+    <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="#A9B6C8" po:Freeze="True" />
+    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#CBD5E1" po:Freeze="True" />
+    <SolidColorBrush x:Key="CoverPlaceholderBrush" Color="#E9EEF5" po:Freeze="True" />
+    <SolidColorBrush x:Key="CoverBoxBrush" Color="#E7ECF3" po:Freeze="True" />
+    <SolidColorBrush x:Key="EmptyGlyphBrush" Color="#CBD5E1" po:Freeze="True" />
+    <SolidColorBrush x:Key="CoverNoteBrush" Color="#B9C6D6" po:Freeze="True" />
+    <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" po:Freeze="True" />
 
     <!-- 波形 -->
-    <SolidColorBrush x:Key="WaveformLowBrush" Color="#C45C4B" />
-    <SolidColorBrush x:Key="WaveformMidBrush" Color="#E3AE52" />
-    <SolidColorBrush x:Key="WaveformHighBrush" Color="#3572DC" />
-    <SolidColorBrush x:Key="WaveformTrackBackgroundBrush" Color="#F1F4F8" />
-    <SolidColorBrush x:Key="WaveformPlayheadBrush" Color="#0F172A" />
+    <SolidColorBrush x:Key="WaveformLowBrush" Color="#C45C4B" po:Freeze="True" />
+    <SolidColorBrush x:Key="WaveformMidBrush" Color="#E3AE52" po:Freeze="True" />
+    <SolidColorBrush x:Key="WaveformHighBrush" Color="#3572DC" po:Freeze="True" />
+    <SolidColorBrush x:Key="WaveformTrackBackgroundBrush" Color="#F1F4F8" po:Freeze="True" />
+    <SolidColorBrush x:Key="WaveformPlayheadBrush" Color="#0F172A" po:Freeze="True" />
 
     <!-- 频谱 -->
-    <SolidColorBrush x:Key="SpectrumBarBottomBrush" Color="#93C5FD" />
-    <SolidColorBrush x:Key="SpectrumBarTopBrush" Color="#3B82F6" />
-    <SolidColorBrush x:Key="SpectrumPeakBrush" Color="#1D4ED8" />
-    <SolidColorBrush x:Key="SpectrumGridBrush" Color="#EEF2F6" />
-    <SolidColorBrush x:Key="SpectrumLabelBrush" Color="#94A3B8" />
+    <SolidColorBrush x:Key="SpectrumBarBottomBrush" Color="#93C5FD" po:Freeze="True" />
+    <SolidColorBrush x:Key="SpectrumBarTopBrush" Color="#3B82F6" po:Freeze="True" />
+    <SolidColorBrush x:Key="SpectrumPeakBrush" Color="#1D4ED8" po:Freeze="True" />
+    <SolidColorBrush x:Key="SpectrumGridBrush" Color="#EEF2F6" po:Freeze="True" />
+    <SolidColorBrush x:Key="SpectrumLabelBrush" Color="#6E7F96" po:Freeze="True" />
 
     <!-- 字体与阴影 -->
     <FontFamily x:Key="UiFont">Microsoft YaHei UI, Segoe UI</FontFamily>
     <FontFamily x:Key="MonoFont">Consolas, Cascadia Mono, Microsoft YaHei UI</FontFamily>
-    <DropShadowEffect x:Key="PopupShadow" BlurRadius="18" ShadowDepth="4" Opacity="0.18" Color="#000000" />
+    <DropShadowEffect x:Key="PopupShadow" BlurRadius="18" ShadowDepth="4" Opacity="0.18" Color="#000000" po:Freeze="True" />
 
     <!-- 正在播放页封面柔光：两束径向渐变的峰值不透明度。深色主题需要更高的峰值才看得见。 -->
     <sys:Double x:Key="NowPlayingGlowPrimaryAlpha">0.25</sys:Double>

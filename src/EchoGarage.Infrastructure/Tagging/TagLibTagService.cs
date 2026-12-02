@@ -27,6 +27,41 @@ public sealed class TagLibTagService : ITagService
             : TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy;
 
         using var file = TagLib.File.Create(path, readStyle);
+        var properties = file.Properties;
+        var core = ReadCore(file, path, includeCover, trackConsumedFreeformKeys: true, out var consumedFreeformKeys);
+
+        return core with
+        {
+            AdditionalTags = ReadAdditionalTags(file, consumedFreeformKeys!),
+            YearText = ReadYearText(file),
+            BitsPerSample = properties is { BitsPerSample: > 0 } audioProperties
+                ? audioProperties.BitsPerSample
+                : null,
+            Bpm = ReadBpm(file)
+        };
+    }
+
+    public AudioTagData ReadForIndex(string path)
+    {
+        using var file = TagLib.File.Create(path, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
+        return ReadCore(file, path, includeCover: false, trackConsumedFreeformKeys: false, out _);
+    }
+
+    public (double? Bpm, long DurationMs) ReadBpmOnly(string path)
+    {
+        using var file = TagLib.File.Create(path, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
+        var properties = file.Properties;
+        var durationMs = properties is null ? 0 : (long)Math.Round(properties.Duration.TotalMilliseconds);
+        return (ReadBpm(file), durationMs);
+    }
+
+    private static AudioTagData ReadCore(
+        TagLib.File file,
+        string path,
+        bool includeCover,
+        bool trackConsumedFreeformKeys,
+        out HashSet<string>? consumedFreeformKeys)
+    {
         var tag = file.Tag;
         var properties = file.Properties;
         var picture = includeCover && tag is not null ? SelectCover(tag.Pictures) : null;
@@ -44,21 +79,23 @@ public sealed class TagLibTagService : ITagService
         // 只有标准 atom 缺省时才回退，避免有冲突值的老文件覆盖标准值。
         var trackNumber = (int)(tag?.Track ?? 0);
         var discNumber = (int)(tag?.Disc ?? 0);
-        var consumedFreeformKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        consumedFreeformKeys = trackConsumedFreeformKeys
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : null;
         if (file.GetTag(TagLib.TagTypes.Apple) is TagLib.Mpeg4.AppleTag appleTag)
         {
             if (trackNumber <= 0 &&
                 TryReadLegacyNumber(appleTag, AppleLegacyTagNumber.TrackName, out var legacyTrack))
             {
                 trackNumber = legacyTrack.Value;
-                consumedFreeformKeys.Add(legacyTrack.Key);
+                consumedFreeformKeys?.Add(legacyTrack.Key);
             }
 
             if (discNumber <= 0 &&
                 TryReadLegacyNumber(appleTag, AppleLegacyTagNumber.DiscName, out var legacyDisc))
             {
                 discNumber = legacyDisc.Value;
-                consumedFreeformKeys.Add(legacyDisc.Key);
+                consumedFreeformKeys?.Add(legacyDisc.Key);
             }
         }
 
@@ -79,15 +116,7 @@ public sealed class TagLibTagService : ITagService
             properties?.AudioChannels ?? 0,
             DetectCodec(file.MimeType, path),
             picture?.Data.Data,
-            picture?.MimeType)
-        {
-            AdditionalTags = ReadAdditionalTags(file, consumedFreeformKeys),
-            YearText = ReadYearText(file),
-            BitsPerSample = properties is { BitsPerSample: > 0 } audioProperties
-                ? audioProperties.BitsPerSample
-                : null,
-            Bpm = ReadBpm(file)
-        };
+            picture?.MimeType);
     }
 
     public void Write(string path, TagEditModel edit)
@@ -209,21 +238,25 @@ public sealed class TagLibTagService : ITagService
             AppleLegacyTagNumber.DiscName,
             value => tag.Disc = value);
 
+        var existingPictures = tag.Pictures ?? [];
+        var selectedCover = SelectCover(existingPictures);
+        var preservedPictures = existingPictures
+            .Where(p => !ReferenceEquals(p, selectedCover))
+            .ToList();
+
         if (edit.RemoveCover)
         {
-            tag.Pictures = [];
+            tag.Pictures = [.. preservedPictures];
         }
         else if (edit.NewCoverBytes is { Length: > 0 })
         {
-            tag.Pictures =
-            [
-                new TagLib.Picture(new TagLib.ByteVector(edit.NewCoverBytes))
-                {
-                    Type = TagLib.PictureType.FrontCover,
-                    MimeType = edit.NewCoverMime ?? "image/jpeg",
-                    Description = "Cover"
-                }
-            ];
+            var updatedFront = new TagLib.Picture(new TagLib.ByteVector(edit.NewCoverBytes))
+            {
+                Type = TagLib.PictureType.FrontCover,
+                MimeType = edit.NewCoverMime ?? "image/jpeg",
+                Description = "Cover"
+            };
+            tag.Pictures = [updatedFront, .. preservedPictures];
         }
 
         ApplyAdditionalTagChanges(file, edit.AdditionalTagChanges);

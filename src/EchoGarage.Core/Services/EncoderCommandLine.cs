@@ -71,14 +71,20 @@ public static class EncoderCommandLine
         return args;
     }
 
-    public static IReadOnlyList<string> BuildSsrcArgs(ConversionPreset preset, string inputWav, string outputFile, int bits)
+    public static IReadOnlyList<string> BuildSsrcArgs(
+        ConversionPreset preset,
+        string inputWav,
+        string outputFile,
+        int bits,
+        bool enableDither = false)
     {
         return BuildSsrcArgs(
             Math.Max(0, preset.TargetSampleRate),
             preset.ResampleProfile,
             inputWav,
             outputFile,
-            bits);
+            bits,
+            enableDither);
     }
 
     /// <summary>
@@ -90,21 +96,33 @@ public static class EncoderCommandLine
         ConversionResampleProfile profile,
         string inputWav,
         string outputFile,
-        int bits)
+        int bits,
+        bool enableDither = false)
     {
-        return
-        [
+        var clampedBits = Math.Clamp(bits, 16, 24);
+        var args = new List<string>
+        {
             "--rate", Math.Max(0, targetSampleRate).ToString(CultureInfo.InvariantCulture),
-            "--bits", Math.Clamp(bits, 16, 24).ToString(CultureInfo.InvariantCulture),
+            "--bits", clampedBits.ToString(CultureInfo.InvariantCulture),
             "--profile", profile switch
             {
                 ConversionResampleProfile.Standard => "standard",
                 ConversionResampleProfile.Insane => "insane",
                 _ => "high"
-            },
-            inputWav,
-            outputFile
-        ];
+            }
+        };
+
+        if (enableDither && clampedBits <= 16)
+        {
+            args.Add("--dither");
+            args.Add("0");
+            args.Add("--pdf");
+            args.Add("1");
+        }
+
+        args.Add(inputWav);
+        args.Add(outputFile);
+        return args;
     }
 
     /// <summary>Renders a human-readable command line for logs and error messages.</summary>

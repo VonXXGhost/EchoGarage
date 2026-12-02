@@ -146,11 +146,10 @@ public sealed partial class TrackRowViewModel : ObservableObject
             return EmptySecondaryTexts;
         }
 
-        var values = BuildTokenValues();
         var texts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, format) in _secondaryFormats)
         {
-            var text = SecondaryTextFormat.Format(format, values);
+            var text = SecondaryTextFormat.Format(format, ResolveTokenValue);
             if (text.Length > 0)
             {
                 texts[key] = text;
@@ -160,28 +159,29 @@ public sealed partial class TrackRowViewModel : ObservableObject
         return texts;
     }
 
-    private Dictionary<string, string?> BuildTokenValues() => new(StringComparer.OrdinalIgnoreCase)
+    private string? ResolveTokenValue(string key) => key switch
     {
-        ["title"] = Track.DisplayTitle,
-        ["artist"] = Track.Artist,
-        ["album"] = Track.Album,
-        ["albumArtist"] = Track.AlbumArtist,
-        ["composer"] = Track.Composer,
-        ["genre"] = Track.Genre,
-        ["year"] = Track.Year is > 0 ? Track.Year.Value.ToString() : string.Empty,
-        ["trackNumber"] = Track.TrackNumber > 0 ? Track.TrackNumber.ToString() : string.Empty,
-        ["discNumber"] = Track.DiscNumber > 0 ? Track.DiscNumber.ToString() : string.Empty,
-        ["duration"] = DisplayFormatter.Duration(Track.DurationMs),
-        ["bitrate"] = DisplayFormatter.Bitrate(Track.Bitrate),
-        ["sampleRate"] = DisplayFormatter.SampleRate(Track.SampleRate),
-        ["channels"] = Track.Channels > 0 ? Track.Channels.ToString() : string.Empty,
-        ["codec"] = Track.FormatDisplay,
-        ["fileSize"] = DisplayFormatter.FileSize(Track.FileSize),
-        ["addedAt"] = DisplayFormatter.Date(Track.AddedAtUtc),
-        ["modifiedAt"] = DisplayFormatter.Date(Track.ModifiedAtUtc),
-        ["path"] = Track.Path,
-        ["fileName"] = Track.FileName,
-        ["comment"] = Track.Comment
+        "title" => Track.DisplayTitle,
+        "artist" => Track.Artist,
+        "album" => Track.Album,
+        "albumArtist" => Track.AlbumArtist,
+        "composer" => Track.Composer,
+        "genre" => Track.Genre,
+        "year" => Track.Year is > 0 ? Track.Year.Value.ToString() : string.Empty,
+        "trackNumber" => Track.TrackNumber > 0 ? Track.TrackNumber.ToString() : string.Empty,
+        "discNumber" => Track.DiscNumber > 0 ? Track.DiscNumber.ToString() : string.Empty,
+        "duration" => DisplayFormatter.Duration(Track.DurationMs),
+        "bitrate" => DisplayFormatter.Bitrate(Track.Bitrate),
+        "sampleRate" => DisplayFormatter.SampleRate(Track.SampleRate),
+        "channels" => Track.Channels > 0 ? Track.Channels.ToString() : string.Empty,
+        "codec" => Track.FormatDisplay,
+        "fileSize" => DisplayFormatter.FileSize(Track.FileSize),
+        "addedAt" => DisplayFormatter.Date(Track.AddedAtUtc),
+        "modifiedAt" => DisplayFormatter.Date(Track.ModifiedAtUtc),
+        "path" => Track.Path,
+        "fileName" => Track.FileName,
+        "comment" => Track.Comment,
+        _ => null
     };
 
     public TrackRowViewModel(Track track, int rowNumber)
@@ -203,7 +203,20 @@ public sealed partial class TrackRowViewModel : ObservableObject
     public string Title => Track.DisplayTitle;
     public string Artist => Track.Artist;
     public string Album => Track.Album;
+    public string ArtistAlbumDisplay => FormatArtistAlbum(Artist, Album);
     public string AlbumArtist => Track.AlbumArtist;
+
+    internal static string FormatArtistAlbum(string? artist, string? album)
+    {
+        var a = artist?.Trim();
+        var b = album?.Trim();
+        if (string.IsNullOrWhiteSpace(a))
+        {
+            return string.IsNullOrWhiteSpace(b) ? string.Empty : b;
+        }
+
+        return string.IsNullOrWhiteSpace(b) ? a : $"{a} · {b}";
+    }
     public string Genre => Track.Genre;
     public string Comment => Track.Comment;
     public string Year => Track.Year is > 0 ? Track.Year.Value.ToString() : string.Empty;

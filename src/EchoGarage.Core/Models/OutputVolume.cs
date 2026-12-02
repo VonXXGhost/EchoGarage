@@ -19,3 +19,12 @@ public sealed class OutputVolumeCeilings
     public double Shared { get; set; } = 1.0;
     public double Exclusive { get; set; } = 1.0;
 }
+
+/// <summary>
+/// 音量曲线映射模式（ADR-033）：线性（默认）或对数感知曲线。
+/// </summary>
+public enum VolumeCurve
+{
+    Linear = 0,
+    Logarithmic = 1
+}

@@ -229,9 +229,8 @@ public sealed class WaveformService : IWaveformService
     }
 
     /// <summary>
-    /// 在专用线程上以 BelowNormal 优先级执行分析器（ADR-015 §6.10）。
-    /// 说明：分析器在渐进发布处会 await Task.Yield()，续体回到线程池后不再受该优先级约束，
-    /// 但解码 / FFT 的同步主体仍跑在低优先级线程上。
+    /// 在专用线程上以 BelowNormal 优先级同步执行分析器（ADR-015 §6.10）。
+    /// 分析器内部通过 <see cref="Thread.Yield"/> 让出时间片，全程留在该低优先级线程上而不切回普通线程池。
     /// </summary>
     private WaveformPeaks AnalyzeWithLowPriority(
         string path,

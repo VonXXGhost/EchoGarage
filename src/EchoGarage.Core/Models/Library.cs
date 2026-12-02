@@ -23,7 +23,9 @@ public enum LibraryChangeKind
 {
     Added,
     Updated,
-    Removed
+    Removed,
+    DirectoryChanged,
+    Overflow
 }
 
 public sealed class LibraryTrackChangedEventArgs : EventArgs

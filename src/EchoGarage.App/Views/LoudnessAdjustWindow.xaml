@@ -11,9 +11,16 @@
                     Foreground="{DynamicResource TextPrimaryBrush}"
                     FontFamily="{StaticResource UiFont}"
                     FontSize="12"
-                    ShowInTaskbar="False">
-    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
-        <StackPanel Margin="20,16,20,16">
+                    ShowInTaskbar="False"
+                    PreviewKeyDown="OnWindowPreviewKeyDown">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+            <StackPanel Margin="20,16,20,16">
             <TextBlock Text="源文件" Style="{StaticResource SectionLabel}" Margin="0,0,0,4" />
             <TextBlock x:Name="SourceNameText"
                        FontSize="14" FontWeight="SemiBold"
@@ -57,7 +64,7 @@
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
                         <Button x:Name="CancelOperationButton"
                                 Content="取消分析"
-                                Style="{StaticResource FlatButton}"
+                                Style="{StaticResource SecondaryButton}"
                                 MinWidth="88"
                                 Click="OnCancelOperationClick" />
                     </StackPanel>
@@ -75,7 +82,7 @@
                            MaxWidth="420"
                            Margin="0,0,12,0" />
                 <Button Content="重新分析"
-                        Style="{StaticResource FlatButton}"
+                        Style="{StaticResource SecondaryButton}"
                         Click="OnRetryAnalyzeClick" />
             </StackPanel>
 
@@ -153,6 +160,33 @@
                            Foreground="{DynamicResource TextSecondaryBrush}"
                            VerticalAlignment="Center"
                            Margin="6,0,0,0" />
+                <Button x:Name="PresetNeg14Button"
+                        Content="-14"
+                        Style="{StaticResource SecondaryButton}"
+                        Padding="8,2"
+                        FontSize="11"
+                        Margin="10,0,0,0"
+                        ToolTip="-14.0 LUFS（流媒体常见基准）"
+                        Tag="-14.0"
+                        Click="OnTargetPresetClick" />
+                <Button x:Name="PresetNeg16Button"
+                        Content="-16"
+                        Style="{StaticResource SecondaryButton}"
+                        Padding="8,2"
+                        FontSize="11"
+                        Margin="4,0,0,0"
+                        ToolTip="-16.0 LUFS（Apple / 播客常用）"
+                        Tag="-16.0"
+                        Click="OnTargetPresetClick" />
+                <Button x:Name="PresetNeg23Button"
+                        Content="-23"
+                        Style="{StaticResource SecondaryButton}"
+                        Padding="8,2"
+                        FontSize="11"
+                        Margin="4,0,0,0"
+                        ToolTip="-23.0 LUFS（EBU R128 广播基准）"
+                        Tag="-23.0"
+                        Click="OnTargetPresetClick" />
             </StackPanel>
             <TextBlock x:Name="HintText"
                        Foreground="{DynamicResource TextMutedBrush}"
@@ -279,7 +313,7 @@
                     <Button x:Name="BrowseButton"
                             Grid.Column="1"
                             Content="浏览…"
-                            Style="{StaticResource FlatButton}"
+                            Style="{StaticResource SecondaryButton}"
                             Margin="8,0,0,0"
                             Click="OnBrowseClick" />
                 </Grid>
@@ -318,26 +352,34 @@
                                Visibility="Collapsed" />
                     <Button x:Name="RevealOutputButton"
                             Content="在资源管理器中显示"
-                            Style="{StaticResource FlatButton}"
+                            Style="{StaticResource SecondaryButton}"
                             HorizontalAlignment="Left"
                             Margin="0,8,0,0"
                             Click="OnRevealOutputClick" />
                 </StackPanel>
             </Border>
+            </StackPanel>
+        </ScrollViewer>
 
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+        <Border Grid.Row="1"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="0,1,0,0"
+                Background="{DynamicResource HeaderBackgroundBrush}"
+                Padding="20,12">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="CloseButton"
+                        Content="关闭"
+                        Style="{StaticResource SecondaryButton}"
+                        MinWidth="80"
+                        IsCancel="True"
+                        Click="OnCloseClick" />
                 <Button x:Name="StartButton"
                         Content="开始调整"
                         Style="{StaticResource AccentButton}"
                         MinWidth="104"
-                        Click="OnStartClick" />
-                <Button x:Name="CloseButton"
-                        Content="关闭"
-                        Style="{StaticResource FlatButton}"
-                        MinWidth="80"
                         Margin="8,0,0,0"
-                        Click="OnCloseClick" />
+                        Click="OnStartClick" />
             </StackPanel>
-        </StackPanel>
-    </ScrollViewer>
+        </Border>
+    </Grid>
 </views:ThemedWindow>

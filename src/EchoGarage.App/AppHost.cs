@@ -61,6 +61,7 @@ public sealed class AppHost : IAsyncDisposable
         Files = new FileOperationService(Logger);
         // 文件关联注册结果需要写日志（哪些格式因注册表项只读而只做了 Capabilities 注册）。
         Associations = new FileAssociationService(logger: Logger);
+        SystemMediaControls = new WindowsSmtcService(Logger);
 
         var webTagHttp = new WebTagHttpClientFactory();
         WebTags = new WebTagService(
@@ -104,6 +105,7 @@ public sealed class AppHost : IAsyncDisposable
     public IWaveformService Waveforms { get; private set; } = null!;
     public IWaveformCache WaveformCache { get; private set; } = null!;
     public FileAssociationService Associations { get; }
+    public ISystemMediaControls SystemMediaControls { get; }
 
     public AppSettings SettingsSnapshot => Settings.Current;
 
@@ -115,8 +117,6 @@ public sealed class AppHost : IAsyncDisposable
         await Database.InitializeAsync(cancellationToken);
         await PlaylistRepository.EnsureDefaultsAsync(cancellationToken);
         App.Timeline.Mark("database-ready");
-
-        AudioConverter.CleanupStaleTempFolders(Paths, Logger);
 
         var coverCache = new FileCoverCache(Settings.Current.CacheDirectory, Logger)
         {
@@ -147,12 +147,12 @@ public sealed class AppHost : IAsyncDisposable
         var startupVolume = OutputVolumeResolver.ResolveDisplayVolume(
             Settings.Current, Settings.Current.OutputDeviceId, Settings.Current.OutputMode);
         var startupCeiling = OutputVolumeResolver.GetCeiling(Settings.Current, Settings.Current.OutputMode);
-        var startupGain = OutputVolumeResolver.GetEffectiveGain(startupVolume, startupCeiling);
+        var startupGain = OutputVolumeResolver.GetEffectiveGain(
+            startupVolume, startupCeiling, Settings.Current.VolumeCurve);
         Player.Volume = startupGain;
         Logger.Info(
             $"Initial output volume: {Math.Round(startupVolume * 100)}% display × " +
             $"{Math.Round(startupCeiling * 100)}% {Settings.Current.OutputMode} ceiling = gain {startupGain:0.###}.");
-        DeviceMonitor.Start();
 
         Logger.Info($"Host initialized in {_lifetime.ElapsedMilliseconds} ms. " +
                     $"Config={Paths.ConfigDirectory}, Data={Paths.DataDirectory}, Cache={Covers.CoversDirectory}");
@@ -167,6 +167,29 @@ public sealed class AppHost : IAsyncDisposable
         _ = Task.Run(() =>
         {
             var stopwatch = Stopwatch.StartNew();
+            try
+            {
+                DeviceMonitor.Start();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Audio device monitor start failed: {ex.Message}");
+            }
+
+            try
+            {
+                AudioConverter.CleanupStaleTempFolders(Paths, Logger);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Stale temp folder cleanup failed: {ex.Message}");
+            }
+
+            if (Logger is FileLogger fileLogger)
+            {
+                fileLogger.PruneOldLogs();
+            }
+
             try
             {
                 Player.Warmup();
@@ -311,6 +334,7 @@ public sealed class AppHost : IAsyncDisposable
 
         try
         {
+            SystemMediaControls.Dispose();
             DeviceMonitor.Dispose();
             Watcher.Dispose();
             Player.Dispose();
@@ -324,5 +348,6 @@ public sealed class AppHost : IAsyncDisposable
         }
 
         Logger.Info($"Application exiting after {_lifetime.Elapsed.TotalMinutes:F1} minutes.");
+        (Logger as IDisposable)?.Dispose();
     }
 }

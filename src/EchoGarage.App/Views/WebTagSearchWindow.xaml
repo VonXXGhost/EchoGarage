@@ -177,7 +177,7 @@
                         MinWidth="84" Margin="10,0,0,0" Command="{Binding SearchCommand}" />
             </Grid>
 
-            <StackPanel Grid.Row="4" Margin="0,16,0,0">
+            <StackPanel Grid.Row="2" Margin="0,14,0,0">
                 <Button Content="手动链接 / 专辑 ID ▸" Style="{StaticResource WeakLinkButton}"
                         HorizontalAlignment="Left" Command="{Binding ToggleManualLinkCommand}" />
                 <Border Style="{StaticResource PanelBorder}" Padding="12" Margin="0,8,0,0"
@@ -192,7 +192,7 @@
                                      Text="{Binding ManualLinkInput, UpdateSourceTrigger=PropertyChanged}"
                                      KeyDown="OnManualLinkKeyDown"
                                      ToolTip="粘贴专辑链接或专辑 ID；识别成功后直接进入第三步" />
-                            <Button Grid.Column="1" Content="加载" Style="{StaticResource FlatButton}"
+                            <Button Grid.Column="1" Content="加载" Style="{StaticResource SecondaryButton}"
                                     MinWidth="68" Margin="8,0,0,0" Command="{Binding UseManualLinkCommand}" />
                         </Grid>
                         <TextBlock Text="{Binding ManualLinkHint}" Style="{StaticResource MutedText}"
@@ -210,7 +210,18 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <TextBlock Grid.Row="0" Text="{Binding SearchSummary}" Style="{StaticResource MutedText}" Margin="0,0,0,8" />
+            <Grid Grid.Row="0" Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="{Binding SearchSummary}" Style="{StaticResource MutedText}"
+                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <Button Grid.Column="1" Content="重试封面" Style="{StaticResource SecondaryButton}"
+                        Padding="10,3" FontSize="11.5" Margin="8,0,0,0"
+                        Command="{Binding RetryThumbnailsCommand}"
+                        ToolTip="重新下载尚未加载成功的搜索结果封面缩略图" />
+            </Grid>
 
             <Grid Grid.Row="1">
                 <Grid.ColumnDefinitions>
@@ -346,14 +357,28 @@
                         <ItemsControl ItemsSource="{Binding TrackFields}" Margin="0,6,0,0">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <StackPanel Orientation="Horizontal" Margin="0,1,0,1">
-                                        <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                    <Grid Margin="0,1,0,1">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="24" />
+                                            <ColumnDefinition Width="62" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}"
                                                   IsEnabled="{Binding IsCheckboxEnabled}"
-                                                  VerticalAlignment="Center" Width="20" Margin="0,0,4,0" />
-                                        <TextBlock Text="{Binding DisplayName}" Width="62" VerticalAlignment="Center"
+                                                  VerticalAlignment="Top" Margin="0,2,4,0" />
+                                        <TextBlock Grid.Column="1" Text="{Binding DisplayName}" VerticalAlignment="Top"
+                                                   Margin="0,1,0,0"
                                                    Foreground="{DynamicResource TextSecondaryBrush}" />
-                                        <TextBlock Text="{Binding DisplayValue}" Style="{StaticResource FieldValueText}" />
-                                    </StackPanel>
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="{Binding DisplayValue}" Style="{StaticResource FieldValueText}"
+                                                       ToolTip="{Binding DisplayValue}" />
+                                            <TextBlock Text="{Binding DiffSummary}" FontSize="10.5"
+                                                       Foreground="{DynamicResource AccentBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding DiffSummary}"
+                                                       Visibility="{Binding HasDiff, Converter={StaticResource BoolToVisibility}}" />
+                                        </StackPanel>
+                                    </Grid>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
@@ -371,15 +396,28 @@
                             <ItemsControl Grid.Column="0" ItemsSource="{Binding AlbumFields}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <StackPanel Orientation="Horizontal" Margin="0,1,0,1">
-                                            <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                        <Grid Margin="0,1,0,1">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="24" />
+                                                <ColumnDefinition Width="62" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}"
                                                       IsEnabled="{Binding IsCheckboxEnabled}"
-                                                      VerticalAlignment="Center" Width="20" Margin="0,0,4,0" />
-                                            <TextBlock Text="{Binding DisplayName}" Width="62" VerticalAlignment="Center"
+                                                      VerticalAlignment="Top" Margin="0,2,4,0" />
+                                            <TextBlock Grid.Column="1" Text="{Binding DisplayName}" VerticalAlignment="Top"
+                                                       Margin="0,1,0,0"
                                                        Foreground="{DynamicResource TextSecondaryBrush}" />
-                                            <TextBlock Text="{Binding DisplayValue}" Style="{StaticResource FieldValueText}"
-                                                       MaxWidth="150" />
-                                        </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="{Binding DisplayValue}" Style="{StaticResource FieldValueText}"
+                                                           ToolTip="{Binding DisplayValue}" />
+                                                <TextBlock Text="{Binding DiffSummary}" FontSize="10.5"
+                                                           Foreground="{DynamicResource AccentBrush}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip="{Binding DiffSummary}"
+                                                           Visibility="{Binding HasDiff, Converter={StaticResource BoolToVisibility}}" />
+                                            </StackPanel>
+                                        </Grid>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
@@ -634,7 +672,7 @@
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
                         Visibility="{Binding IsStep1, Converter={StaticResource BoolToVisibility}}">
-                <Button Content="取消" Style="{StaticResource FlatButton}" MinWidth="76"
+                <Button Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="76"
                         Command="{Binding CancelCommand}" />
                 <Button Content="搜索" Style="{StaticResource AccentButton}" MinWidth="88" Margin="8,0,0,0"
                         Command="{Binding SearchCommand}" />
@@ -642,9 +680,9 @@
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
                         Visibility="{Binding IsStep2, Converter={StaticResource BoolToVisibility}}">
-                <Button Content="上一步" Style="{StaticResource FlatButton}" MinWidth="76"
+                <Button Content="上一步" Style="{StaticResource SecondaryButton}" MinWidth="76"
                         Command="{Binding BackCommand}" />
-                <Button Content="取消" Style="{StaticResource FlatButton}" MinWidth="76" Margin="8,0,0,0"
+                <Button Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="76" Margin="8,0,0,0"
                         Command="{Binding CancelCommand}" />
                 <Button Content="下一步" Style="{StaticResource AccentButton}" MinWidth="88" Margin="8,0,0,0"
                         Command="{Binding GoToMatchCommand}" />
@@ -652,14 +690,14 @@
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
                         Visibility="{Binding IsStep3, Converter={StaticResource BoolToVisibility}}">
-                <Button Content="上一步" Style="{StaticResource FlatButton}" MinWidth="68"
+                <Button Content="上一步" Style="{StaticResource SecondaryButton}" MinWidth="68"
                         Command="{Binding BackCommand}" />
-                <Button Content="重新自动匹配" Style="{StaticResource FlatButton}" MinWidth="96" Margin="8,0,0,0"
+                <Button Content="重新自动匹配" Style="{StaticResource SecondaryButton}" MinWidth="96" Margin="8,0,0,0"
                         Command="{Binding ReAutoMatchCommand}"
                         ToolTip="丢弃手动绑定并按标签重新计算匹配" />
-                <Button Content="清空匹配" Style="{StaticResource FlatButton}" MinWidth="76" Margin="8,0,0,0"
+                <Button Content="清空匹配" Style="{StaticResource SecondaryButton}" MinWidth="76" Margin="8,0,0,0"
                         Command="{Binding ClearMatchesCommand}" />
-                <Button Content="取消" Style="{StaticResource FlatButton}" MinWidth="68" Margin="8,0,0,0"
+                <Button Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="68" Margin="8,0,0,0"
                         Command="{Binding CancelCommand}" />
                 <Button Content="写入" Style="{StaticResource AccentButton}" MinWidth="88" Margin="8,0,0,0"
                         Command="{Binding WriteCommand}" ToolTip="先保存字段勾选记忆，再生成写入计划" />

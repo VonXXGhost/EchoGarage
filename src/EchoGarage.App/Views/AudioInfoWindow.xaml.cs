@@ -1,3 +1,4 @@
+using System.Text;
 using System.Windows;
 using System.Windows.Input;
 using EchoGarage.Core.Models;
@@ -11,8 +12,18 @@ namespace EchoGarage.App.Views;
 /// </summary>
 public partial class AudioInfoWindow : ThemedWindow
 {
+    private readonly AudioPipelineReport _report;
+    private readonly string _trackTitle;
+    private readonly string _trackSubtitle;
+    private int _copyFeedbackVersion;
+    private bool _closed;
+
     public AudioInfoWindow(AudioPipelineReport report, string? trackTitle, string? trackSubtitle)
     {
+        _report = report;
+        _trackTitle = string.IsNullOrWhiteSpace(trackTitle) ? "未在播放" : trackTitle;
+        _trackSubtitle = trackSubtitle ?? string.Empty;
+
         InitializeComponent();
 
         var stages = new List<AudioStageEntry>(report.Stages.Count);
@@ -22,8 +33,8 @@ public partial class AudioInfoWindow : ThemedWindow
         }
 
         DataContext = new AudioInfoModel(
-            string.IsNullOrWhiteSpace(trackTitle) ? "未在播放" : trackTitle,
-            trackSubtitle ?? string.Empty,
+            _trackTitle,
+            _trackSubtitle,
             report.Summary,
             stages);
 
@@ -32,6 +43,65 @@ public partial class AudioInfoWindow : ThemedWindow
             HintText.Text = report.Hint;
             HintText.Visibility = Visibility.Visible;
         }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _closed = true;
+        base.OnClosed(e);
+    }
+
+    private async void OnCopyReportClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(BuildDiagnosticReportText());
+        }
+        catch
+        {
+            return;
+        }
+
+        var version = ++_copyFeedbackVersion;
+        CopyReportButton.Content = "已复制";
+        await Task.Delay(1500);
+        if (!_closed && version == _copyFeedbackVersion)
+        {
+            CopyReportButton.Content = "复制诊断信息";
+        }
+    }
+
+    private string BuildDiagnosticReportText()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"曲目：{_trackTitle}");
+        if (!string.IsNullOrWhiteSpace(_trackSubtitle))
+        {
+            sb.AppendLine($"信息：{_trackSubtitle}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(_report.Summary))
+        {
+            sb.AppendLine($"摘要：{_report.Summary}");
+        }
+
+        foreach (var stage in _report.Stages)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"[{stage.Title}] {stage.Headline}");
+            foreach (var detail in stage.Details)
+            {
+                sb.AppendLine($"  {detail.Label}: {detail.Value}");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_report.Hint))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"提示：{_report.Hint}");
+        }
+
+        return sb.ToString().TrimEnd();
     }
 
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();

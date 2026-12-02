@@ -47,7 +47,7 @@ public partial class WebTagSearchWindow : ThemedWindow
 
     private void OnMessageRequested(object? sender, WebTagMessageRequestedEventArgs e)
     {
-        MessageBox.Show(
+        ThemedMessageWindow.Show(
             this,
             e.Message,
             e.Title,
@@ -57,7 +57,7 @@ public partial class WebTagSearchWindow : ThemedWindow
 
     private void OnConfirmRequested(object? sender, WebTagConfirmRequestedEventArgs e)
     {
-        e.Confirmed = MessageBox.Show(
+        e.Confirmed = ThemedMessageWindow.Show(
             this,
             e.Message,
             e.Title,

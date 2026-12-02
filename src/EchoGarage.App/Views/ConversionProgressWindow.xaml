@@ -13,7 +13,8 @@
                     Foreground="{DynamicResource TextPrimaryBrush}"
                     FontFamily="{StaticResource UiFont}"
                     FontSize="12"
-                    ShowInTaskbar="False">
+                    ShowInTaskbar="False"
+                    PreviewKeyDown="OnWindowPreviewKeyDown">
     <Grid Margin="20,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -142,17 +143,32 @@
                        VerticalAlignment="Center"
                        Margin="0,0,16,0" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="RetryFailedButton"
+                        Content="重试失败项"
+                        Style="{StaticResource SecondaryButton}"
+                        MinWidth="88"
+                        Margin="0,0,8,0"
+                        Visibility="Collapsed"
+                        Click="OnRetryFailedClick" />
+                <Button x:Name="OpenOutputFolderButton"
+                        Content="打开输出目录"
+                        Style="{StaticResource SecondaryButton}"
+                        MinWidth="96"
+                        Margin="0,0,8,0"
+                        Visibility="Collapsed"
+                        Click="OnOpenOutputFolderClick" />
                 <Button x:Name="CancelButton"
                         Content="取消"
-                        Style="{StaticResource FlatButton}"
+                        Style="{StaticResource SecondaryButton}"
                         MinWidth="72"
                         Click="OnCancelClick" />
                 <Button x:Name="CloseButton"
                         Content="关闭"
-                        Style="{StaticResource FlatButton}"
+                        Style="{StaticResource SecondaryButton}"
                         MinWidth="72"
                         Margin="8,0,0,0"
                         IsEnabled="False"
+                        IsCancel="True"
                         Click="OnCloseClick" />
             </StackPanel>
         </Grid>

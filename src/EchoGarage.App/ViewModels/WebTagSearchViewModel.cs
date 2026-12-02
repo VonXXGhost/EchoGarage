@@ -42,6 +42,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     private bool _shutdown;
 
     private CancellationTokenSource? _searchCts;
+    private CancellationTokenSource? _thumbnailCts;
     private CancellationTokenSource? _releaseCts;
     private CancellationTokenSource? _coverCts;
     private Task? _coverLoadTask;
@@ -246,14 +247,16 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
 
         CancelSearchOps();
+        CancelThumbnailOps();
         var cts = new CancellationTokenSource();
+        var token = cts.Token;
         _searchCts = cts;
         IsBusy = true;
         BusyText = "正在搜索…";
         try
         {
-            var items = await _webTagService.SearchAsync(source.Id, term, cts.Token);
-            if (cts.IsCancellationRequested)
+            var items = await _webTagService.SearchAsync(source.Id, term, token);
+            if (token.IsCancellationRequested)
             {
                 return;
             }
@@ -273,7 +276,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
                 : $"关键词“{term}” · 共 {Results.Count} 个结果";
             StatusMessage = string.Empty;
             SetStep(2);
-            _ = LoadThumbnailsAsync(cts.Token);
+            StartThumbnailLoad();
         }
         catch (OperationCanceledException)
         {
@@ -286,15 +289,17 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         finally
         {
-            // 搜索期间若用户切换来源 / 关闭窗口，cts 已被 CancelSearchOps 取消并置空；
-            // 这里仍要负责收尾忙碌状态，避免界面永久卡在“正在搜索”。
-            if (ReferenceEquals(_searchCts, cts) || cts.IsCancellationRequested)
+            // 搜索期间若用户切换来源 / 关闭窗口，cts 已被 CancelSearchOps 取消并释放；
+            // 这里绝不再读 cts.IsCancellationRequested，而是用值类型 token。
+            var stillCurrent = ReferenceEquals(_searchCts, cts);
+            if (stillCurrent)
             {
-                if (ReferenceEquals(_searchCts, cts))
-                {
-                    _searchCts = null;
-                }
+                _searchCts = null;
+                cts.Dispose();
+            }
 
+            if (stillCurrent || token.IsCancellationRequested)
+            {
                 IsBusy = false;
                 BusyText = string.Empty;
             }
@@ -365,13 +370,14 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
         CancelReleaseOps();
         var cts = new CancellationTokenSource();
+        var token = cts.Token;
         _releaseCts = cts;
         IsBusy = true;
         BusyText = "正在加载专辑详情…";
         try
         {
-            var release = await _webTagService.GetReleaseAsync(source.Id, releaseId, cts.Token);
-            if (cts.IsCancellationRequested)
+            var release = await _webTagService.GetReleaseAsync(source.Id, releaseId, token);
+            if (token.IsCancellationRequested)
             {
                 return;
             }
@@ -424,13 +430,15 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         finally
         {
-            if (ReferenceEquals(_releaseCts, cts) || cts.IsCancellationRequested)
+            var stillCurrent = ReferenceEquals(_releaseCts, cts);
+            if (stillCurrent)
             {
-                if (ReferenceEquals(_releaseCts, cts))
-                {
-                    _releaseCts = null;
-                }
+                _releaseCts = null;
+                cts.Dispose();
+            }
 
+            if (stillCurrent || token.IsCancellationRequested)
+            {
                 IsBusy = false;
                 BusyText = string.Empty;
             }
@@ -705,6 +713,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     {
         _shutdown = true;
         CancelSearchOps();
+        CancelThumbnailOps();
         CancelReleaseOps();
         CancelCoverOps();
     }
@@ -887,13 +896,14 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         CancelReleaseOps();
         CancelCoverOps();
         var cts = new CancellationTokenSource();
+        var token = cts.Token;
         _releaseCts = cts;
         IsBusy = true;
         BusyText = "正在加载专辑详情…";
         try
         {
-            var release = await _webTagService.GetReleaseAsync(row.Item.SourceId, row.Item.ReleaseId, cts.Token);
-            if (cts.IsCancellationRequested)
+            var release = await _webTagService.GetReleaseAsync(row.Item.SourceId, row.Item.ReleaseId, token);
+            if (token.IsCancellationRequested)
             {
                 return;
             }
@@ -919,55 +929,81 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         finally
         {
-            if (ReferenceEquals(_releaseCts, cts) || cts.IsCancellationRequested)
+            var stillCurrent = ReferenceEquals(_releaseCts, cts);
+            if (stillCurrent)
             {
-                if (ReferenceEquals(_releaseCts, cts))
-                {
-                    _releaseCts = null;
-                }
+                _releaseCts = null;
+                cts.Dispose();
+            }
 
+            if (stillCurrent || token.IsCancellationRequested)
+            {
                 IsBusy = false;
                 BusyText = string.Empty;
             }
         }
     }
 
-    private async Task LoadThumbnailsAsync(CancellationToken token)
+    private void StartThumbnailLoad()
     {
-        foreach (var row in Results.ToList())
+        if (!Results.Any(r => r.Thumbnail is null && !string.IsNullOrWhiteSpace(r.Item.ArtworkUrl)))
         {
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
+            return;
+        }
 
-            var url = row.Item.ArtworkUrl;
-            if (row.Thumbnail is not null || string.IsNullOrWhiteSpace(url))
-            {
-                continue;
-            }
+        CancelThumbnailOps();
+        var cts = new CancellationTokenSource();
+        _thumbnailCts = cts;
+        _ = LoadThumbnailsAsync(cts, cts.Token);
+    }
 
-            try
+    private async Task LoadThumbnailsAsync(CancellationTokenSource cts, CancellationToken token)
+    {
+        try
+        {
+            foreach (var row in Results.ToList())
             {
-                var bytes = await GetArtworkBytesAsync(url, token);
-                if (bytes is null || token.IsCancellationRequested)
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var url = row.Item.ArtworkUrl;
+                if (row.Thumbnail is not null || string.IsNullOrWhiteSpace(url))
                 {
                     continue;
                 }
 
-                var image = CreateImage(bytes, ResultThumbnailDecodeWidth);
-                if (image is not null)
+                try
                 {
-                    row.Thumbnail = image;
+                    var bytes = await GetArtworkBytesAsync(url, token);
+                    if (bytes is null || token.IsCancellationRequested)
+                    {
+                        continue;
+                    }
+
+                    var image = CreateImage(bytes, ResultThumbnailDecodeWidth);
+                    if (image is not null)
+                    {
+                        row.Thumbnail = image;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
                 }
             }
-            catch (OperationCanceledException)
+
+            RefreshCommands();
+        }
+        finally
+        {
+            if (ReferenceEquals(_thumbnailCts, cts))
             {
-                return;
+                _thumbnailCts = null;
+                cts.Dispose();
             }
         }
-
-        RefreshCommands();
     }
 
     private async Task<byte[]?> GetArtworkBytesAsync(string url, CancellationToken token)
@@ -1001,21 +1037,18 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
     private void RestartThumbnailLoadIfNeeded()
     {
-        if (!Results.Any(r => r.Thumbnail is null && !string.IsNullOrWhiteSpace(r.Item.ArtworkUrl)))
-        {
-            return;
-        }
-
-        CancelSearchOps();
-        var cts = new CancellationTokenSource();
-        _searchCts = cts;
-        _ = LoadThumbnailsAsync(cts.Token);
+        StartThumbnailLoad();
     }
 
-    private void CancelSearchOps()
+    private void CancelSearchOps() => CancelAndDispose(ref _searchCts);
+
+    private void CancelThumbnailOps() => CancelAndDispose(ref _thumbnailCts);
+
+    private void CancelReleaseOps() => CancelAndDispose(ref _releaseCts);
+
+    private static void CancelAndDispose(ref CancellationTokenSource? slot)
     {
-        var cts = _searchCts;
-        _searchCts = null;
+        var cts = Interlocked.Exchange(ref slot, null);
         if (cts is null)
         {
             return;
@@ -1029,24 +1062,9 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         {
             // 忽略。
         }
-    }
-
-    private void CancelReleaseOps()
-    {
-        var cts = _releaseCts;
-        _releaseCts = null;
-        if (cts is null)
+        finally
         {
-            return;
-        }
-
-        try
-        {
-            cts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // 忽略。
+            cts.Dispose();
         }
     }
 
@@ -1182,6 +1200,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     private void UpdateTrackFields()
     {
         var track = SelectedRemoteRow?.Track;
+        var boundLocalTrack = SelectedRemoteRow?.BoundLocal?.Track;
         foreach (var row in TrackFields)
         {
             var hasValue = track is not null
@@ -1189,6 +1208,10 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
                            && !string.IsNullOrWhiteSpace(value);
             row.DisplayValue = hasValue ? track!.Fields[row.Key].Trim() : NoDataText;
             row.HasValue = hasValue;
+            var currentValue = hasValue && boundLocalTrack is not null
+                ? SummarizeCurrentValues([boundLocalTrack], row.Key)
+                : string.Empty;
+            ApplyFieldDiff(row, currentValue);
         }
     }
 
@@ -1207,10 +1230,66 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
                            && !string.IsNullOrWhiteSpace(value);
             row.DisplayValue = hasValue ? release!.AlbumFields[row.Key].Trim() : NoDataText;
             row.HasValue = hasValue;
+            var currentValue = hasValue
+                ? SummarizeCurrentValues(_tracks, row.Key)
+                : string.Empty;
+            ApplyFieldDiff(row, currentValue);
         }
 
         RefreshCoverState();
     }
+
+    private static void ApplyFieldDiff(WebTagFieldRow row, string currentValue)
+    {
+        if (string.Equals(row.CurrentValue, currentValue, StringComparison.Ordinal))
+        {
+            row.NotifyDiffChanged();
+        }
+        else
+        {
+            row.CurrentValue = currentValue;
+        }
+    }
+
+    private static string SummarizeCurrentValues(IReadOnlyList<Track> tracks, string key)
+    {
+        if (tracks.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var distinct = tracks
+            .Select(track => GetCurrentTrackFieldValue(track, key))
+            .Distinct(StringComparer.Ordinal)
+            .Take(2)
+            .ToList();
+
+        if (distinct.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        if (distinct.Count > 1)
+        {
+            return "<多值>";
+        }
+
+        return distinct[0].Length == 0 ? "(空)" : distinct[0];
+    }
+
+    private static string GetCurrentTrackFieldValue(Track track, string key) => key switch
+    {
+        WebTagFieldKeys.Album => Clean(track.Album),
+        WebTagFieldKeys.AlbumArtist => Clean(track.AlbumArtist),
+        WebTagFieldKeys.Year => track.Year is > 0 ? track.Year.Value.ToString(CultureInfo.InvariantCulture) : string.Empty,
+        WebTagFieldKeys.Genre => Clean(track.Genre),
+        WebTagFieldKeys.Title => Clean(track.Title),
+        WebTagFieldKeys.Artist => Clean(track.Artist),
+        WebTagFieldKeys.Composer => Clean(track.Composer),
+        WebTagFieldKeys.Track => track.TrackNumber > 0 ? track.TrackNumber.ToString(CultureInfo.InvariantCulture) : string.Empty,
+        WebTagFieldKeys.Disc => track.DiscNumber > 0 ? track.DiscNumber.ToString(CultureInfo.InvariantCulture) : string.Empty,
+        _ => string.Empty
+    };
 
     private void OnRemoteOptionChanged(RemoteTrackRow remote, LocalFileRow? file)
     {
@@ -1318,6 +1397,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
     private void RefreshAfterBindingChange()
     {
+        UpdateTrackFields();
         RefreshWriteState();
         RefreshCommands();
         OnPropertyChanged(nameof(HasAnyMatch));
@@ -1384,15 +1464,15 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         _coverError = null;
         IsCoverLoading = true;
         RefreshCoverState();
-        _coverLoadTask = LoadCoverAsync(_release.ArtworkUrl!, cts);
+        _coverLoadTask = LoadCoverAsync(_release.ArtworkUrl!, cts, cts.Token);
     }
 
-    private async Task LoadCoverAsync(string url, CancellationTokenSource cts)
+    private async Task LoadCoverAsync(string url, CancellationTokenSource cts, CancellationToken token)
     {
         try
         {
-            var cover = await _webTagService.DownloadCoverAsync(url, cts.Token);
-            if (cts.IsCancellationRequested)
+            var cover = await _webTagService.DownloadCoverAsync(url, token);
+            if (token.IsCancellationRequested)
             {
                 return;
             }
@@ -1426,6 +1506,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
             {
                 _coverCts = null;
                 _coverLoadTask = null;
+                cts.Dispose();
                 IsCoverLoading = false;
                 RefreshCoverState();
             }
@@ -1434,20 +1515,8 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
     private void CancelCoverOps()
     {
-        var cts = _coverCts;
-        _coverCts = null;
         _coverLoadTask = null;
-        if (cts is not null)
-        {
-            try
-            {
-                cts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // 忽略。
-            }
-        }
+        CancelAndDispose(ref _coverCts);
 
         if (IsCoverLoading)
         {
@@ -1570,6 +1639,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         if (previous == 2)
         {
             CancelSearchOps();
+            CancelThumbnailOps();
         }
 
         if (previous == 3)
@@ -1610,6 +1680,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         Keyword = group.Tracks.Count > 0 ? BuildKeyword(group.Tracks[0]) : string.Empty;
 
         CancelSearchOps();
+        CancelThumbnailOps();
         _searchStateKey = null;
         HasSearchCompleted = false;
         Results.Clear();
@@ -1623,6 +1694,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     partial void OnSelectedSourceChanged(WebTagSourceOption? value)
     {
         CancelSearchOps();
+        CancelThumbnailOps();
         _fieldRowsSourceId = null;
         _searchStateKey = null;
         HasSearchCompleted = false;
@@ -1697,4 +1769,28 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     }
 
     #endregion
+}
+
+public sealed partial class WebTagFieldRow
+{
+    [ObservableProperty]
+    private string _currentValue = string.Empty;
+
+    public string DiffSummary =>
+        HasValue && !string.IsNullOrEmpty(CurrentValue) &&
+        !string.Equals(CurrentValue, DisplayValue, StringComparison.Ordinal)
+            ? $"原值：{CurrentValue}"
+            : string.Empty;
+
+    public bool HasDiff => !string.IsNullOrEmpty(DiffSummary);
+
+    internal void NotifyDiffChanged()
+    {
+        OnPropertyChanged(nameof(DiffSummary));
+        OnPropertyChanged(nameof(HasDiff));
+    }
+
+    partial void OnCurrentValueChanged(string value) => NotifyDiffChanged();
+
+    partial void OnDisplayValueChanged(string value) => NotifyDiffChanged();
 }

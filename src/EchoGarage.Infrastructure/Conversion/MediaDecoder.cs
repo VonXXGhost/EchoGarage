@@ -19,42 +19,71 @@ internal static class MediaDecoder
     {
         if (string.Equals(Path.GetExtension(path), ".wav", StringComparison.OrdinalIgnoreCase))
         {
-            var reader = new WaveFileReader(path);
-            var waveFormat = reader.WaveFormat;
-            var bitsPerSample = waveFormat.BitsPerSample;
-            var duration = reader.TotalTime;
-
-            // NAudio 2.2.1 的 WaveFileReader 把 WAVE_FORMAT_EXTENSIBLE 读成 WaveFormatExtraData，
-            // 直接 ToSampleProvider() 会抛 "Unsupported source encoding"。这里按子格式还原成标准
-            // WaveFormat 再交给 NAudio 的转换器（ADR-028 §3.6.1 要求多声道 WAV 也可分析/转换）。
-            if (waveFormat.Encoding == WaveFormatEncoding.Extensible)
+            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            WaveFileReader? reader = null;
+            try
             {
-                var standardFormat = TryCreateStandardWaveFormat(waveFormat);
-                if (standardFormat is null)
+                reader = new WaveFileReader(stream);
+                var waveFormat = reader.WaveFormat;
+                var bitsPerSample = waveFormat.BitsPerSample;
+                var duration = reader.TotalTime;
+                var containerChannelMask = TryGetChannelMask(waveFormat);
+
+                // NAudio 2.2.1 的 WaveFileReader 把 WAVE_FORMAT_EXTENSIBLE 读成 WaveFormatExtraData，
+                // 直接 ToSampleProvider() 会抛 "Unsupported source encoding"。这里按子格式还原成标准
+                // WaveFormat 再交给 NAudio 的转换器（ADR-028 §3.6.1 要求多声道 WAV 也可分析/转换）。
+                if (waveFormat.Encoding == WaveFormatEncoding.Extensible)
                 {
-                    reader.Dispose();
-                    throw new NotSupportedException($"不支持的 WAV 子格式：{waveFormat}");
+                    var standardFormat = TryCreateStandardWaveFormat(waveFormat);
+                    if (standardFormat is null)
+                    {
+                        throw new NotSupportedException($"不支持的 WAV 子格式：{waveFormat}");
+                    }
+
+                    return new DecodedAudio(
+                        new BlockAlignedWaveProvider(reader, standardFormat).ToSampleProvider(),
+                        new SharedStreamOwner(reader, stream),
+                        bitsPerSample,
+                        duration,
+                        containerChannelMask);
                 }
 
                 return new DecodedAudio(
-                    new BlockAlignedWaveProvider(reader, standardFormat).ToSampleProvider(),
-                    reader,
+                    reader.ToSampleProvider(),
+                    new SharedStreamOwner(reader, stream),
                     bitsPerSample,
-                    duration);
+                    duration,
+                    containerChannelMask);
             }
-
-            return new DecodedAudio(reader.ToSampleProvider(), reader, bitsPerSample, duration);
+            catch
+            {
+                DisposeQuietly(reader);
+                DisposeQuietly(stream);
+                throw;
+            }
         }
 
         NAudio.MediaFoundation.MediaFoundationApi.Startup();
-        var mediaFoundationReader = new MediaFoundationReader(
-            path,
-            new MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true });
-        return new DecodedAudio(
-            mediaFoundationReader.ToSampleProvider(),
-            mediaFoundationReader,
-            0,
-            mediaFoundationReader.TotalTime);
+        var mfStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        StreamMediaFoundationReader? mediaFoundationReader = null;
+        try
+        {
+            mediaFoundationReader = new StreamMediaFoundationReader(
+                mfStream,
+                new MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true });
+            return new DecodedAudio(
+                mediaFoundationReader.ToSampleProvider(),
+                new SharedStreamOwner(mediaFoundationReader, mfStream),
+                0,
+                mediaFoundationReader.TotalTime,
+                TryGetChannelMask(mediaFoundationReader.WaveFormat));
+        }
+        catch
+        {
+            DisposeQuietly(mediaFoundationReader);
+            DisposeQuietly(mfStream);
+            throw;
+        }
     }
 
     /// <summary>
@@ -144,6 +173,48 @@ internal static class MediaDecoder
             return complete <= 0 ? 0 : _reader.Read(buffer, offset, complete);
         }
     }
+
+    private sealed class SharedStreamOwner : IDisposable
+    {
+        private readonly IDisposable _reader;
+        private readonly FileStream _stream;
+        private bool _disposed;
+
+        public SharedStreamOwner(IDisposable reader, FileStream stream)
+        {
+            _reader = reader;
+            _stream = stream;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            DisposeQuietly(_reader);
+            DisposeQuietly(_stream);
+        }
+    }
+
+    private static void DisposeQuietly(IDisposable? disposable)
+    {
+        if (disposable is null)
+        {
+            return;
+        }
+
+        try
+        {
+            disposable.Dispose();
+        }
+        catch
+        {
+            // Ignore dispose errors.
+        }
+    }
 }
 
 /// <summary>A decoded stream plus the object that owns the underlying file handle.</summary>
@@ -151,8 +222,10 @@ internal static class MediaDecoder
 /// <param name="Owner">持有文件句柄、负责释放的解码器。</param>
 /// <param name="SourceBitsPerSample">源文件位深；解码器不提供时（Media Foundation 路径）为 0。</param>
 /// <param name="Duration">解码器报告的容器时长；无法获知时为 null。</param>
+/// <param name="ContainerChannelMask">容器原始声道掩码（如 WAV WAVE_FORMAT_EXTENSIBLE 的 dwChannelMask）。</param>
 internal sealed record DecodedAudio(
     ISampleProvider Provider,
     IDisposable Owner,
     int SourceBitsPerSample,
-    TimeSpan? Duration);
+    TimeSpan? Duration,
+    int? ContainerChannelMask = null);

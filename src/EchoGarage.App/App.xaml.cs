@@ -184,7 +184,7 @@ public partial class App : Application
                 // Best effort only.
             }
 
-            MessageBox.Show(
+            ShowThemedOrFallbackMessage(
                 $"EchoGarage 启动失败：\n{ex.Message}\n\n" +
                 "EchoGarage 默认把配置和数据放在 exe 旁的 EchoGarageData 目录。" +
                 "当前程序目录不可写（例如放在 Program Files 下）时，请把整个程序文件夹移动到可写目录（如 D:\\Apps\\EchoGarage），" +
@@ -192,7 +192,7 @@ public partial class App : Application
                 $"当前默认配置目录：{Host?.Paths.ConfigDirectory ?? defaults.ConfigDirectory}\n" +
                 $"当前默认数据目录：{Host?.Paths.DataDirectory ?? defaults.DataDirectory}\n\n" +
                 $"详细错误已写入：{System.IO.Path.Combine(System.IO.Path.GetTempPath(), "EchoGarage-startup-error.log")}",
-                "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBoxImage.Error);
             Shutdown(1);
         }
     }
@@ -216,8 +216,21 @@ public partial class App : Application
     {
         Host?.Logger.Error("Unhandled UI exception", e.Exception);
         e.Handled = true;
-        MessageBox.Show($"发生未处理的错误：\n{e.Exception.Message}\n\n详细信息已写入日志：{Host?.Paths.LogsDirectory}",
-            "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
+        ShowThemedOrFallbackMessage(
+            $"发生未处理的错误：\n{e.Exception.Message}\n\n详细信息已写入日志：{Host?.Paths.LogsDirectory}",
+            MessageBoxImage.Warning);
+    }
+
+    private static void ShowThemedOrFallbackMessage(string message, MessageBoxImage icon)
+    {
+        try
+        {
+            ThemedMessageWindow.Show(Current?.MainWindow, message, "EchoGarage", MessageBoxButton.OK, icon);
+        }
+        catch
+        {
+            System.Windows.MessageBox.Show(message, "EchoGarage", MessageBoxButton.OK, icon);
+        }
     }
 
     private static void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)

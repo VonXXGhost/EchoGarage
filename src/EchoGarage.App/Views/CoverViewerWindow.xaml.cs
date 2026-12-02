@@ -268,21 +268,167 @@ public partial class CoverViewerWindow : ThemedWindow
         Viewport.Cursor = Cursors.Arrow;
     }
 
+    private void OnActualSizeClick(object sender, RoutedEventArgs e) => ToggleActualSize();
+
     private void OnFitToWindowClick(object sender, RoutedEventArgs e) => ResetView();
 
     private void OnZoomInClick(object sender, RoutedEventArgs e) => ZoomToCenter(_zoom * ZoomStep);
 
     private void OnZoomOutClick(object sender, RoutedEventArgs e) => ZoomToCenter(_zoom / ZoomStep);
 
+    private void OnCopyClick(object sender, RoutedEventArgs e) => CopyCoverToClipboard();
+
+    private void OnSaveAsClick(object sender, RoutedEventArgs e) => SaveCoverAs();
+
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        var modifiers = Keyboard.Modifiers;
+        if (modifiers == ModifierKeys.Control)
+        {
+            if (e.Key == Key.C)
+            {
+                e.Handled = true;
+                CopyCoverToClipboard();
+                return;
+            }
+
+            if (e.Key == Key.S)
+            {
+                e.Handled = true;
+                SaveCoverAs();
+                return;
+            }
+        }
+        else if (modifiers == ModifierKeys.None)
+        {
+            if (e.Key is Key.D1 or Key.NumPad1)
+            {
+                e.Handled = true;
+                ToggleActualSize();
+                return;
+            }
+
+            if (e.Key is Key.D0 or Key.NumPad0)
+            {
+                e.Handled = true;
+                ResetView();
+                return;
+            }
+        }
+
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
             Close();
         }
+    }
+
+    private void ToggleActualSize()
+    {
+        if (CoverImage.Source is not BitmapSource bitmap)
+        {
+            return;
+        }
+
+        var (fitWidth, _) = GetFitContentSize();
+        var dpiScaleX = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        if (fitWidth <= 0 || dpiScaleX <= 0)
+        {
+            return;
+        }
+
+        var actualZoom = Math.Clamp(bitmap.PixelWidth / (fitWidth * dpiScaleX), MinZoom, MaxZoom);
+        if (Math.Abs(_zoom - actualZoom) <= 0.02)
+        {
+            ResetView();
+            return;
+        }
+
+        ZoomToCenter(actualZoom);
+    }
+
+    private void CopyCoverToClipboard()
+    {
+        if (CoverImage.Source is not BitmapSource bitmap)
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetImage(bitmap);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Cover viewer failed to copy image to clipboard: {ex.Message}");
+        }
+    }
+
+    private void SaveCoverAs()
+    {
+        if (CoverImage.Source is not BitmapSource bitmap)
+        {
+            return;
+        }
+
+        var track = _vm.CurrentRow?.Track;
+        var suggestedBase = !string.IsNullOrWhiteSpace(track?.Album)
+            ? track.Album
+            : !string.IsNullOrWhiteSpace(_vm.CurrentTitle)
+                ? _vm.CurrentTitle
+                : "cover";
+
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "另存封面图片",
+            Filter = "PNG 图片 (*.png)|*.png|JPEG 图片 (*.jpg;*.jpeg)|*.jpg;*.jpeg",
+            FileName = SanitizeFileName(suggestedBase),
+            AddExtension = true,
+            DefaultExt = ".png"
+        };
+
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        try
+        {
+            var targetExt = NormalizeImageExtension(Path.GetExtension(dialog.FileName));
+            var cachedPath = _covers?.Resolve(track?.CoverKey);
+            if (!string.IsNullOrEmpty(cachedPath) && File.Exists(cachedPath) &&
+                string.Equals(NormalizeImageExtension(Path.GetExtension(cachedPath)), targetExt, StringComparison.OrdinalIgnoreCase))
+            {
+                File.Copy(cachedPath, dialog.FileName, overwrite: true);
+                return;
+            }
+
+            BitmapEncoder encoder = targetExt == ".jpg"
+                ? new JpegBitmapEncoder { QualityLevel = 95 }
+                : new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(bitmap));
+            using var stream = File.Create(dialog.FileName);
+            encoder.Save(stream);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error($"Cover viewer failed to save image to '{dialog.FileName}': {ex.Message}", ex);
+            ThemedMessageWindow.Show(this, $"保存封面失败：{ex.Message}", "封面浏览", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private static string NormalizeImageExtension(string? extension) =>
+        string.Equals(extension, ".jpeg", StringComparison.OrdinalIgnoreCase)
+            ? ".jpg"
+            : (extension ?? string.Empty).ToLowerInvariant();
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(name.Trim().Select(ch => Array.IndexOf(invalid, ch) >= 0 ? '_' : ch).ToArray());
+        return string.IsNullOrWhiteSpace(cleaned) ? "cover" : cleaned;
     }
 
     private void ZoomToCenter(double targetZoom)

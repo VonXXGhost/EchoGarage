@@ -109,7 +109,7 @@ public sealed class RepositoryTests : IDisposable
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
         var version = Convert.ToInt64(await versionCommand.ExecuteScalarAsync());
-        Assert.Equal(6, version);
+        Assert.Equal(7, version);
 
         await using var legacy = upgraded.CreateCommand();
         legacy.CommandText = "SELECT Composer, DurationMs FROM tracks WHERE Path = 'old/one.wav';";
@@ -162,7 +162,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
-        Assert.Equal(6, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
+        Assert.Equal(7, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
 
         await using var legacy = upgraded.CreateCommand();
         legacy.CommandText = "SELECT Composer, DurationMs FROM tracks WHERE Path = 'old/two.wav';";
@@ -222,7 +222,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
-        Assert.Equal(6, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
+        Assert.Equal(7, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
 
         await using var rows = upgraded.CreateCommand();
         rows.CommandText = "SELECT Path, DurationMs FROM tracks ORDER BY Path;";
@@ -829,8 +829,256 @@ public sealed class RepositoryTests : IDisposable
         Assert.Equal(2, (await _playlists.GetPlaylistItemPathsAsync(listA.Id)).Count);
     }
 
+    [Fact]
+    public async Task DirectoryPrefixQueries_EscapeWildcards_AndExcludeSiblingFolders()
+    {
+        var folder = await _library.AddFolderAsync(_workspace.Combine("media"));
+        var targetDir = _workspace.Combine("media", "Music_100%");
+
+        var directChild = MakeTrack(Path.Combine("Music_100%", "a.wav"), folderId: folder.Id);
+        var nestedChild = MakeTrack(Path.Combine("Music_100%", "Sub", "b.wav"), folderId: folder.Id);
+        var siblingSamePrefix = MakeTrack(Path.Combine("Music_100%_Old", "c.wav"), folderId: folder.Id);
+        var siblingPercentMatch = MakeTrack(Path.Combine("Music_100X", "d.wav"), folderId: folder.Id);
+        var siblingUnderscoreMatch = MakeTrack(Path.Combine("MusicX100%", "e.wav"), folderId: folder.Id);
+        await _library.UpsertTracksAsync([directChild, nestedChild, siblingSamePrefix, siblingPercentMatch, siblingUnderscoreMatch]);
+
+        var inDir = await _library.GetTracksInDirectoryAsync(targetDir);
+        Assert.Equal(
+            [directChild.Path, nestedChild.Path],
+            inDir.Select(t => t.Path).OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
+
+        await _library.MarkTracksMissingUnderFolderAsync(targetDir);
+
+        var remaining = await _library.GetLibraryTracksAsync();
+        Assert.Equal(
+            new[] { siblingSamePrefix.Path, siblingPercentMatch.Path, siblingUnderscoreMatch.Path }
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase),
+            remaining.Select(t => t.Path).OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
+
+        var states = (await _library.GetTrackStatesAsync(folder.Id))
+            .ToDictionary(s => s.Path, StringComparer.OrdinalIgnoreCase);
+        Assert.True(states[directChild.Path].IsMissing);
+        Assert.True(states[nestedChild.Path].IsMissing);
+        Assert.False(states[siblingSamePrefix.Path].IsMissing);
+        Assert.False(states[siblingPercentMatch.Path].IsMissing);
+        Assert.False(states[siblingUnderscoreMatch.Path].IsMissing);
+    }
+
+    [Fact]
+    public async Task BulkBatchOperations_MoreThan1000Items_SucceedAcrossChunks()
+    {
+        const int count = 1100;
+        var folder = await _library.AddFolderAsync(_workspace.Combine("bulk"));
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var tracks = Enumerable.Range(0, count)
+            .Select(i => new Track
+            {
+                Path = _workspace.Combine("bulk", $"track-{i:D4}.wav"),
+                FolderId = folder.Id,
+                IsInLibrary = true,
+                Title = $"Track {i:D4}",
+                Artist = "Artist",
+                Album = "Album",
+                AlbumArtist = "Artist",
+                DurationMs = 1000,
+                FileSize = 100,
+                ModifiedAtUtc = now,
+                AddedAtUtc = now,
+                Codec = "WAV"
+            })
+            .ToList();
+
+        await _library.UpsertTracksAsync(tracks);
+        Assert.Equal(count, await _library.GetLibraryTrackCountAsync());
+
+        // MarkTracksMissingAsync (> 500 chunk boundary)
+        await _library.MarkTracksMissingAsync(tracks.Select(t => t.Path).ToList());
+        Assert.Equal(0, await _library.GetLibraryTrackCountAsync());
+
+        // RemovePlaylistItemsAsync (> 500 chunk boundary)
+        var playlistA = await _playlists.CreatePlaylistAsync("Bulk A", PlaylistKind.Normal, null);
+        await _playlists.AddPlaylistItemsAsync(playlistA.Id, tracks);
+        var itemsA = await _playlists.GetPlaylistTracksAsync(playlistA);
+        Assert.Equal(count, itemsA.Count);
+
+        await _playlists.RemovePlaylistItemsAsync(itemsA.Select(t => t.PlaylistItemId).ToList());
+        Assert.Empty(await _playlists.GetPlaylistTracksAsync(playlistA));
+
+        // RemovePlaylistItemsByPathAsync (> 500 chunk boundary)
+        var playlistB = await _playlists.CreatePlaylistAsync("Bulk B", PlaylistKind.Normal, null);
+        await _playlists.AddPlaylistItemsAsync(playlistB.Id, tracks);
+        var removed = await _playlists.RemovePlaylistItemsByPathAsync(tracks.Select(t => t.Path).ToList());
+        Assert.Equal(count, removed);
+        Assert.Empty(await _playlists.GetPlaylistTracksAsync(playlistB));
+    }
+
+    [Fact]
+    public async Task Database_FreshInitialize_SetsVersion7AndCreatesPlaylistTrackPathIndex()
+    {
+        await using var connection = await _database.OpenConnectionAsync();
+        await using var versionCmd = connection.CreateCommand();
+        versionCmd.CommandText = "PRAGMA user_version;";
+        Assert.Equal(7L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+
+        await using var indexCmd = connection.CreateCommand();
+        indexCmd.CommandText =
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'IX_playlist_items_TrackPath';";
+        Assert.Equal("IX_playlist_items_TrackPath", await indexCmd.ExecuteScalarAsync());
+    }
+
+    [Fact]
+    public async Task Database_MigratesVersion6ToVersion7_CreatesPlaylistTrackPathIndexAndPreservesItems()
+    {
+        var paths = new AppPaths(_workspace.Combine("migrate-v6"));
+        paths.EnsureCreated();
+        var options = new SqliteConnectionStringBuilder
+        {
+            DataSource = paths.DatabaseFile,
+            Mode = SqliteOpenMode.ReadWriteCreate
+        };
+        await using (var connection = new SqliteConnection(options.ToString()))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE playlists (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL,
+                    Kind TEXT NOT NULL DEFAULT 'Normal',
+                    IsDefault INTEGER NOT NULL DEFAULT 0,
+                    SortOrder INTEGER NOT NULL DEFAULT 0,
+                    SmartRulesJson TEXT NULL,
+                    ViewLayoutJson TEXT NULL,
+                    CreatedAtUtc TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NOT NULL
+                );
+                CREATE TABLE playlist_items (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    PlaylistId INTEGER NOT NULL,
+                    TrackPath TEXT NOT NULL COLLATE NOCASE,
+                    Position INTEGER NOT NULL,
+                    TitleSnapshot TEXT NOT NULL DEFAULT '',
+                    ArtistSnapshot TEXT NOT NULL DEFAULT '',
+                    AlbumSnapshot TEXT NOT NULL DEFAULT '',
+                    DurationMsSnapshot INTEGER NOT NULL DEFAULT 0,
+                    CoverKeySnapshot TEXT NULL,
+                    AddedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (PlaylistId) REFERENCES playlists(Id) ON DELETE CASCADE
+                );
+                INSERT INTO playlists (Name, Kind, IsDefault, SortOrder, CreatedAtUtc, UpdatedAtUtc)
+                VALUES ('Demo List', 'Normal', 0, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                INSERT INTO playlist_items (PlaylistId, TrackPath, Position, TitleSnapshot, AddedAtUtc)
+                VALUES (1, 'media/demo01.wav', 0, 'Demo Track 01', '2026-12-01T00:00:00Z');
+                PRAGMA user_version = 6;
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        using var logger = new FileLogger(paths);
+        var database = new SqliteDatabase(paths, logger);
+        await database.InitializeAsync();
+
+        await using var upgraded = new SqliteConnection(options.ToString());
+        await upgraded.OpenAsync();
+        await using var versionCmd = upgraded.CreateCommand();
+        versionCmd.CommandText = "PRAGMA user_version;";
+        Assert.Equal(7L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+
+        await using var indexCmd = upgraded.CreateCommand();
+        indexCmd.CommandText =
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'IX_playlist_items_TrackPath';";
+        Assert.Equal("IX_playlist_items_TrackPath", await indexCmd.ExecuteScalarAsync());
+
+        await using var itemCmd = upgraded.CreateCommand();
+        itemCmd.CommandText = "SELECT TrackPath, TitleSnapshot FROM playlist_items;";
+        await using var reader = await itemCmd.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("media/demo01.wav", reader.GetString(0));
+        Assert.Equal("Demo Track 01", reader.GetString(1));
+    }
+
+    [Fact]
+    public async Task GetTracksByPathsAsync_ReturnsNormalizedMatchesAcrossChunks()
+    {
+        const int count = 620;
+        var folder = await _library.AddFolderAsync(_workspace.Combine("batch-lookup"));
+        var now = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var tracks = Enumerable.Range(0, count)
+            .Select(i => new Track
+            {
+                Path = _workspace.Combine("batch-lookup", $"track-{i:D4}.wav"),
+                FolderId = folder.Id,
+                IsInLibrary = true,
+                Title = $"Track {i:D4}",
+                Artist = "Demo Artist",
+                Album = "Demo Album",
+                AlbumArtist = "Demo Artist",
+                DurationMs = 1000 + i,
+                FileSize = 100,
+                ModifiedAtUtc = now,
+                AddedAtUtc = now,
+                Codec = "WAV"
+            })
+            .ToList();
+        await _library.UpsertTracksAsync(tracks);
+
+        var queryPaths = tracks
+            .Select((t, i) => i % 2 == 0 ? t.Path.ToUpperInvariant() : t.Path.Replace('\\', '/'))
+            .Append(_workspace.Combine("batch-lookup", "missing-track.wav"))
+            .ToList();
+
+        var map = await _library.GetTracksByPathsAsync(queryPaths);
+
+        Assert.Equal(count, map.Count);
+        Assert.True(map.TryGetValue(tracks[0].Path, out var first));
+        Assert.Equal("Track 0000", first.Title);
+        Assert.True(map.TryGetValue(tracks[^1].Path.ToUpperInvariant(), out var last));
+        Assert.Equal($"Track {count - 1:D4}", last.Title);
+        Assert.False(map.ContainsKey(_workspace.Combine("batch-lookup", "missing-track.wav")));
+    }
+
+    [Fact]
+    public async Task PurgeMissingTracksAsync_RemovesOnlyMissingTracks()
+    {
+        var folder = await _library.AddFolderAsync(_workspace.Combine("media"));
+        var kept = MakeTrack("kept-track.wav", folderId: folder.Id);
+        var missing1 = MakeTrack("missing-01.wav", folderId: folder.Id);
+        var missing2 = MakeTrack("missing-02.wav", folderId: folder.Id);
+        await _library.UpsertTracksAsync([kept, missing1, missing2]);
+        await _library.MarkTracksMissingAsync([missing1.Path, missing2.Path]);
+
+        var purged = await _library.PurgeMissingTracksAsync();
+
+        Assert.Equal(2, purged);
+        Assert.NotNull(await _library.GetTrackByPathAsync(kept.Path));
+        Assert.Null(await _library.GetTrackByPathAsync(missing1.Path));
+        Assert.Null(await _library.GetTrackByPathAsync(missing2.Path));
+        Assert.Equal(0, await _library.PurgeMissingTracksAsync());
+    }
+
+    [Fact]
+    public async Task RemoveMissingPlaylistItemsAsync_DeletesItemsWhoseFilesDoNotExist()
+    {
+        var folder = await _library.AddFolderAsync(_workspace.Combine("media"));
+        var existing = MakeTrack("exists.wav", folderId: folder.Id);
+        var gone = MakeTrack("gone.wav", folderId: folder.Id);
+        await _library.UpsertTracksAsync([existing, gone]);
+
+        var playlist = await _playlists.CreatePlaylistAsync("Cleanup List", PlaylistKind.Normal, null);
+        await _playlists.AddPlaylistItemsAsync(playlist.Id, [existing, gone]);
+        File.Delete(gone.Path);
+
+        var removed = await _playlists.RemoveMissingPlaylistItemsAsync(playlist.Id);
+
+        Assert.Equal(1, removed);
+        var remaining = await _playlists.GetPlaylistTracksAsync(playlist);
+        Assert.Equal([existing.Path], remaining.Select(t => t.Path));
+        Assert.Equal(0, await _playlists.RemoveMissingPlaylistItemsAsync(playlist.Id));
+    }
+
     public void Dispose()
     {
+        _logger.Dispose();
         _workspace.Dispose();
     }
 }

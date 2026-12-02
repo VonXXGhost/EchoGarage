@@ -86,6 +86,17 @@ public sealed class CrossFadeImage : Grid
             return;
         }
 
+        if (!IsVisible || EffectiveDuration == TimeSpan.Zero)
+        {
+            _previousImage.BeginAnimation(OpacityProperty, null);
+            _previousImage.Opacity = 1;
+            _previousImage.Source = null;
+            _currentImage.BeginAnimation(OpacityProperty, null);
+            _currentImage.Opacity = 1;
+            _currentImage.Source = source;
+            return;
+        }
+
         if (source is null)
         {
             FadeOutCurrent();
@@ -93,25 +104,47 @@ public sealed class CrossFadeImage : Grid
         }
 
         // 旧图压到下层，新图从透明淡入：过渡全程都有画面，不会闪出占位符或空白。
+        // 当新旧封面宽高比不同（如方图与长图切换）时同步淡出旧图，避免边角在淡入结束瞬间突兀消失。
+        var fadeOutPrevious = previous is not null && HasDifferentAspectRatio(previous, source);
         _previousImage.Source = previous;
         _currentImage.Source = source;
-        FadeInCurrent();
+        FadeInCurrent(fadeOutPrevious);
     }
 
-    private void FadeInCurrent()
+    private void FadeInCurrent(bool fadeOutPrevious)
     {
         var duration = EffectiveDuration;
         if (duration == TimeSpan.Zero)
         {
             _currentImage.Opacity = 1;
+            _previousImage.BeginAnimation(OpacityProperty, null);
+            _previousImage.Opacity = 1;
             _previousImage.Source = null;
             return;
+        }
+
+        if (fadeOutPrevious)
+        {
+            _previousImage.Opacity = 1;
+            var prevAnimation = new DoubleAnimation(1d, 0d, new Duration(duration))
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
+                FillBehavior = FillBehavior.HoldEnd,
+            };
+            _previousImage.BeginAnimation(OpacityProperty, prevAnimation);
+        }
+        else
+        {
+            _previousImage.BeginAnimation(OpacityProperty, null);
+            _previousImage.Opacity = 1;
         }
 
         AnimateCurrentOpacity(from: 0d, to: 1d, duration, onCompleted: () =>
         {
             // 交叉淡入结束后新图已完全不透明，下层的旧图不可见，可以释放。
             _previousImage.Source = null;
+            _previousImage.BeginAnimation(OpacityProperty, null);
+            _previousImage.Opacity = 1;
         });
     }
 
@@ -121,11 +154,15 @@ public sealed class CrossFadeImage : Grid
         if (duration == TimeSpan.Zero)
         {
             _currentImage.Source = null;
+            _previousImage.BeginAnimation(OpacityProperty, null);
+            _previousImage.Opacity = 1;
             _previousImage.Source = null;
             return;
         }
 
         // 淡出期间下层不显示任何图：封面框背景逐渐透出，父容器里的占位符随之显现。
+        _previousImage.BeginAnimation(OpacityProperty, null);
+        _previousImage.Opacity = 1;
         _previousImage.Source = null;
         AnimateCurrentOpacity(from: 1d, to: 0d, duration, onCompleted: () =>
         {
@@ -168,7 +205,26 @@ public sealed class CrossFadeImage : Grid
         _transitionVersion++;
         _currentImage.BeginAnimation(OpacityProperty, null);
         _currentImage.Opacity = 1;
+        _previousImage.BeginAnimation(OpacityProperty, null);
+        _previousImage.Opacity = 1;
         _isTransitioning = false;
+    }
+
+    private static bool HasDifferentAspectRatio(ImageSource previous, ImageSource next)
+    {
+        var prevWidth = previous.Width;
+        var prevHeight = previous.Height;
+        var nextWidth = next.Width;
+        var nextHeight = next.Height;
+        if (!double.IsFinite(prevWidth) || !double.IsFinite(prevHeight) || prevWidth <= 0 || prevHeight <= 0 ||
+            !double.IsFinite(nextWidth) || !double.IsFinite(nextHeight) || nextWidth <= 0 || nextHeight <= 0)
+        {
+            return false;
+        }
+
+        var prevRatio = prevWidth / prevHeight;
+        var nextRatio = nextWidth / nextHeight;
+        return Math.Abs(prevRatio - nextRatio) > 0.03;
     }
 
     private TimeSpan EffectiveDuration

@@ -63,57 +63,73 @@ public partial class FileAssociationWindow : ThemedWindow
 
     private async void OnRegister(object sender, RoutedEventArgs e)
     {
-        var selected = SelectedExtensions();
-        if (selected.Count == 0)
+        try
         {
-            StatusText.Text = "请至少选择一种音频格式。";
-            return;
-        }
+            var selected = SelectedExtensions();
+            if (selected.Count == 0)
+            {
+                StatusText.Text = "请至少选择一种音频格式。";
+                return;
+            }
 
-        var executable = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(executable))
-        {
-            StatusText.Text = "注册失败：无法确定 EchoGarage.exe 的路径（请直接用发布版程序运行本功能）。";
+            var executable = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(executable))
+            {
+                StatusText.Text = "注册失败：无法确定 EchoGarage.exe 的路径（请直接用发布版程序运行本功能）。";
+                UpdateStatus();
+                return;
+            }
+
+            var result = _host.Associations.Register(executable, selected);
+            if (!result.ExecutableAvailable)
+            {
+                StatusText.Text = $"注册失败：找不到程序路径 {executable}。";
+                UpdateStatus();
+                return;
+            }
+
+            // 只有选中格式都拿到了候选注册（可能缺少 OpenWithProgids）才记住选择，
+            // 否则下次打开对话框会勾选实际没注册成功的格式。
+            if (result.CoreRegistered && result.FailedExtensions.Count == 0)
+            {
+                _host.Settings.Current.AssociationExtensions = selected.ToList();
+                await _host.Settings.SaveAsync();
+            }
+
+            StatusText.Text = BuildRegisterMessage(result);
             UpdateStatus();
-            return;
         }
-
-        var result = _host.Associations.Register(executable, selected);
-        if (!result.ExecutableAvailable)
+        catch (Exception ex)
         {
-            StatusText.Text = $"注册失败：找不到程序路径 {executable}。";
-            UpdateStatus();
-            return;
+            _host.Logger.Error("Registering file associations failed", ex);
+            StatusText.Text = $"注册失败：{ex.Message}";
         }
-
-        // 只有选中格式都拿到了候选注册（可能缺少 OpenWithProgids）才记住选择，
-        // 否则下次打开对话框会勾选实际没注册成功的格式。
-        if (result.CoreRegistered && result.FailedExtensions.Count == 0)
-        {
-            _host.Settings.Current.AssociationExtensions = selected.ToList();
-            await _host.Settings.SaveAsync();
-        }
-
-        StatusText.Text = BuildRegisterMessage(result);
-        UpdateStatus();
     }
 
     private async void OnUnregister(object sender, RoutedEventArgs e)
     {
-        var result = _host.Associations.Unregister();
-        if (!result.CoreCleared)
+        try
         {
-            StatusText.Text = "取消注册失败：无法清理核心注册表项，请查看日志了解被拒绝的具体项。";
-            UpdateStatus();
-            return;
-        }
+            var result = _host.Associations.Unregister();
+            if (!result.CoreCleared)
+            {
+                StatusText.Text = "取消注册失败：无法清理核心注册表项，请查看日志了解被拒绝的具体项。";
+                UpdateStatus();
+                return;
+            }
 
-        await _host.Settings.SaveAsync();
-        StatusText.Text = result.LockedExtensions.Count == 0
-            ? "已取消注册。"
-            : $"已取消注册；{JoinExtensions(result.LockedExtensions)} 的旧式“打开方式”条目因注册表项只读未能删除，" +
-              "不影响使用。";
-        UpdateStatus();
+            await _host.Settings.SaveAsync();
+            StatusText.Text = result.LockedExtensions.Count == 0
+                ? "已取消注册。"
+                : $"已取消注册；{JoinExtensions(result.LockedExtensions)} 的旧式“打开方式”条目因注册表项只读未能删除，" +
+                  "不影响使用。";
+            UpdateStatus();
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Unregistering file associations failed", ex);
+            StatusText.Text = $"取消注册失败：{ex.Message}";
+        }
     }
 
     private void OnOpenDefaultApps(object sender, RoutedEventArgs e) => FileAssociationService.OpenDefaultAppsSettings();

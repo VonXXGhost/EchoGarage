@@ -45,12 +45,12 @@
                     HorizontalAlignment="Right"
                     Margin="0,18,0,0">
             <Button Content="取消"
-                    Style="{StaticResource FlatButton}"
+                    Style="{StaticResource SecondaryButton}"
                     IsCancel="True"
                     Click="OnCancelClick"
                     Margin="0,0,8,0" />
             <Button Content="仍然压缩"
-                    Style="{StaticResource FlatButton}"
+                    Style="{StaticResource SecondaryButton}"
                     Click="OnCompressClick"
                     Margin="0,0,8,0"
                     ToolTip="按上面的质量与最大边长重新做一次有损编码，只有体积更小时才替换原封面。" />

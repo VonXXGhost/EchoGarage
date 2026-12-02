@@ -9,6 +9,7 @@ public sealed class JsonSettingsService : ISettingsService
 {
     private readonly AppPaths _paths;
     private readonly IAppLogger _logger;
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
     private AppSettings _current = new();
 
     public JsonSettingsService(AppPaths paths, IAppLogger logger)
@@ -24,17 +25,21 @@ public sealed class JsonSettingsService : ISettingsService
     public async Task LoadAsync(CancellationToken cancellationToken = default)
     {
         AppSettings settings;
+        string? originalJson = null;
+        var shouldSave = false;
+
         if (!File.Exists(_paths.SettingsFile))
         {
             settings = CreateDefaultSettings();
+            shouldSave = true;
             _logger.Info($"No settings file found; creating defaults at {_paths.SettingsFile}");
         }
         else
         {
             try
             {
-                await using var stream = File.OpenRead(_paths.SettingsFile);
-                settings = await JsonSerializer.DeserializeAsync<AppSettings>(stream, JsonDefaults.Options, cancellationToken)
+                originalJson = await File.ReadAllTextAsync(_paths.SettingsFile, cancellationToken).ConfigureAwait(false);
+                settings = JsonSerializer.Deserialize<AppSettings>(originalJson, JsonDefaults.Options)
                     ?? CreateDefaultSettings();
             }
             catch (Exception ex)
@@ -42,18 +47,28 @@ public sealed class JsonSettingsService : ISettingsService
                 _logger.Error($"Failed to read settings file {_paths.SettingsFile}; using defaults.", ex);
                 TryBackupCorruptSettings();
                 settings = CreateDefaultSettings();
+                shouldSave = true;
             }
         }
 
         _current = Normalize(settings);
-        await SaveInternalAsync(cancellationToken);
+        if (!shouldSave)
+        {
+            var normalizedJson = JsonSerializer.Serialize(_current, JsonDefaults.Options);
+            shouldSave = !string.Equals(originalJson, normalizedJson, StringComparison.Ordinal);
+        }
+
+        if (shouldSave)
+        {
+            await SaveInternalAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         Changed?.Invoke(this, _current);
     }
 
     public async Task SaveAsync(CancellationToken cancellationToken = default)
     {
-        _current = Normalize(_current);
-        await SaveInternalAsync(cancellationToken);
+        await SaveInternalAsync(cancellationToken).ConfigureAwait(false);
         Changed?.Invoke(this, _current);
     }
 
@@ -62,12 +77,22 @@ public sealed class JsonSettingsService : ISettingsService
     /// </summary>
     public void SaveImmediately()
     {
-        _current = Normalize(_current);
-        Directory.CreateDirectory(_paths.ConfigDirectory);
-        var temp = _paths.SettingsFile + ".tmp";
-        var json = JsonSerializer.Serialize(_current, JsonDefaults.Options);
-        File.WriteAllText(temp, json);
-        File.Move(temp, _paths.SettingsFile, true);
+        _writeGate.Wait();
+        string? temp = null;
+        try
+        {
+            _current = Normalize(_current);
+            Directory.CreateDirectory(_paths.ConfigDirectory);
+            temp = $"{_paths.SettingsFile}.tmp.{Guid.NewGuid():N}";
+            var json = JsonSerializer.Serialize(_current, JsonDefaults.Options);
+            File.WriteAllText(temp, json);
+            File.Move(temp, _paths.SettingsFile, true);
+        }
+        finally
+        {
+            CleanupTempFile(temp);
+            _writeGate.Release();
+        }
     }
 
     public async Task ExportAsync(string path, CancellationToken cancellationToken = default)
@@ -97,11 +122,42 @@ public sealed class JsonSettingsService : ISettingsService
 
     private async Task SaveInternalAsync(CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(_paths.ConfigDirectory);
-        var temp = _paths.SettingsFile + ".tmp";
-        var json = JsonSerializer.Serialize(_current, JsonDefaults.Options);
-        await File.WriteAllTextAsync(temp, json, cancellationToken);
-        File.Move(temp, _paths.SettingsFile, true);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        string? temp = null;
+        try
+        {
+            _current = Normalize(_current);
+            Directory.CreateDirectory(_paths.ConfigDirectory);
+            temp = $"{_paths.SettingsFile}.tmp.{Guid.NewGuid():N}";
+            var json = JsonSerializer.Serialize(_current, JsonDefaults.Options);
+            await File.WriteAllTextAsync(temp, json, cancellationToken).ConfigureAwait(false);
+            File.Move(temp, _paths.SettingsFile, true);
+        }
+        finally
+        {
+            CleanupTempFile(temp);
+            _writeGate.Release();
+        }
+    }
+
+    private static void CleanupTempFile(string? temp)
+    {
+        if (temp is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(temp))
+            {
+                File.Delete(temp);
+            }
+        }
+        catch
+        {
+            // Best effort.
+        }
     }
 
     private AppSettings CreateDefaultSettings()
@@ -128,6 +184,10 @@ public sealed class JsonSettingsService : ISettingsService
         settings.VolumeCeilings ??= new OutputVolumeCeilings();
         settings.VolumeCeilings.Shared = OutputVolumeResolver.ClampCeiling(settings.VolumeCeilings.Shared);
         settings.VolumeCeilings.Exclusive = OutputVolumeResolver.ClampCeiling(settings.VolumeCeilings.Exclusive);
+        if (!Enum.IsDefined(settings.VolumeCurve))
+        {
+            settings.VolumeCurve = VolumeCurve.Linear;
+        }
         settings.DeviceVolumes = OutputVolumeResolver.NormalizeMemories(settings.DeviceVolumes, _logger);
         // 记住的输出设备 ID：空白视为“跟随系统默认”，避免导入的脏数据让播放器去查空设备。
         settings.OutputDeviceId = string.IsNullOrWhiteSpace(settings.OutputDeviceId)

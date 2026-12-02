@@ -242,7 +242,7 @@ public sealed class AudioConverter : IAudioConverter
 
         try
         {
-            using var file = TagLib.File.Create(path);
+            using var file = TagLib.File.Create(path, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
             var sampleRate = file.Properties.AudioSampleRate;
             if (sampleRate > 0)
             {
@@ -288,15 +288,23 @@ public sealed class AudioConverter : IAudioConverter
         if (ssrcPath is not null)
         {
             var preResamplePath = Path.Combine(tempDirectory, "pre-resample.wav");
-            // SSRC 只接受整数 PCM；16-bit 目标在第一次量化（pre-resample）时就加 dither。
+            // SSRC 只接受整数 PCM；先以至少 24-bit 无 dither 的精度喂给 SSRC（避免在重采样前
+            // 就量化 + dither 一次、重采样后又再次量化，导致双重量化底噪），把目标位深与 TPDF dither
+            // 统一推迟到 SSRC 输出（或 WDL 回退）时一次性完成。
+            var preResampleBits = Math.Max(bitDepth, 24);
             var preResampleFrames = PcmWavWriter.Write(
                 source,
                 preResamplePath,
-                bitDepth,
+                preResampleBits,
                 cancellationToken,
-                enableDither);
+                enableDither: false);
 
-            var arguments = EncoderCommandLine.BuildSsrcArgs(preset, preResamplePath, resampledPath, bitDepth);
+            var arguments = EncoderCommandLine.BuildSsrcArgs(
+                preset,
+                preResamplePath,
+                resampledPath,
+                bitDepth,
+                enableDither);
             _logger.Debug($"Conversion resample: {EncoderCommandLine.FormatCommandLine(ssrcPath, arguments)}");
             var toolResult = await _runner.RunAsync(ssrcPath, arguments, cancellationToken).ConfigureAwait(false);
             var expectedFrames = (long)Math.Round(
@@ -378,7 +386,7 @@ public sealed class AudioConverter : IAudioConverter
     {
         try
         {
-            using var file = TagLib.File.Create(path);
+            using var file = TagLib.File.Create(path, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
             var bits = file.Properties.BitsPerSample;
             return bits is > 0 and <= 32 ? bits : 0;
         }

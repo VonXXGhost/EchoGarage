@@ -219,8 +219,7 @@ public sealed class BpmService : IBpmService
     {
         try
         {
-            var tag = _tagService.Read(path, includeCover: false);
-            return (tag.Bpm, tag.DurationMs);
+            return _tagService.ReadBpmOnly(path);
         }
         catch (Exception ex)
         {

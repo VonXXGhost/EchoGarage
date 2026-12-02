@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>
     <OutputType>Exe</OutputType>
+    <UseWPF>true</UseWPF>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
@@ -16,12 +17,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
     <Using Include="Xunit" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\EchoGarage.Core\EchoGarage.Core.csproj" />
     <ProjectReference Include="..\..\src\EchoGarage.Infrastructure\EchoGarage.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\EchoGarage.App\EchoGarage.App.csproj" />
   </ItemGroup>
 
 </Project>

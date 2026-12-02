@@ -1,3 +1,4 @@
+using EchoGarage.Core.Services;
 using EchoGarage.Infrastructure.Caching;
 using EchoGarage.Infrastructure.Configuration;
 using EchoGarage.Infrastructure.Logging;
@@ -48,6 +49,55 @@ public sealed class FileCoverCacheTrimTests : IDisposable
         cache.LimitMb = 16;
         Assert.Equal(0, await cache.TrimAsync());
         Assert.Equal(2, Directory.GetFiles(covers, "*.jpg").Length);
+    }
+
+    [Fact]
+    public async Task EnsureAsync_ConcurrentDistinctKeys_ExtractsAllCovers()
+    {
+        var covers = _workspace.Combine("data", "Cache", "Covers");
+        var cache = CreateCache(covers, limitMb: 64);
+        var coverBytes = TestAudio.CoverBytes();
+        var requests = Enumerable.Range(0, 8)
+            .Select(i =>
+            {
+                var dir = _workspace.CreateFolder(Path.Combine("albums", $"album-{i}"));
+                File.WriteAllBytes(Path.Combine(dir, "cover.jpg"), coverBytes);
+                var trackPath = TestAudio.CreateWav(Path.Combine(dir, "01.wav"));
+                var info = new FileInfo(trackPath);
+                var key = CoverKeyFactory.ForTrack(trackPath, $"Demo Album {i}", $"Demo Artist {i}");
+                return new CoverRequest(trackPath, key, info.LastWriteTimeUtc, info.Length);
+            })
+            .ToArray();
+
+        var results = await Task.WhenAll(requests.Select(r => cache.EnsureAsync(r)));
+
+        Assert.All(results, path =>
+        {
+            Assert.NotNull(path);
+            Assert.True(File.Exists(path));
+        });
+        Assert.Equal(8, results.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
+
+    [Fact]
+    public async Task EnsureAsync_HitOlderThanOneHour_RefreshesLruTimestamp()
+    {
+        var covers = _workspace.Combine("data", "Cache", "Covers");
+        var cache = CreateCache(covers, limitMb: 64);
+        var trackPath = TestAudio.CreateWav(_workspace.Combine("media", "lru.wav"));
+        var info = new FileInfo(trackPath);
+
+        var staleCover = WriteCover(covers, "album_stale", minutesAgo: 120);
+        var staleBefore = File.GetLastWriteTimeUtc(staleCover);
+        var staleHit = await cache.EnsureAsync(new CoverRequest(trackPath, "album_stale", info.LastWriteTimeUtc, info.Length));
+        Assert.Equal(staleCover, staleHit);
+        Assert.True(File.GetLastWriteTimeUtc(staleCover) > staleBefore.AddMinutes(30));
+
+        var freshCover = WriteCover(covers, "album_fresh", minutesAgo: 10);
+        var freshBefore = File.GetLastWriteTimeUtc(freshCover);
+        var freshHit = await cache.EnsureAsync(new CoverRequest(trackPath, "album_fresh", info.LastWriteTimeUtc, info.Length));
+        Assert.Equal(freshCover, freshHit);
+        Assert.Equal(freshBefore, File.GetLastWriteTimeUtc(freshCover));
     }
 
     private FileCoverCache CreateCache(string coversDirectory, int limitMb)

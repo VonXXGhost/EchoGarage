@@ -1,6 +1,9 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
 using System.Windows;
+using System.Windows.Input;
 using EchoGarage.App.ViewModels;
 using EchoGarage.Core.Models;
 
@@ -14,6 +17,7 @@ namespace EchoGarage.App.Views;
 public partial class ConversionProgressWindow : ThemedWindow
 {
     private readonly string _presetName;
+    private string? _outputDirectory;
     private bool _running;
     private bool _closeRequested;
     private bool _cancelRequested;
@@ -42,6 +46,48 @@ public partial class ConversionProgressWindow : ThemedWindow
     /// <summary>Raised when the user presses Cancel or closes the window during the batch.</summary>
     public event EventHandler? CancelRequested;
 
+    /// <summary>Raised when the user presses Retry Failed after a batch finishes with failures.</summary>
+    public event EventHandler? RetryFailedRequested;
+
+    public void SetCompletionActions(string? outputDirectory, bool hasFailedItems)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => SetCompletionActions(outputDirectory, hasFailedItems)));
+            return;
+        }
+
+        _outputDirectory = outputDirectory;
+        OpenOutputFolderButton.Visibility = !string.IsNullOrWhiteSpace(outputDirectory) && Directory.Exists(outputDirectory)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        RetryFailedButton.Visibility = hasFailedItems ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    public void BeginRetry(int retryCount)
+    {
+        _running = true;
+        _cancelRequested = false;
+        _closeRequested = false;
+
+        RetryFailedButton.Visibility = Visibility.Collapsed;
+        OpenOutputFolderButton.Visibility = Visibility.Collapsed;
+        CancelButton.Visibility = Visibility.Visible;
+        CancelButton.IsEnabled = true;
+        CancelButton.Content = "取消";
+        CloseButton.IsEnabled = false;
+        CloseButton.IsDefault = false;
+
+        Title = $"重试转换：{_presetName}";
+        TitleText.Text = $"正在重试失败项：{_presetName}";
+        SubtitleText.Text = $"共 {retryCount} 个文件";
+        Progress.Value = 0;
+        PercentText.Text = "0%";
+        CurrentItemText.Text = string.Empty;
+        StageText.Text = "准备重试…";
+        SummaryText.Text = string.Empty;
+    }
+
     /// <summary>更新当前文件在总任务中的进度；<paramref name="fraction"/> 为负时按 0 处理。</summary>
     public void Report(int index, int count, string fileName, ConversionStage stage, double fraction, string? detail)
     {
@@ -61,6 +107,36 @@ public partial class ConversionProgressWindow : ThemedWindow
         Progress.Value = overall * 100;
         PercentText.Text = $"{overall * 100:0}%";
         CurrentItemText.Text = $"正在转换第 {index + 1}/{count} 首：{fileName}";
+        StageText.Text = string.IsNullOrWhiteSpace(detail)
+            ? DescribeStage(stage)
+            : $"{DescribeStage(stage)} · {detail}";
+    }
+
+    /// <summary>并发批量转换的总进度汇报；可从任意线程调用。</summary>
+    public void ReportBatch(
+        int completed,
+        int total,
+        double overallFraction,
+        string activeLabel,
+        ConversionStage stage,
+        string? detail)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+                ReportBatch(completed, total, overallFraction, activeLabel, stage, detail)));
+            return;
+        }
+
+        if (!_running)
+        {
+            return;
+        }
+
+        var overall = double.IsFinite(overallFraction) ? Math.Clamp(overallFraction, 0, 1) : 0;
+        Progress.Value = overall * 100;
+        PercentText.Text = $"{overall * 100:0}%";
+        CurrentItemText.Text = $"正在并发转换（已完成 {completed}/{total}）：{activeLabel}";
         StageText.Text = string.IsNullOrWhiteSpace(detail)
             ? DescribeStage(stage)
             : $"{DescribeStage(stage)} · {detail}";
@@ -123,6 +199,50 @@ public partial class ConversionProgressWindow : ThemedWindow
 
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
+    private void OnRetryFailedClick(object sender, RoutedEventArgs e)
+    {
+        if (_running)
+        {
+            return;
+        }
+
+        RetryFailedRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnOpenOutputFolderClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(_outputDirectory) || !Directory.Exists(_outputDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_outputDirectory}\"")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            ThemedMessageWindow.Show(
+                this,
+                $"无法打开输出目录：{ex.Message}",
+                "打开输出目录",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            Close();
+        }
+    }
+
     private void OnClosing(object? sender, CancelEventArgs e)
     {
         if (!_running)
@@ -131,7 +251,7 @@ public partial class ConversionProgressWindow : ThemedWindow
         }
 
         if (!_closeRequested &&
-            MessageBox.Show(this,
+            ThemedMessageWindow.Show(this,
                 "转换正在进行，关闭窗口将取消剩余任务。是否继续？",
                 "取消转换",
                 MessageBoxButton.YesNo,

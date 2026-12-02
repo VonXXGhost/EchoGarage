@@ -16,8 +16,13 @@ public sealed class FileCoverCache : ICoverCache
     private static readonly string[] SupportedCoverExtensions =
         [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"];
 
+    private const int StripeCount = 32;
+    private const int StripeMask = StripeCount - 1;
+    private static readonly TimeSpan LruTouchInterval = TimeSpan.FromHours(1);
+
     private readonly IAppLogger _logger;
-    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly SemaphoreSlim[] _keyGates;
+    private readonly SemaphoreSlim _maintenanceGate = new(1, 1);
     private string _coversDirectory;
 
     /// <summary>裁剪后保留的比例：删到上限的 90%，避免每次启动都为几 MB 反复扫描。</summary>
@@ -27,6 +32,12 @@ public sealed class FileCoverCache : ICoverCache
     {
         _coversDirectory = coversDirectory;
         _logger = logger;
+        _keyGates = new SemaphoreSlim[StripeCount];
+        for (var i = 0; i < StripeCount; i++)
+        {
+            _keyGates[i] = new SemaphoreSlim(1, 1);
+        }
+
         Directory.CreateDirectory(_coversDirectory);
     }
 
@@ -76,6 +87,7 @@ public sealed class FileCoverCache : ICoverCache
             // modification stamp must not invalidate artwork extracted from a sibling file.
             if (isAlbumKey || cachedStamp == stamp)
             {
+                TouchIfStale(existing);
                 return existing;
             }
         }
@@ -86,13 +98,15 @@ public sealed class FileCoverCache : ICoverCache
             return null;
         }
 
-        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var gate = GetKeyGate(request.CoverKey);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             existing = Resolve(request.CoverKey);
             cachedStamp = await ReadTextIfExistsAsync(stampPath, cancellationToken).ConfigureAwait(false);
             if (existing is not null && (isAlbumKey || cachedStamp == stamp))
             {
+                TouchIfStale(existing);
                 return existing;
             }
 
@@ -144,7 +158,59 @@ public sealed class FileCoverCache : ICoverCache
         }
         finally
         {
-            _writeGate.Release();
+            gate.Release();
+        }
+    }
+
+    private SemaphoreSlim GetKeyGate(string coverKey) =>
+        _keyGates[StringComparer.OrdinalIgnoreCase.GetHashCode(coverKey) & StripeMask];
+
+    private async Task AcquireMaintenanceLocksAsync(CancellationToken cancellationToken)
+    {
+        await _maintenanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var acquired = 0;
+        try
+        {
+            for (; acquired < _keyGates.Length; acquired++)
+            {
+                await _keyGates[acquired].WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            for (var i = acquired - 1; i >= 0; i--)
+            {
+                _keyGates[i].Release();
+            }
+
+            _maintenanceGate.Release();
+            throw;
+        }
+    }
+
+    private void ReleaseMaintenanceLocks()
+    {
+        for (var i = _keyGates.Length - 1; i >= 0; i--)
+        {
+            _keyGates[i].Release();
+        }
+
+        _maintenanceGate.Release();
+    }
+
+    private void TouchIfStale(string path)
+    {
+        try
+        {
+            var now = DateTime.UtcNow;
+            if (File.GetLastWriteTimeUtc(path) < now - LruTouchInterval)
+            {
+                File.SetLastWriteTimeUtc(path, now);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.Debug($"刷新封面缓存时间戳失败 path={path} error={ex.Message}");
         }
     }
 
@@ -207,7 +273,7 @@ public sealed class FileCoverCache : ICoverCache
     /// </summary>
     public async Task<int> TrimAsync(CancellationToken cancellationToken = default)
     {
-        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await AcquireMaintenanceLocksAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var removed = await Task.Run(() => TrimToLimit(cancellationToken), cancellationToken).ConfigureAwait(false);
@@ -229,7 +295,7 @@ public sealed class FileCoverCache : ICoverCache
         }
         finally
         {
-            _writeGate.Release();
+            ReleaseMaintenanceLocks();
         }
     }
 
@@ -301,54 +367,70 @@ public sealed class FileCoverCache : ICoverCache
 
     public async Task ClearAsync(CancellationToken cancellationToken = default)
     {
-        await Task.Run(() =>
+        await AcquireMaintenanceLocksAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (!Directory.Exists(_coversDirectory))
+            await Task.Run(() =>
+            {
+                if (!Directory.Exists(_coversDirectory))
+                {
+                    return;
+                }
+
+                foreach (var file in Directory.EnumerateFiles(_coversDirectory))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        File.Delete(file);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warn($"Could not delete cached cover {file}: {ex.Message}");
+                    }
+                }
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseMaintenanceLocks();
+        }
+    }
+
+    public async Task RelocateAsync(string newRoot, CancellationToken cancellationToken = default)
+    {
+        await AcquireMaintenanceLocksAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(newRoot);
+            var oldRoot = _coversDirectory;
+            _coversDirectory = newRoot;
+
+            if (string.Equals(oldRoot, newRoot, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(oldRoot))
             {
                 return;
             }
 
-            foreach (var file in Directory.EnumerateFiles(_coversDirectory))
+            await Task.Run(() =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
+                foreach (var file in Directory.EnumerateFiles(oldRoot))
                 {
-                    File.Delete(file);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        File.Move(file, System.IO.Path.Combine(newRoot, System.IO.Path.GetFileName(file)), false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warn($"Could not move cached cover {file}: {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    _logger.Warn($"Could not delete cached cover {file}: {ex.Message}");
-                }
-            }
-        }, cancellationToken).ConfigureAwait(false);
-    }
-
-    public Task RelocateAsync(string newRoot, CancellationToken cancellationToken = default)
-    {
-        Directory.CreateDirectory(newRoot);
-        var oldRoot = _coversDirectory;
-        _coversDirectory = newRoot;
-
-        if (string.Equals(oldRoot, newRoot, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(oldRoot))
-        {
-            return Task.CompletedTask;
+            }, cancellationToken).ConfigureAwait(false);
         }
-
-        return Task.Run(() =>
+        finally
         {
-            foreach (var file in Directory.EnumerateFiles(oldRoot))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    File.Move(file, System.IO.Path.Combine(newRoot, System.IO.Path.GetFileName(file)), false);
-                }
-                catch (Exception ex)
-                {
-                    _logger.Warn($"Could not move cached cover {file}: {ex.Message}");
-                }
-            }
-        }, cancellationToken);
+            ReleaseMaintenanceLocks();
+        }
     }
 
     private (byte[]? Bytes, string? Mime) ExtractFromFile(string trackPath)

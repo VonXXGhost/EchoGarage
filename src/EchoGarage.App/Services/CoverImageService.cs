@@ -34,6 +34,7 @@ public sealed class CoverImageService : IDisposable
     private readonly CoverCacheBudget _budget = new(MemoryCacheByteLimit, MemoryCacheEntryLimit);
     private readonly object _lruGate = new();
     private readonly SemaphoreSlim _concurrency = new(3, 3);
+    private readonly CancellationTokenSource _disposeCts = new();
     private bool _disposed;
 
     /// <summary>内存缓存的当前条目数与估算占用（诊断 / 设置界面用）。</summary>
@@ -102,11 +103,13 @@ public sealed class CoverImageService : IDisposable
         // The lazy factory must start on the thread pool: its synchronous prefix runs the cover
         // cache's file probes and (on a miss) TagLib cover extraction. Awaiting the lazy from the
         // UI thread would otherwise run that IO on the dispatcher and stall the cover fade.
+        // 共享加载任务只绑定服务级 _disposeCts，避免首个调用者因滚动取消时连带取消正在播放面板或
+        // 其它可见行的加载；单个调用者通过 WaitAsync(cancellationToken) 独立取消自己的等待。
         var lazy = _inFlight.GetOrAdd(memoryKey,
             key => new Lazy<Task<BitmapSource?>>(
-                () => Task.Run(() => LoadThroughAsync(key, request, decodeWidth, cancellationToken)),
+                () => Task.Run(() => LoadThroughAsync(key, request, decodeWidth, _disposeCts.Token)),
                 LazyThreadSafetyMode.ExecutionAndPublication));
-        return await lazy.Value.ConfigureAwait(false);
+        return await lazy.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<BitmapSource?> LoadThroughAsync(
@@ -268,7 +271,22 @@ public sealed class CoverImageService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _disposed = true;
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore.
+        }
+
+        _disposeCts.Dispose();
         _concurrency.Dispose();
         ClearMemoryCache();
     }

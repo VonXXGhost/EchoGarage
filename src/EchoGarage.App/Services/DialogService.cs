@@ -150,11 +150,11 @@ public sealed class DialogService : IDialogService
     }
 
     public bool Confirm(string message, string title = "确认") =>
-        MessageBox.Show(_owner, message, title, MessageBoxButton.OKCancel, MessageBoxImage.Question) == MessageBoxResult.OK;
+        ThemedMessageWindow.Show(_owner, message, title, MessageBoxButton.OKCancel, MessageBoxImage.Question) == MessageBoxResult.OK;
 
     public void Info(string message, string title = "提示") =>
-        MessageBox.Show(_owner, message, title, MessageBoxButton.OK, MessageBoxImage.Information);
+        ThemedMessageWindow.Show(_owner, message, title, MessageBoxButton.OK, MessageBoxImage.Information);
 
     public void Error(string message, string title = "错误") =>
-        MessageBox.Show(_owner, message, title, MessageBoxButton.OK, MessageBoxImage.Error);
+        ThemedMessageWindow.Show(_owner, message, title, MessageBoxButton.OK, MessageBoxImage.Error);
 }

@@ -11,12 +11,23 @@ public sealed class LibraryScanner : ILibraryScanner
     private readonly ILibraryRepository _repository;
     private readonly ITagService _tagService;
     private readonly IAppLogger _logger;
+    private readonly Func<string, IEnumerable<string>>? _enumerateFiles;
 
     public LibraryScanner(ILibraryRepository repository, ITagService tagService, IAppLogger logger)
+        : this(repository, tagService, logger, null)
+    {
+    }
+
+    internal LibraryScanner(
+        ILibraryRepository repository,
+        ITagService tagService,
+        IAppLogger logger,
+        Func<string, IEnumerable<string>>? enumerateFiles)
     {
         _repository = repository;
         _tagService = tagService;
         _logger = logger;
+        _enumerateFiles = enumerateFiles;
     }
 
     public async Task<ScanResult> ScanFolderAsync(LibraryFolder folder, IProgress<ScanProgress>? progress = null,
@@ -37,6 +48,12 @@ public sealed class LibraryScanner : ILibraryScanner
             .ToDictionary(s => s.Path, StringComparer.OrdinalIgnoreCase);
 
         var files = EnumerateAudioFiles(folder.Path);
+        if (files is null)
+        {
+            stopwatch.Stop();
+            return new ScanResult(folder.Path, 0, 0, 0, 0, 0, stopwatch.Elapsed);
+        }
+
         var fileSet = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
         progress?.Report(new ScanProgress(folder.Path, 0, files.Count, null, "比对文件"));
 
@@ -145,22 +162,28 @@ public sealed class LibraryScanner : ILibraryScanner
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        if (list.Count == 0)
+        {
+            return [];
+        }
+
+        var existingMap = await _repository.GetTracksByPathsAsync(list, cancellationToken).ConfigureAwait(false);
         var results = new ConcurrentBag<Track>();
         var processed = 0;
         await Parallel.ForEachAsync(list, new ParallelOptions
         {
             MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8),
             CancellationToken = cancellationToken
-        }, async (path, _) =>
+        }, (path, _) =>
         {
             try
             {
                 if (!File.Exists(path))
                 {
-                    return;
+                    return ValueTask.CompletedTask;
                 }
 
-                var existing = await _repository.GetTrackByPathAsync(path, cancellationToken).ConfigureAwait(false);
+                existingMap.TryGetValue(path, out var existing);
                 var track = BuildTrack(path, inLibrary, null, existing);
                 if (track is not null)
                 {
@@ -173,7 +196,12 @@ public sealed class LibraryScanner : ILibraryScanner
             }
 
             var current = Interlocked.Increment(ref processed);
-            progress?.Report(new ScanProgress(string.Empty, current, list.Count, path, "读取标签"));
+            if (current % 25 == 0 || current == list.Count)
+            {
+                progress?.Report(new ScanProgress(string.Empty, current, list.Count, path, "读取标签"));
+            }
+
+            return ValueTask.CompletedTask;
         }).ConfigureAwait(false);
 
         if (!results.IsEmpty)
@@ -204,7 +232,7 @@ public sealed class LibraryScanner : ILibraryScanner
         AudioTagData? tags = null;
         try
         {
-            tags = _tagService.Read(path, includeCover: false);
+            tags = _tagService.ReadForIndex(path);
         }
         catch (Exception ex)
         {
@@ -274,7 +302,7 @@ public sealed class LibraryScanner : ILibraryScanner
         }
     }
 
-    private static List<string> EnumerateAudioFiles(string folderPath)
+    private List<string>? EnumerateAudioFiles(string folderPath)
     {
         var options = new EnumerationOptions
         {
@@ -286,14 +314,18 @@ public sealed class LibraryScanner : ILibraryScanner
 
         try
         {
-            return Directory.EnumerateFiles(folderPath, "*", options)
+            var entries = _enumerateFiles is not null
+                ? _enumerateFiles(folderPath)
+                : Directory.EnumerateFiles(folderPath, "*", options);
+            return entries
                 .Where(PathUtil.IsSupportedAudio)
                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            return [];
+            _logger.Warn($"Failed to enumerate library folder {folderPath}: {ex.Message}");
+            return null;
         }
     }
 }

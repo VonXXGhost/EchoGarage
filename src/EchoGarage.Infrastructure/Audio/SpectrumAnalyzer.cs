@@ -27,8 +27,11 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     private readonly SpectrumBallistics _ballistics = new();
 
     private float[] _fftInput = [];
-    private double[] _levels = [];
-    private double[] _peaks = [];
+    private double[] _levelsA = [];
+    private double[] _levelsB = [];
+    private double[] _peaksA = [];
+    private double[] _peaksB = [];
+    private bool _useBufferB;
     private double[] _silentBands = [];
     private SpectrumProcessor? _processor;
     private SpectrumOptions _options = SpectrumOptions.Default;
@@ -36,6 +39,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     /// <summary>累计写入的单声道样本数（音频线程递增，UI 线程只读）。</summary>
     private long _written;
 
+    private int _wakeRequested;
     private long _frames;
     private double _totalMs;
     private double _maxMs;
@@ -45,6 +49,8 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     private int _sampleRate;
     private int _channels = 2;
     private bool _disposed;
+
+    public event EventHandler? ActivityDetected;
 
     public SpectrumAnalyzer(IAppLogger logger)
     {
@@ -60,7 +66,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         Volatile.Read(ref _totalMs),
         Volatile.Read(ref _maxMs),
         _sampleRate,
-        _levels.Length);
+        _levelsA.Length);
 
     /// <summary>输出链建立时由播放器调用（不在音频回调线程上）。</summary>
     public void Configure(int sampleRate, int channels)
@@ -124,17 +130,38 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         }
 
         Volatile.Write(ref _written, position + frames);
+        if (Volatile.Read(ref _wakeRequested) != 0 &&
+            Interlocked.Exchange(ref _wakeRequested, 0) == 1)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static state => ((SpectrumAnalyzer)state!).RaiseActivityDetected(), this);
+        }
     }
 
     /// <summary>丢弃已缓冲的旧样本并复位弹道（跳转 / 停止 / 换曲）。可在 UI 或工作线程调用。</summary>
     public void Reset()
     {
         Volatile.Write(ref _written, 0);
-        _lastWritten = 0;
+        Volatile.Write(ref _lastWritten, 0);
         _staleSeconds = 0;
         lock (_gate)
         {
             _ballistics.Reset();
+        }
+    }
+
+    /// <summary>请求在有新样本写入时触发一次 <see cref="ActivityDetected"/> 唤醒通知。</summary>
+    public void RequestWakeNotification()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _wakeRequested, 1);
+        if (Volatile.Read(ref _written) != Volatile.Read(ref _lastWritten) &&
+            Interlocked.Exchange(ref _wakeRequested, 0) == 1)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static state => ((SpectrumAnalyzer)state!).RaiseActivityDetected(), this);
         }
     }
 
@@ -166,8 +193,6 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         var started = Stopwatch.GetTimestamp();
 
         var processor = EnsureProcessor();
-        var levels = _levels;
-        var peaks = _peaks;
         var written = Volatile.Read(ref _written);
         double[] measured;
 
@@ -178,7 +203,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         }
         else
         {
-            if (written == _lastWritten)
+            if (written == Volatile.Read(ref _lastWritten))
             {
                 _staleSeconds += dt;
             }
@@ -187,7 +212,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
                 _staleSeconds = 0;
             }
 
-            _lastWritten = written;
+            Volatile.Write(ref _lastWritten, written);
             if (_staleSeconds > StaleSeconds)
             {
                 measured = _silentBands;
@@ -206,12 +231,18 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
             }
         }
 
+        double[] levels;
+        double[] peaks;
         lock (_gate)
         {
+            var useB = _useBufferB;
+            _useBufferB = !useB;
+            levels = useB ? _levelsB : _levelsA;
+            peaks = useB ? _peaksB : _peaksA;
             _ballistics.Update(measured, dt, levels, peaks);
         }
 
-        var frame = new SpectrumFrame((double[])levels.Clone(), (double[])peaks.Clone(), ++_frameId, measured == _silentBands);
+        var frame = new SpectrumFrame(levels, peaks, ++_frameId, measured == _silentBands);
 
         var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         Interlocked.Increment(ref _frames);
@@ -227,7 +258,16 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     public void Dispose()
     {
         _disposed = true;
+        Volatile.Write(ref _wakeRequested, 0);
         Volatile.Write(ref _written, 0);
+    }
+
+    private void RaiseActivityDetected()
+    {
+        if (!_disposed)
+        {
+            ActivityDetected?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private SpectrumProcessor EnsureProcessor()
@@ -259,10 +299,12 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
 
     private void EnsureBuffersLocked(int bandCount)
     {
-        if (_levels.Length != bandCount)
+        if (_levelsA.Length != bandCount)
         {
-            _levels = new double[bandCount];
-            _peaks = new double[bandCount];
+            _levelsA = new double[bandCount];
+            _levelsB = new double[bandCount];
+            _peaksA = new double[bandCount];
+            _peaksB = new double[bandCount];
             _silentBands = new double[bandCount];
         }
 

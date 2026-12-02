@@ -59,7 +59,7 @@
                     <TextBlock Text="标签信息" Style="{StaticResource SectionLabel}" Margin="0"
                                VerticalAlignment="Center" />
                     <Button Grid.Column="1" x:Name="QuickNormalizeButton" Content="快捷规范化"
-                            Style="{StaticResource FlatButton}" Padding="10,4" FontSize="11.5"
+                            Style="{StaticResource SecondaryButton}" Padding="10,4" FontSize="11.5"
                             Click="OnQuickNormalizeClick"
                             ToolTip="按设置页配置的正则规则快速改写下方标签框里的文本；保存后才写入文件。" />
                 </Grid>
@@ -131,7 +131,8 @@
         <StackPanel Grid.Row="0" Grid.Column="1">
             <TextBlock Text="封面" Style="{StaticResource SectionLabel}" Margin="0,0,0,8" />
             <Border Width="220" Height="220" CornerRadius="6" Background="{DynamicResource CoverBoxBrush}" ClipToBounds="True"
-                    HorizontalAlignment="Left">
+                    HorizontalAlignment="Left" AllowDrop="True" DragOver="OnCoverDragOver" Drop="OnCoverDrop"
+                    ToolTip="点击“选择图片…”或直接拖入图片文件作为封面">
                 <Grid>
                     <Image x:Name="CoverImage" Stretch="Uniform" />
                     <TextBlock x:Name="CoverPlaceholder" Text="无封面" Foreground="{DynamicResource TextMutedBrush}"
@@ -140,13 +141,13 @@
             </Border>
             <TextBlock x:Name="CoverInfoText" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11"
                        Margin="0,8,0,0" TextWrapping="Wrap" />
-            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                <Button Content="选择图片…" Style="{StaticResource FlatButton}" Click="OnPickCover" />
-                <Button Content="快速匹配专辑封面" Style="{StaticResource FlatButton}" Click="OnQuickMatchCover"
+            <WrapPanel Orientation="Horizontal" Margin="0,8,0,0">
+                <Button Content="选择图片…" Style="{StaticResource SecondaryButton}" Padding="10,5" Margin="0,0,6,4" Click="OnPickCover" />
+                <Button Content="快速匹配专辑封面" Style="{StaticResource SecondaryButton}" Padding="10,5" Margin="0,0,6,4" Click="OnQuickMatchCover"
                         ToolTip="在歌曲所在目录查找图片：只有一个图片时直接使用，多个时优先 cover / folder 命名" />
-                <Button x:Name="RemoveCoverButton" Content="移除封面" Style="{StaticResource FlatButton}"
+                <Button x:Name="RemoveCoverButton" Content="移除封面" Style="{StaticResource DangerButton}" Padding="10,5" Margin="0,0,0,4"
                         Click="OnRemoveCover" />
-            </StackPanel>
+            </WrapPanel>
 
             <TextBlock Text="封面转换" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
             <CheckBox x:Name="ConvertCoverCheck" Content="保存时转换为 JPG" IsChecked="True"
@@ -172,7 +173,7 @@
 
         <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right"
                     Margin="0,16,0,0">
-            <Button Content="取消" Style="{StaticResource FlatButton}" Click="OnCancel" IsCancel="True" Margin="0,0,8,0" />
+            <Button Content="取消" Style="{StaticResource SecondaryButton}" Click="OnCancel" IsCancel="True" Margin="0,0,8,0" />
             <Button x:Name="SaveButton" Content="保存到文件" Style="{StaticResource AccentButton}" Click="OnOk" IsDefault="True" />
         </StackPanel>
 

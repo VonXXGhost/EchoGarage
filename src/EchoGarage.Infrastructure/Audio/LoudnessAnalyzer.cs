@@ -185,22 +185,13 @@ public sealed class LoudnessAnalyzer : ILoudnessAnalyzer
         sampleRate > 0 ? TimeSpan.FromSeconds(frames / (double)sampleRate) : TimeSpan.Zero;
 
     /// <summary>
-    /// 读取容器里的声道掩码：WAV 走 <see cref="WaveFileReader"/> 的原始 WaveFormat（EXTENSIBLE
-    /// 的 dwChannelMask 在 NAudio 中以 WaveFormatExtraData 暴露），其余格式交给解码器输出的格式。
+    /// 读取容器里的声道掩码：优先使用解码器打开时记录的容器原始声道掩码（如 WAV
+    /// EXTENSIBLE 的 dwChannelMask），其余情况回退到解码输出格式。
     /// </summary>
-    private static int? TryGetContainerChannelMask(DecodedAudio decoded)
-    {
-        if (decoded.Owner is WaveFileReader waveReader)
-        {
-            var mask = MediaDecoder.TryGetChannelMask(waveReader.WaveFormat);
-            if (mask is > 0)
-            {
-                return mask;
-            }
-        }
-
-        return MediaDecoder.TryGetChannelMask(decoded.Provider.WaveFormat);
-    }
+    private static int? TryGetContainerChannelMask(DecodedAudio decoded) =>
+        decoded.ContainerChannelMask is > 0
+            ? decoded.ContainerChannelMask
+            : MediaDecoder.TryGetChannelMask(decoded.Provider.WaveFormat);
 
     /// <summary>
     /// 解析每个声道的响度权重：有 WAVE_FORMAT_EXTENSIBLE 声道掩码时按掩码位顺序映射

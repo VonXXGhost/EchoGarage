@@ -138,10 +138,10 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
     public async Task<IReadOnlyList<Track>> GetTracksInDirectoryAsync(string directoryPath, CancellationToken cancellationToken = default)
     {
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        var prefix = NormalizeDirectory(directoryPath) + "\\%";
+        var prefix = PathUtil.EscapeLike(NormalizeDirectory(directoryPath) + "\\") + "%";
         var rows = await connection.QueryAsync<Track>(
             $"SELECT {TrackColumns} FROM tracks WHERE FolderId IS NOT NULL AND Path LIKE @prefix ESCAPE '\\';",
-            new { prefix = PathUtil.EscapeLike(prefix) });
+            new { prefix });
         return rows.ToList();
     }
 
@@ -162,6 +162,47 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
         return await connection.QuerySingleOrDefaultAsync<Track>(
             $"SELECT {TrackColumns} FROM tracks WHERE Path = @normalized;", new { normalized });
+    }
+
+    public async Task<IReadOnlyDictionary<string, Track>> GetTracksByPathsAsync(
+        IReadOnlyList<string> paths,
+        CancellationToken cancellationToken = default)
+    {
+        var result = new Dictionary<string, Track>(StringComparer.OrdinalIgnoreCase);
+        if (paths.Count == 0)
+        {
+            return result;
+        }
+
+        var normalizedPaths = new List<string>(paths.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in paths)
+        {
+            if (PathUtil.TryNormalize(path, out var normalized) && seen.Add(normalized))
+            {
+                normalizedPaths.Add(normalized);
+            }
+        }
+
+        if (normalizedPaths.Count == 0)
+        {
+            return result;
+        }
+
+        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
+        foreach (var batch in normalizedPaths.Chunk(500))
+        {
+            var rows = await connection.QueryAsync<Track>(new CommandDefinition(
+                $"SELECT {TrackColumns} FROM tracks WHERE Path IN @batch;",
+                new { batch },
+                cancellationToken: cancellationToken));
+            foreach (var row in rows)
+            {
+                result[row.Path] = row;
+            }
+        }
+
+        return result;
     }
 
     public async Task UpsertTrackAsync(Track track, CancellationToken cancellationToken = default)
@@ -205,8 +246,15 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
         }
 
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        await connection.ExecuteAsync(
-            "UPDATE tracks SET IsMissing = 1 WHERE Path IN @paths;", new { paths });
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        foreach (var batch in paths.Chunk(500))
+        {
+            await connection.ExecuteAsync(new CommandDefinition(
+                "UPDATE tracks SET IsMissing = 1 WHERE Path IN @batch;",
+                new { batch }, transaction, cancellationToken: cancellationToken));
+        }
+
+        await transaction.CommitAsync(cancellationToken);
     }
 
     public async Task UpdateTrackPathAsync(string oldPath, string newPath, long? folderId,
@@ -248,7 +296,8 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
     }
 
     public async Task MarkTracksMissingUnderFolderAsync(string folderPath, CancellationToken cancellationToken = default)
-    {        var prefix = PathUtil.EscapeLike(NormalizeDirectory(folderPath) + "\\%");
+    {
+        var prefix = PathUtil.EscapeLike(NormalizeDirectory(folderPath) + "\\") + "%";
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
         await connection.ExecuteAsync(
             "UPDATE tracks SET IsMissing = 1 WHERE IsInLibrary = 1 AND Path LIKE @prefix ESCAPE '\\';",
@@ -320,6 +369,23 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
         }
 
         return new TagSuggestionValues(byField);
+    }
+
+    public async Task<int> PurgeMissingTracksAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var removed = await connection.ExecuteAsync(new CommandDefinition(
+            "DELETE FROM tracks WHERE IsMissing = 1;",
+            transaction: transaction,
+            cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
+        if (removed > 0)
+        {
+            _logger.Info($"Purged {removed} missing track(s) from library cache.");
+        }
+
+        return removed;
     }
 
     private static string NormalizeDirectory(string path) =>

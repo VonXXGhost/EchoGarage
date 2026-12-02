@@ -12,12 +12,25 @@ public sealed class FileOperationService : IFileOperationService
 {
     private readonly IAppLogger _logger;
     private readonly IRecycleBin _recycleBin;
+    private readonly Func<string, string, bool> _isSameVolume;
 
     public FileOperationService(IAppLogger logger, IRecycleBin? recycleBin = null)
+        : this(logger, recycleBin, null)
+    {
+    }
+
+    internal FileOperationService(
+        IAppLogger logger,
+        IRecycleBin? recycleBin,
+        Func<string, string, bool>? isSameVolume)
     {
         _logger = logger;
         _recycleBin = recycleBin ?? new ShellRecycleBin(logger);
+        _isSameVolume = isSameVolume ?? DefaultIsSameVolume;
     }
+
+    private static bool DefaultIsSameVolume(string sourcePath, string targetPath) =>
+        string.Equals(Path.GetPathRoot(sourcePath), Path.GetPathRoot(targetPath), StringComparison.OrdinalIgnoreCase);
 
     public Task<FileOperationResult> CopyAsync(
         IReadOnlyList<string> sourceFiles,
@@ -122,7 +135,7 @@ public sealed class FileOperationService : IFileOperationService
         }
 
         var target = FileOperationPlanner.ResolveTargetPath(destinationDirectory, sourceFile, File.Exists);
-        if (string.Equals(Path.GetPathRoot(sourceFile), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase))
+        if (_isSameVolume(sourceFile, target))
         {
             File.Move(sourceFile, target);
         }
@@ -130,7 +143,26 @@ public sealed class FileOperationService : IFileOperationService
         {
             // 跨卷移动：File.Move 只允许同卷重命名，退化为复制 + 删除源文件。
             File.Copy(sourceFile, target, overwrite: false);
-            File.Delete(sourceFile);
+            try
+            {
+                File.Delete(sourceFile);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(target))
+                    {
+                        File.Delete(target);
+                    }
+                }
+                catch (Exception rollbackEx)
+                {
+                    _logger.Warn($"跨卷移动回滚删除目标文件失败 target={target} error={rollbackEx.Message}");
+                }
+
+                throw;
+            }
         }
 
         return FileOperationItem.Success(sourceFile, target);

@@ -187,18 +187,18 @@ public sealed class WebTagService : IWebTagService
             }
 
             var mediaType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
-            if (mediaType is not ("image/jpeg" or "image/png"))
+            if (mediaType is not ("image/jpeg" or "image/png" or "image/webp"))
             {
                 _logger.Warn($"封面下载失败：Content-Type 为 {mediaType ?? "(空)"}。");
-                throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG 图片。");
+                throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG/WebP 图片。");
             }
 
-            var mime = mediaType == "image/png" ? "image/png" : "image/jpeg";
+            var mime = mediaType;
             var bytes = await ReadCoverBytesAsync(response, cancellationToken).ConfigureAwait(false);
             if (!MatchesImageSignature(bytes, mime))
             {
                 _logger.Warn($"封面下载失败：文件头与 Content-Type（{mime}）不匹配。");
-                throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG 图片。");
+                throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG/WebP 图片。");
             }
 
             _logger.Info($"封面下载成功：{mime}，{bytes.Length} 字节。");
@@ -280,6 +280,9 @@ public sealed class WebTagService : IWebTagService
     {
         "image/jpeg" => bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
         "image/png" => bytes.Length >= 8 && bytes[..8].SequenceEqual(PngSignature),
+        "image/webp" => bytes.Length >= 12
+            && bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F'
+            && bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P',
         _ => false
     };
 

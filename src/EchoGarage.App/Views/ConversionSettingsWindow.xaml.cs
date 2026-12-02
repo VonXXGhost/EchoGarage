@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -82,8 +83,27 @@ public partial class ConversionSettingsWindow : ThemedWindow
         "跟随源", "44100 Hz", "48000 Hz", "88200 Hz", "96000 Hz", "176400 Hz", "192000 Hz"
     ];
 
+    private static readonly Track PreviewTrack = new()
+    {
+        Title = "Demo Track 01",
+        Artist = "Demo Artist",
+        Album = "Demo Album A",
+        AlbumArtist = "Demo Artist",
+        Composer = "Demo Composer",
+        Genre = "Pop",
+        Year = 2026,
+        TrackNumber = 1,
+        DiscNumber = 1,
+        Codec = "FLAC",
+        Path = @"C:\Music\Demo Track 01.flac"
+    };
+
     private readonly IDialogService _dialogs;
     private readonly List<ConversionPreset> _presets;
+    private readonly Dictionary<ConversionPreset, Dictionary<ConversionFormat, int>> _qualityByFormat = [];
+    private ConversionPreset? _loadedPreset;
+    private ConversionFormat _loadedFormat;
+    private string _savedSnapshot;
     private bool _loading;
 
     public ConversionSettingsWindow(
@@ -98,9 +118,28 @@ public partial class ConversionSettingsWindow : ThemedWindow
             _presets.Add(ConversionPresetFactory.CreateDefaultPreset());
         }
 
+        _savedSnapshot = SerializePresets(_presets);
         PopulateStaticOptions();
+        TemplateBox.TextChanged += (_, _) =>
+        {
+            if (!_loading)
+            {
+                UpdateTemplatePreview();
+            }
+        };
+        OutputFolderBox.TextChanged += (_, _) =>
+        {
+            if (!_loading)
+            {
+                UpdateTemplatePreview();
+            }
+        };
         PresetList.ItemsSource = _presets;
         PresetList.SelectedIndex = 0;
+        if (Current is not null && _loadedPreset is null)
+        {
+            LoadEditor(Current);
+        }
     }
 
     public ConversionSettingsResult? Result { get; private set; }
@@ -125,6 +164,11 @@ public partial class ConversionSettingsWindow : ThemedWindow
             return;
         }
 
+        if (_loadedPreset is not null && _presets.Contains(_loadedPreset) && !ReferenceEquals(_loadedPreset, Current))
+        {
+            CommitEditor(_loadedPreset);
+        }
+
         LoadEditor(Current);
     }
 
@@ -132,6 +176,7 @@ public partial class ConversionSettingsWindow : ThemedWindow
     {
         if (preset is null)
         {
+            _loadedPreset = null;
             return;
         }
 
@@ -143,6 +188,10 @@ public partial class ConversionSettingsWindow : ThemedWindow
         _loading = true;
         try
         {
+            _loadedPreset = preset;
+            _loadedFormat = preset.Format;
+            GetOrCreateFormatQualityMap(preset)[preset.Format] = preset.Quality;
+
             NameBox.Text = preset.Name;
             FormatBox.SelectedIndex = Array.IndexOf(Formats, preset.Format);
             RateModeBox.SelectedIndex = Array.IndexOf(RateModes, preset.RateMode);
@@ -163,6 +212,7 @@ public partial class ConversionSettingsWindow : ThemedWindow
             UpdateFormatUi();
             UpdateOutputModeUi();
             UpdateResampleUi();
+            UpdateTemplatePreview();
         }
         finally
         {
@@ -170,9 +220,9 @@ public partial class ConversionSettingsWindow : ThemedWindow
         }
     }
 
-    private void CommitEditor()
+    private void CommitEditor(ConversionPreset? target = null)
     {
-        var preset = Current;
+        var preset = target ?? _loadedPreset ?? Current;
         if (preset is null)
         {
             return;
@@ -189,7 +239,10 @@ public partial class ConversionSettingsWindow : ThemedWindow
             preset.RateMode = RateModes[RateModeBox.SelectedIndex];
         }
 
-        preset.Quality = ParseQualityValue(QualityBox.Text.Trim(), preset.Format, preset.Quality);
+        var fallbackQuality = GetFormatQualityOrDefault(preset, preset.Format);
+        preset.Quality = ParseQualityValue(QualityBox.Text.Trim(), preset.Format, fallbackQuality);
+        GetOrCreateFormatQualityMap(preset)[preset.Format] = preset.Quality;
+
         preset.BitrateKbps = int.TryParse(BitrateBox.Text.Trim(), out var bitrate) ? bitrate : preset.BitrateKbps;
         if (BitDepthBox.SelectedIndex >= 0)
         {
@@ -254,6 +307,24 @@ public partial class ConversionSettingsWindow : ThemedWindow
         SetVisible(customFolder, OutputFolderLabel, OutputFolderBox, BrowseOutputFolderButton);
     }
 
+    private void UpdateTemplatePreview()
+    {
+        var format = FormatBox.SelectedIndex >= 0 ? Formats[FormatBox.SelectedIndex] : ConversionFormat.Flac;
+        var outputMode = OutputModeBox.SelectedIndex >= 0 ? OutputModes[OutputModeBox.SelectedIndex] : ConversionOutputMode.SourceFolder;
+        var previewPreset = new ConversionPreset
+        {
+            Format = format,
+            OutputMode = outputMode,
+            OutputFolder = OutputFolderBox.Text.Trim(),
+            FileNameTemplate = TemplateBox.Text.Trim()
+        };
+
+        var previewPath = ConversionNaming.TryResolveOutputPath(previewPreset, PreviewTrack)
+            ?? ConversionNaming.BuildRelativePath(previewPreset, PreviewTrack);
+        TemplatePreviewText.Text = $"示例输出：{previewPath}";
+        TemplatePreviewText.ToolTip = previewPath;
+    }
+
     private void UpdateResampleUi()
     {
         var enabled = ResampleCheck.IsChecked == true;
@@ -301,12 +372,66 @@ public partial class ConversionSettingsWindow : ThemedWindow
             return;
         }
 
-        UpdateFormatUi();
-        if (FormatBox.SelectedIndex >= 0 && Current is { } preset)
+        if (FormatBox.SelectedIndex >= 0 && (_loadedPreset ?? Current) is { } preset)
         {
-            QualityBox.Text = FormatQualityValue(preset.Quality, Formats[FormatBox.SelectedIndex]);
+            var oldQuality = ParseQualityValue(
+                QualityBox.Text.Trim(),
+                _loadedFormat,
+                GetFormatQualityOrDefault(preset, _loadedFormat));
+            GetOrCreateFormatQualityMap(preset)[_loadedFormat] = oldQuality;
+
+            var newFormat = Formats[FormatBox.SelectedIndex];
+            var newQuality = GetFormatQualityOrDefault(preset, newFormat);
+            _loadedFormat = newFormat;
+            UpdateFormatUi();
+            QualityBox.Text = FormatQualityValue(newQuality, newFormat);
         }
+        else
+        {
+            UpdateFormatUi();
+        }
+
+        UpdateTemplatePreview();
     }
+
+    private void OnRateModeSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+
+        UpdateFormatUi();
+    }
+
+    private Dictionary<ConversionFormat, int> GetOrCreateFormatQualityMap(ConversionPreset preset)
+    {
+        if (!_qualityByFormat.TryGetValue(preset, out var map))
+        {
+            map = [];
+            _qualityByFormat[preset] = map;
+        }
+
+        return map;
+    }
+
+    private int GetFormatQualityOrDefault(ConversionPreset preset, ConversionFormat format)
+    {
+        if (_qualityByFormat.TryGetValue(preset, out var map) && map.TryGetValue(format, out var cached))
+        {
+            return cached;
+        }
+
+        return DefaultQualityForFormat(format);
+    }
+
+    private static int DefaultQualityForFormat(ConversionFormat format) => format switch
+    {
+        ConversionFormat.Aac => 100,
+        ConversionFormat.Mp3 => 2,
+        ConversionFormat.Flac => 5,
+        _ => 0
+    };
 
     private void OnOutputModeChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -316,6 +441,7 @@ public partial class ConversionSettingsWindow : ThemedWindow
         }
 
         UpdateOutputModeUi();
+        UpdateTemplatePreview();
     }
 
     private void OnResampleChanged(object sender, RoutedEventArgs e)
@@ -356,7 +482,9 @@ public partial class ConversionSettingsWindow : ThemedWindow
         }
 
         var index = Math.Max(0, PresetList.SelectedIndex);
+        _qualityByFormat.Remove(_presets[index]);
         _presets.RemoveAt(index);
+        _loadedPreset = null;
         RefreshList(Math.Min(index, _presets.Count - 1));
     }
 
@@ -498,15 +626,26 @@ public partial class ConversionSettingsWindow : ThemedWindow
         var presets = ConversionPresetFactory.NormalizeAll(_presets, null, null);
         _presets.Clear();
         _presets.AddRange(presets);
+        _qualityByFormat.Clear();
+        _loadedPreset = null;
+        _savedSnapshot = SerializePresets(_presets);
         RefreshList(Math.Clamp(selectedIndex, 0, _presets.Count - 1));
         Result = new ConversionSettingsResult(presets);
         SetStatus("已保存。", error: false);
     }
 
-    private void OnCloseClick(object sender, RoutedEventArgs e) => DialogResult = Result is not null;
+    private void OnCloseClick(object sender, RoutedEventArgs e) =>
+        CloseWithUnsavedCheck();
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        if (HasUnsavedChanges() &&
+            !_dialogs.Confirm("有尚未保存的更改，确定放弃并关闭吗？", "转换器设置"))
+        {
+            e.Cancel = true;
+            return;
+        }
+
         // Saving applies changes in place; closing afterwards should keep them.
         if (DialogResult is null && Result is not null)
         {
@@ -524,7 +663,28 @@ public partial class ConversionSettingsWindow : ThemedWindow
                 return;
             }
 
-            DialogResult = Result is not null;
+            CloseWithUnsavedCheck();
         }
     }
+
+    private void CloseWithUnsavedCheck()
+    {
+        try
+        {
+            DialogResult = Result is not null;
+        }
+        catch (InvalidOperationException)
+        {
+            Close();
+        }
+    }
+
+    private bool HasUnsavedChanges()
+    {
+        CommitEditor();
+        return !string.Equals(SerializePresets(_presets), _savedSnapshot, StringComparison.Ordinal);
+    }
+
+    private static string SerializePresets(IReadOnlyList<ConversionPreset> presets) =>
+        JsonSerializer.Serialize(presets, JsonDefaults.Options);
 }

@@ -19,24 +19,51 @@ public sealed class SharedAudioFileReader : ISampleProvider, IDisposable
     public SharedAudioFileReader(string path)
     {
         _stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        var extension = Path.GetExtension(path).ToLowerInvariant();
-        _reader = extension switch
+        WaveStream? reader = null;
+        try
         {
-            ".wav" => new WaveFileReader(_stream),
-            ".aiff" or ".aif" => new AiffFileReader(_stream),
-            _ => new StreamMediaFoundationReader(_stream, new MediaFoundationReader.MediaFoundationReaderSettings
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            reader = extension switch
             {
-                RequestFloatOutput = false,
-                RepositionInRead = true,
-            }),
-        };
-        DecoderName = extension switch
+                ".wav" => new WaveFileReader(_stream),
+                ".aiff" or ".aif" => new AiffFileReader(_stream),
+                _ => new StreamMediaFoundationReader(_stream, new MediaFoundationReader.MediaFoundationReaderSettings
+                {
+                    RequestFloatOutput = false,
+                    RepositionInRead = true,
+                }),
+            };
+            DecoderName = extension switch
+            {
+                ".wav" => "WAV 原生解码（WaveFileReader）",
+                ".aiff" or ".aif" => "AIFF 原生解码（AiffFileReader）",
+                _ => "Media Foundation 解码器"
+            };
+            _channel = new SampleChannel(reader, true);
+            _reader = reader;
+        }
+        catch
         {
-            ".wav" => "WAV 原生解码（WaveFileReader）",
-            ".aiff" or ".aif" => "AIFF 原生解码（AiffFileReader）",
-            _ => "Media Foundation 解码器"
-        };
-        _channel = new SampleChannel(_reader, true);
+            try
+            {
+                reader?.Dispose();
+            }
+            catch
+            {
+                // Ignore dispose errors during failed construction.
+            }
+
+            try
+            {
+                _stream.Dispose();
+            }
+            catch
+            {
+                // Ignore dispose errors during failed construction.
+            }
+
+            throw;
+        }
     }
 
     /// <summary>解码器名字（用于「音频信息」窗口展示）。</summary>

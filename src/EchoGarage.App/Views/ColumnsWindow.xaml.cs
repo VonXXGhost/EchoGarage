@@ -187,7 +187,7 @@ public partial class ColumnsWindow : ThemedWindow
         if (existing is not null)
         {
             // 同名预设先确认是否覆盖；取消则保持现有预设不变。
-            var result = MessageBox.Show(this, $"已存在名为“{dialog.Value}”的显示预设，是否覆盖？",
+            var result = ThemedMessageWindow.Show(this, $"已存在名为“{dialog.Value}”的显示预设，是否覆盖？",
                 "覆盖显示预设", MessageBoxButton.OKCancel, MessageBoxImage.Question);
             if (result != MessageBoxResult.OK)
             {
@@ -209,7 +209,7 @@ public partial class ColumnsWindow : ThemedWindow
         }
         else if (PresetList.SelectedItem is ColumnPreset builtIn)
         {
-            MessageBox.Show(this, $"内置预设“{builtIn.Name}”不能删除。", "EchoGarage", MessageBoxButton.OK,
+            ThemedMessageWindow.Show(this, $"内置预设“{builtIn.Name}”不能删除。", "EchoGarage", MessageBoxButton.OK,
                 MessageBoxImage.Information);
         }
     }
@@ -276,7 +276,7 @@ public partial class ColumnsWindow : ThemedWindow
     {
         if (_rows.All(r => !r.IsVisible))
         {
-            MessageBox.Show(this, "至少保留一列可见。", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Information);
+            ThemedMessageWindow.Show(this, "至少保留一列可见。", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 

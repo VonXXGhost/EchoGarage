@@ -9,7 +9,8 @@
                     Foreground="{DynamicResource TextPrimaryBrush}"
                     FontFamily="{StaticResource UiFont}"
                     FontSize="12"
-                    ShowInTaskbar="False">
+                    ShowInTaskbar="False"
+                    PreviewKeyDown="OnWindowPreviewKeyDown">
     <Grid Margin="20,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -36,6 +37,12 @@
                   HeadersVisibility="Column"
                   VirtualizingPanel.VirtualizationMode="Recycling"
                   EnableRowVirtualization="True">
+            <DataGrid.ContextMenu>
+                <ContextMenu>
+                    <MenuItem Header="复制选中行" Click="OnCopySelectedRowsClick" />
+                    <MenuItem Header="响度调整…" Click="OnAdjustSelectedRowClick" />
+                </ContextMenu>
+            </DataGrid.ContextMenu>
             <DataGrid.Columns>
                 <DataGridTextColumn Header="文件名" Width="*" MinWidth="150" Binding="{Binding FileName}">
                     <DataGridTextColumn.ElementStyle>
@@ -187,22 +194,30 @@
                 <StackPanel Grid.Column="1" Orientation="Horizontal">
                     <Button x:Name="RescanButton"
                             Content="重新计算"
-                            Style="{StaticResource FlatButton}"
+                            Style="{StaticResource SecondaryButton}"
                             MinWidth="88"
                             IsEnabled="False"
                             Click="OnRescanClick" />
                     <Button x:Name="CancelButton"
                             Content="取消"
-                            Style="{StaticResource FlatButton}"
+                            Style="{StaticResource SecondaryButton}"
                             MinWidth="72"
                             Margin="8,0,0,0"
                             IsEnabled="False"
                             Click="OnCancelClick" />
+                    <Button x:Name="ExportCsvButton"
+                            Content="导出 CSV…"
+                            Style="{StaticResource SecondaryButton}"
+                            MinWidth="84"
+                            Margin="8,0,0,0"
+                            IsEnabled="False"
+                            Click="OnExportCsvClick" />
                     <Button x:Name="CloseButton"
                             Content="关闭"
-                            Style="{StaticResource FlatButton}"
+                            Style="{StaticResource SecondaryButton}"
                             MinWidth="72"
                             Margin="8,0,0,0"
+                            IsCancel="True"
                             Click="OnCloseClick" />
                 </StackPanel>
             </Grid>

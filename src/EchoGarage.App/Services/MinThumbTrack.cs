@@ -57,9 +57,10 @@ public sealed class MinThumbTrack : Track
             return result;
         }
 
-        // What Track reserved for the thumb; the thumb needs the minimum when this is smaller.
+        // What Track reserved for the thumb; the thumb needs the minimum when this is smaller,
+        // clamped to trackLength so extremely short tracks never yield negative top offsets.
         var computed = trackLength * viewport / (range + viewport);
-        var actual = Math.Max(computed, MinThumbLength);
+        var actual = Math.Min(Math.Max(computed, MinThumbLength), trackLength);
         if (actual <= computed + 0.5d)
         {
             return result;

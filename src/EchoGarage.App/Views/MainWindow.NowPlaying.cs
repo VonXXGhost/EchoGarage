@@ -29,9 +29,14 @@ public partial class MainWindow
     /// <summary>已打开的封面浏览窗口（非模态、由主窗口拥有）；同一时间只保留一个实例。</summary>
     private CoverViewerWindow? _coverViewer;
 
+    /// <summary>已打开的音频信息窗口（非模态、由主窗口拥有）；同一时间只保留一个实例。</summary>
+    private AudioInfoWindow? _audioInfoWindow;
+
     /// <summary>BPM 内联修正浮层内的 Tap 轻点测速计算器（ADR-034）。</summary>
     private readonly TapTempoCalculator _tapTempo = new();
     private bool _savingBpmEdit;
+    private readonly List<(Border Host, double StartSeconds, double EndSeconds)> _bpmSegmentRowHosts = [];
+    private bool _bpmPopupVmSubscribed;
 
     /// <summary>
     /// Schedules centering of the currently playing row. Deferred to the next dispatcher
@@ -548,6 +553,7 @@ public partial class MainWindow
     private void PopulateBpmPopup(EchoGarage.Core.Models.Track track, BpmDisplayState state)
     {
         _tapTempo.Reset();
+        SubscribeBpmPopupPositionUpdates();
         var dp = _vm.Settings.Bpm.DecimalPlaces;
         BpmEditBox.Text = BpmFormatter.FormatInput(state.EffectiveBpm, dp);
         BpmPopupSourceText.Text = BuildBpmPopupSourceSummary(state, dp);
@@ -862,7 +868,53 @@ public partial class MainWindow
 
     private void OnBpmPopupClosed(object? sender, EventArgs e)
     {
+        UnsubscribeBpmPopupPositionUpdates();
+        _bpmSegmentRowHosts.Clear();
         _tapTempo.Reset();
+    }
+
+    private void SubscribeBpmPopupPositionUpdates()
+    {
+        if (_bpmPopupVmSubscribed)
+        {
+            return;
+        }
+
+        _vm.PropertyChanged += OnBpmPopupViewModelPropertyChanged;
+        _bpmPopupVmSubscribed = true;
+    }
+
+    private void UnsubscribeBpmPopupPositionUpdates()
+    {
+        if (!_bpmPopupVmSubscribed)
+        {
+            return;
+        }
+
+        _vm.PropertyChanged -= OnBpmPopupViewModelPropertyChanged;
+        _bpmPopupVmSubscribed = false;
+    }
+
+    private void OnBpmPopupViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(MainViewModel.PositionSeconds) || !NowPlayingBpmPopup.IsOpen)
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (NowPlayingBpmPopup.IsOpen)
+                {
+                    UpdateBpmSegmentRowHighlight(_vm.PositionSeconds);
+                }
+            });
+            return;
+        }
+
+        UpdateBpmSegmentRowHighlight(_vm.PositionSeconds);
     }
 
     private async void OnBpmSaveClick(object sender, RoutedEventArgs e)
@@ -962,6 +1014,7 @@ public partial class MainWindow
         BpmSegmentsBarGrid.Children.Clear();
         BpmSegmentsBarGrid.ColumnDefinitions.Clear();
         BpmSegmentsListPanel.Children.Clear();
+        _bpmSegmentRowHosts.Clear();
 
         if (state.TooManyTempoChanges)
         {
@@ -1036,7 +1089,7 @@ public partial class MainWindow
             BpmSegmentsVisualPanel.Visibility = Visibility.Collapsed;
             BpmSegmentsNoticeText.Text = state.DetectedSegmentCount == 1
                 ? "检测到该曲目速度连续变化（未切分出独立的速度段落），当前仅保留整体参考速度。"
-                : "检测到该曲目存在变速，重新点击右上角「♩ BPM 测量」即可生成各段落速度分布。";
+                : "检测到该曲目存在变速，重新点击右上角「BPM 测量」即可生成各段落速度分布。";
             BpmSegmentsNoticeText.Visibility = Visibility.Visible;
             return;
         }
@@ -1207,7 +1260,8 @@ public partial class MainWindow
             var fillBrush = ResolveThemeBrush(BpmSegmentThemeBrushKeys[paletteIndices[i]]);
             var segDuration = Math.Max(0.0, seg.EndSeconds - seg.StartSeconds);
             var pct = (int)Math.Round(Math.Clamp(segDuration / totalDuration, 0.0, 1.0) * 100);
-            var isCurrent = playPosition >= seg.StartSeconds && playPosition < seg.EndSeconds;
+            var isCurrent = IsPositionInSegment(
+                playPosition, seg.StartSeconds, seg.EndSeconds, i == segments.Count - 1);
 
             var rowGrid = new Grid();
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1269,7 +1323,7 @@ public partial class MainWindow
                     Child = new TextBlock
                     {
                         Text = "渐变",
-                        FontSize = 9.5,
+                        FontSize = 10.5,
                         Foreground = secondaryTextBrush
                     }
                 });
@@ -1289,7 +1343,7 @@ public partial class MainWindow
                     Child = new TextBlock
                     {
                         Text = "主",
-                        FontSize = 9.5,
+                        FontSize = 10.5,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = accentBrush
                     }
@@ -1311,7 +1365,7 @@ public partial class MainWindow
                     Child = new TextBlock
                     {
                         Text = label,
-                        FontSize = 9.5,
+                        FontSize = 10.5,
                         Foreground = secondaryTextBrush
                     }
                 });
@@ -1333,7 +1387,7 @@ public partial class MainWindow
                         Child = new TextBlock
                         {
                             Text = relation,
-                            FontSize = 9.5,
+                            FontSize = 10.5,
                             Foreground = mutedTextBrush
                         }
                     });
@@ -1344,7 +1398,7 @@ public partial class MainWindow
             {
                 Text = $"{pct}%",
                 FontFamily = monoFont,
-                FontSize = 10,
+                FontSize = 10.5,
                 Foreground = mutedTextBrush,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(6, 0, 0, 0)
@@ -1357,12 +1411,24 @@ public partial class MainWindow
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            var seekIcon = new System.Windows.Shapes.Path
+            {
+                Width = 9,
+                Height = 9,
+                Data = Geometry.Parse("M2,1.5 L8,4.5 L2,7.5 Z"),
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            seekIcon.SetBinding(System.Windows.Shapes.Shape.FillProperty, new System.Windows.Data.Binding("Foreground")
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(
+                    System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(Button), 1)
+            });
             var seekBtn = new Button
             {
-                Content = "▶",
+                Content = seekIcon,
                 Style = flatButtonStyle,
-                Padding = new Thickness(5, 1, 5, 1),
-                FontSize = 10,
+                Padding = new Thickness(5, 3, 5, 3),
                 Foreground = secondaryTextBrush,
                 ToolTip = $"跳转到 {BpmFormatter.FormatTimestamp(seg.StartSeconds)} 试听该段",
                 Tag = seg.StartSeconds
@@ -1395,7 +1461,28 @@ public partial class MainWindow
                 Background = isCurrent ? activeRowBrush : Brushes.Transparent,
                 Child = rowGrid
             };
+            _bpmSegmentRowHosts.Add((rowHost, seg.StartSeconds, seg.EndSeconds));
             BpmSegmentsListPanel.Children.Add(rowHost);
+        }
+    }
+
+    private static bool IsPositionInSegment(double position, double start, double end, bool isLast) =>
+        position >= start && (isLast ? position <= end : position < end);
+
+    private void UpdateBpmSegmentRowHighlight(double positionSeconds)
+    {
+        if (_bpmSegmentRowHosts.Count == 0)
+        {
+            return;
+        }
+
+        var activeBrush = ResolveThemeBrush("RowSelectedBrush");
+        for (var i = 0; i < _bpmSegmentRowHosts.Count; i++)
+        {
+            var (host, start, end) = _bpmSegmentRowHosts[i];
+            var isCurrent = IsPositionInSegment(
+                positionSeconds, start, end, i == _bpmSegmentRowHosts.Count - 1);
+            host.Background = isCurrent ? activeBrush : Brushes.Transparent;
         }
     }
 
@@ -1404,6 +1491,7 @@ public partial class MainWindow
         if (sender is Button { Tag: double startSeconds })
         {
             _vm.SeekToBpmSegment(startSeconds);
+            UpdateBpmSegmentRowHighlight(startSeconds);
         }
     }
 
@@ -1538,11 +1626,31 @@ public partial class MainWindow
             _host.Player.Volume,
             _host.Player.Pipeline);
 
+        if (_audioInfoWindow is { IsLoaded: true })
+        {
+            _audioInfoWindow.Close();
+        }
+
         var window = new AudioInfoWindow(report, track.Title, BuildAudioInfoSubtitle(track))
         {
             Owner = this
         };
-        window.ShowDialog();
+        window.Closed += OnAudioInfoClosed;
+        _audioInfoWindow = window;
+        window.Show();
+    }
+
+    private void OnAudioInfoClosed(object? sender, EventArgs e)
+    {
+        if (sender is AudioInfoWindow window)
+        {
+            window.Closed -= OnAudioInfoClosed;
+        }
+
+        if (ReferenceEquals(_audioInfoWindow, sender))
+        {
+            _audioInfoWindow = null;
+        }
     }
 
     private static string BuildAudioInfoSubtitle(EchoGarage.Core.Models.Track track)

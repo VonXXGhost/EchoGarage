@@ -210,4 +210,23 @@ public sealed class SpectrumProcessorTests
 
         Assert.True(db.Max() > -20, $"较长的输入应使用最新一段（含 1 kHz 单音），实际最大 {db.Max():F1} dB");
     }
+
+    [Fact]
+    public void ComputeBandDb_LowFrequencyToneMapsToTrueBandAtSmallFftSize()
+    {
+        var options = CreateOptions(
+            fftSize: 1024,
+            bandCount: 40,
+            minFrequency: 40,
+            maxFrequency: 18000);
+        var processor = new SpectrumProcessor(options, SampleRate);
+
+        var db = processor.ComputeBandDb(CreateTone(200, 0.5, fftSize: 1024));
+        var expectedBand = FindBand(options, 200);
+        var loudest = Array.IndexOf(db, db.Max());
+
+        Assert.Equal(expectedBand, loudest);
+        Assert.True(db[expectedBand] > db[expectedBand - 1] + 1.0,
+            $"低频相邻段不应反超真实频段：{db[expectedBand - 1]:F1} vs {db[expectedBand]:F1} dB");
+    }
 }

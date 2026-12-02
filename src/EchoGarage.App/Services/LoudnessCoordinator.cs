@@ -4,6 +4,7 @@ using System.Windows;
 using EchoGarage.App.ViewModels;
 using EchoGarage.App.Views;
 using EchoGarage.Core.Models;
+using EchoGarage.Core.Services;
 
 namespace EchoGarage.App.Services;
 
@@ -47,6 +48,18 @@ public sealed class LoudnessCoordinator
 
             existing.Activate();
             existing.Focus();
+
+            if (!_scanRunning)
+            {
+                var newRows = BuildScanRows();
+                if (newRows.Count > 0 && HasDifferentTrackSet(_scanRows, newRows))
+                {
+                    _scanRows = newRows;
+                    existing.ReplaceRows(newRows);
+                    await RunScanAsync(existing, newRows, isRescan: false);
+                }
+            }
+
             return;
         }
 
@@ -62,6 +75,7 @@ public sealed class LoudnessCoordinator
         _scanRows = rows;
         window.CancelRequested += OnScanCancelRequested;
         window.RescanRequested += OnScanRescanRequested;
+        window.AdjustRequested += OnScanRowAdjustRequested;
         window.Closed += OnScanWindowClosed;
         window.Show();
         await RunScanAsync(window, rows, isRescan: false);
@@ -139,51 +153,83 @@ public sealed class LoudnessCoordinator
         SetStatusSafe($"正在计算响度：{rows.Count} 个文件…");
         _host.Logger.Info($"Loudness scan started: files={rows.Count}, rescan={isRescan}");
 
+        var fractions = new double[rows.Count];
+        var gate = new object();
+        var parallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+
         try
         {
-            for (var index = 0; index < rows.Count; index++)
+            var indexedRows = rows.Select((row, index) => (Row: row, Index: index));
+            await Parallel.ForEachAsync(indexedRows, new ParallelOptions
             {
-                if (cancellation.IsCancellationRequested)
-                {
-                    canceled = true;
-                    break;
-                }
+                MaxDegreeOfParallelism = parallelism,
+                CancellationToken = cancellation.Token
+            }, async (entry, token) =>
+            {
+                var (row, rowIndex) = entry;
+                _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.MarkAnalyzing(rowIndex + 1, rows.Count)));
 
-                var row = rows[index];
-                row.MarkAnalyzing(index + 1, rows.Count);
-                window.ReportFile(index, rows.Count, row.FileName, 0);
-
-                var rowIndex = index;
                 var progress = new Progress<LoudnessAnalysisProgress>(report =>
                 {
-                    var fraction = report.Fraction >= 0 ? report.Fraction : 0;
-                    window.ReportFile(rowIndex, rows.Count, row.FileName, fraction);
+                    var fraction = report.Fraction >= 0 ? Math.Clamp(report.Fraction, 0, 1) : 0;
+                    double overall;
+                    int done;
+                    lock (gate)
+                    {
+                        fractions[rowIndex] = fraction;
+                        overall = rows.Count > 0 ? fractions.Sum() / rows.Count : 0;
+                        done = finished;
+                    }
+
+                    window.ReportBatch(done, rows.Count, overall, row.FileName);
                 });
 
                 try
                 {
-                    var measurement = await _host.Loudness.AnalyzeAsync(row.Track.Path, progress, cancellation.Token);
-                    row.ApplyMeasurement(measurement);
-                    mediaElapsed += measurement.Duration > TimeSpan.Zero ? measurement.Duration : row.Track.Duration;
-                    success++;
-                    finished++;
+                    var measurement = await _host.Loudness.AnalyzeAsync(row.Track.Path, progress, token);
+                    _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.ApplyMeasurement(measurement)));
+                    double overall;
+                    int done;
+                    lock (gate)
+                    {
+                        mediaElapsed += measurement.Duration > TimeSpan.Zero ? measurement.Duration : row.Track.Duration;
+                        success++;
+                        finished++;
+                        fractions[rowIndex] = 1.0;
+                        done = finished;
+                        overall = rows.Count > 0 ? fractions.Sum() / rows.Count : 1.0;
+                    }
+
+                    window.ReportBatch(done, rows.Count, overall, row.FileName);
                 }
                 catch (OperationCanceledException)
                 {
-                    row.MarkCanceled();
-                    canceled = true;
-                    break;
+                    _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.MarkCanceled()));
+                    throw;
                 }
                 catch (Exception ex)
                 {
-                    row.MarkFailed(SummarizeError(ex));
-                    failed++;
-                    finished++;
-                    _host.Logger.Warn($"Loudness scan failed: file={row.Track.Path}, error={ex.Message}");
-                }
+                    var summarized = SummarizeError(ex);
+                    _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.MarkFailed(summarized)));
+                    double overall;
+                    int done;
+                    lock (gate)
+                    {
+                        failed++;
+                        finished++;
+                        fractions[rowIndex] = 1.0;
+                        done = finished;
+                        overall = rows.Count > 0 ? fractions.Sum() / rows.Count : 1.0;
+                    }
 
-                window.ReportFile(index, rows.Count, row.FileName, 1);
-            }
+                    _host.Logger.Warn($"Loudness scan failed: file={row.Track.Path}, error={ex.Message}");
+                    window.ReportBatch(done, rows.Count, overall, row.FileName);
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            canceled = true;
         }
         finally
         {
@@ -260,12 +306,15 @@ public sealed class LoudnessCoordinator
         }
     }
 
+    private void OnScanRowAdjustRequested(object? sender, Track track) => _ = AdjustSingleAsync(track);
+
     private void OnScanWindowClosed(object? sender, EventArgs e)
     {
         if (sender is LoudnessScanWindow window)
         {
             window.CancelRequested -= OnScanCancelRequested;
             window.RescanRequested -= OnScanRescanRequested;
+            window.AdjustRequested -= OnScanRowAdjustRequested;
             window.Closed -= OnScanWindowClosed;
         }
 
@@ -297,6 +346,31 @@ public sealed class LoudnessCoordinator
 
         return rows;
     }
+
+    private static bool HasDifferentTrackSet(
+        IReadOnlyList<LoudnessScanRowViewModel>? current,
+        IReadOnlyList<LoudnessScanRowViewModel> candidate)
+    {
+        if (current is null || current.Count != candidate.Count)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < current.Count; i++)
+        {
+            var left = NormalizeTrackPath(current[i].Track.Path);
+            var right = NormalizeTrackPath(candidate[i].Track.Path);
+            if (!string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizeTrackPath(string path)
+        => PathUtil.TryNormalize(path, out var normalized) ? normalized : path.Trim();
 
     private void SetStatusSafe(string message)
     {

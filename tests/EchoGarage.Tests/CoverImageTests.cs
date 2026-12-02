@@ -1,4 +1,9 @@
+using EchoGarage.App.Services;
+using EchoGarage.Core.Abstractions;
+using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
+using EchoGarage.Infrastructure.Configuration;
+using EchoGarage.Infrastructure.Logging;
 
 namespace EchoGarage.Tests;
 
@@ -139,5 +144,82 @@ public sealed class CoverImageTests
     {
         Assert.False(CoverConversionPolicy.IsAlreadyAtTargetEdge(
             sourceIsJpeg: true, sourceWidth: width, sourceHeight: height, targetMaxEdge: 1000));
+    }
+
+    [Fact]
+    public async Task CoverImageService_CancelingFirstCaller_DoesNotCancelSecondCoalescedCaller()
+    {
+        using var workspace = new TempWorkspace();
+        var paths = new AppPaths(workspace.Combine("state"));
+        paths.EnsureCreated();
+        var logger = new FileLogger(paths);
+
+        var coverFile = workspace.Combine("cover.png");
+        // Valid 1x1 PNG image bytes.
+        byte[] pngBytes =
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+            0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x60,
+            0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x87, 0xB8,
+            0x14, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+            0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+        ];
+        await File.WriteAllBytesAsync(coverFile, pngBytes);
+
+        var cache = new BlockingCoverCache(workspace.Root, coverFile);
+        using var service = new CoverImageService(cache, logger);
+
+        var request = new CoverRequest(
+            workspace.Combine("track.flac"),
+            "test-album-key",
+            DateTime.UtcNow,
+            1024);
+
+        using var cts1 = new CancellationTokenSource();
+        using var cts2 = new CancellationTokenSource();
+
+        var task1 = service.GetAsync(request, 64, cts1.Token);
+        await cache.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var task2 = service.GetAsync(request, 64, cts2.Token);
+        cts1.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task1);
+
+        cache.Release.TrySetResult(coverFile);
+        var bitmap = await task2;
+
+        Assert.NotNull(bitmap);
+        Assert.Equal(64, bitmap!.PixelWidth);
+        Assert.Equal(64, bitmap.PixelHeight);
+        Assert.Equal(1, cache.EnsureCalls);
+    }
+
+    private sealed class BlockingCoverCache(string directory, string coverFile) : ICoverCache
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<string?> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int EnsureCalls;
+
+        public string CoversDirectory { get; } = directory;
+
+        public string? Resolve(string? coverKey) => coverFile;
+
+        public async Task<string?> EnsureAsync(CoverRequest request, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref EnsureCalls);
+            Started.TrySetResult();
+            return await Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public void Invalidate(string? coverKey) { }
+
+        public Task ClearAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task RelocateAsync(string newRoot, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 }

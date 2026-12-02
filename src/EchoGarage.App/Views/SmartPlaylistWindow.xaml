@@ -35,7 +35,7 @@
                        Margin="0,0,10,0" />
             <RadioButton x:Name="AllRadio" Content="全部条件" IsChecked="True" GroupName="Match" VerticalAlignment="Center" />
             <RadioButton x:Name="AnyRadio" Content="任一条件" GroupName="Match" Margin="16,0,0,0" VerticalAlignment="Center" />
-            <Button Content="＋ 添加条件" Style="{StaticResource FlatButton}" Margin="24,0,0,0" Click="OnAddRule" />
+            <Button Content="＋ 添加条件" Style="{StaticResource SecondaryButton}" Margin="24,0,0,0" Click="OnAddRule" />
         </StackPanel>
 
         <Border Grid.Row="2" Background="{DynamicResource PanelBackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}"
@@ -92,7 +92,7 @@
                        VerticalAlignment="Center"
                        Margin="0,0,12,0" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="取消" Style="{StaticResource FlatButton}" Click="OnCancel" IsCancel="True" Margin="0,0,8,0" />
+                <Button Content="取消" Style="{StaticResource SecondaryButton}" Click="OnCancel" IsCancel="True" Margin="0,0,8,0" />
                 <Button Content="确定" Style="{StaticResource AccentButton}" Click="OnOk" IsDefault="True" />
             </StackPanel>
         </Grid>

@@ -17,6 +17,7 @@ public interface ILibraryRepository
     Task<IReadOnlyList<Track>> GetTracksInDirectoryAsync(string directoryPath, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<TrackState>> GetTrackStatesAsync(long? folderId = null, CancellationToken cancellationToken = default);
     Task<Track?> GetTrackByPathAsync(string path, CancellationToken cancellationToken = default);
+    Task<IReadOnlyDictionary<string, Track>> GetTracksByPathsAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default);
     Task UpsertTrackAsync(Track track, CancellationToken cancellationToken = default);
     Task UpsertTracksAsync(IReadOnlyList<Track> tracks, CancellationToken cancellationToken = default);
     Task MarkTrackMissingAsync(string path, CancellationToken cancellationToken = default);
@@ -40,6 +41,9 @@ public interface ILibraryRepository
     Task<TagSuggestionValues> GetTagSuggestionValuesAsync(
         int limitPerField = TagSuggestionValues.DefaultLimit,
         CancellationToken cancellationToken = default);
+
+    /// <summary>彻底删除所有已标记缺失（<c>IsMissing = 1</c>）的曲目缓存行，返回删除行数。</summary>
+    Task<int> PurgeMissingTracksAsync(CancellationToken cancellationToken = default);
 }
 
 public interface IPlaylistRepository
@@ -83,6 +87,11 @@ public interface IPlaylistRepository
     Task ClearPlaylistAsync(long playlistId, CancellationToken cancellationToken = default);
     Task<IReadOnlyDictionary<long, int>> GetPlaylistCountsAsync(IReadOnlyList<Playlist> playlists,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 清理普通播放列表中已不存在于磁盘的曲目条目，返回实际删除的行数。
+    /// </summary>
+    Task<int> RemoveMissingPlaylistItemsAsync(long playlistId, CancellationToken cancellationToken = default);
 }
 
 public interface ITagService
@@ -92,6 +101,12 @@ public interface ITagService
     /// scanning the library: loading embedded pictures for every file is the dominant scan cost.
     /// </summary>
     AudioTagData Read(string path, bool includeCover = true);
+    AudioTagData ReadForIndex(string path) => Read(path, includeCover: false);
+    (double? Bpm, long DurationMs) ReadBpmOnly(string path)
+    {
+        var data = Read(path, includeCover: false);
+        return (data.Bpm, data.DurationMs);
+    }
     void Write(string path, TagEditModel edit);
 }
 
@@ -161,6 +176,12 @@ public interface IAudioPlayer : IDisposable
     string? CurrentTrackPath { get; }
     double Volume { get; set; }
     string OutputDescription { get; }
+
+    /// <summary>
+    /// 临时输出回退提示（例如独占模式协商失败、临时回退到共享模式时非 null）；
+    /// 正常运行在请求的输出模式时为 null。
+    /// </summary>
+    string? OutputFallbackNotice { get; }
 
     /// <summary>
     /// 当前写进 WASAPI 的实际输出格式（采样率 / 位深 / 声道 / 共享或独占）。输出尚未建立时为 null；
@@ -298,11 +319,17 @@ public interface IAudioSampleSink
 /// </summary>
 public interface ISpectrumSource
 {
+    /// <summary>当休眠期间收到新音频样本时触发（后台线程），用于唤醒可视化渲染。</summary>
+    event EventHandler? ActivityDetected;
+
     /// <summary>应用新的可视化设置；下一帧生效。</summary>
     void Apply(VisualizationSettings settings);
 
     /// <summary>重置弹道与已缓冲样本（跳转 / 换曲）。</summary>
     void Reset();
+
+    /// <summary>请求在有新样本写入时触发一次 <see cref="ActivityDetected"/> 唤醒通知。</summary>
+    void RequestWakeNotification();
 
     /// <summary>
     /// 计算并返回一帧。<paramref name="dtSeconds"/> 是距上一帧的秒数，用于弹道推进。
@@ -324,4 +351,27 @@ public readonly record struct SpectrumStats(
 {
     /// <summary>平均每帧分析耗时（毫秒）；尚无数据时为 0。</summary>
     public double AverageMilliseconds => Frames > 0 ? TotalMilliseconds / Frames : 0.0;
+}
+
+/// <summary>来自系统媒体传输控制（Windows SMTC）的控制命令。</summary>
+public enum SystemMediaCommand
+{
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous
+}
+
+/// <summary>
+/// 系统媒体传输控制（Windows SMTC）集成抽象（ADR-016）：发布播放状态与曲目元数据，
+/// 并在用户点击系统媒体浮层 / 锁屏控制按钮时触发 <see cref="CommandReceived"/>。
+/// </summary>
+public interface ISystemMediaControls : IDisposable
+{
+    event EventHandler<SystemMediaCommand>? CommandReceived;
+    void AttachWindow(nint windowHandle);
+    void UpdatePlaybackState(AudioPlaybackState state, bool canPlay, bool canPause, bool canNext, bool canPrevious);
+    void UpdateMetadata(string? title, string? artist, string? album, string? thumbnailFilePath);
+    void ClearMetadata();
 }

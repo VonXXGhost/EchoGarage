@@ -26,4 +26,8 @@
     <Resource Include="Resources\echogarage.ico" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="EchoGarage.Tests" />
+  </ItemGroup>
+
 </Project>

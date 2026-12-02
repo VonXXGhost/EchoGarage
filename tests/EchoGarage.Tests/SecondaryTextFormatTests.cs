@@ -103,4 +103,23 @@ public sealed class SecondaryTextFormatTests
         Assert.Contains("{bitrate}", described);
         Assert.Contains("{sampleRate}", described);
     }
+
+    [Fact]
+    public void Format_Resolver_EvaluatesOnlyReferencedTokens()
+    {
+        var evaluated = new List<string>();
+        var result = SecondaryTextFormat.Format("{artist} - {genre}", key =>
+        {
+            evaluated.Add(key);
+            return key switch
+            {
+                "artist" => "Demo Artist",
+                "genre" => "Electronic",
+                _ => throw new InvalidOperationException($"Unexpected token evaluation: {key}")
+            };
+        });
+
+        Assert.Equal("Demo Artist - Electronic", result);
+        Assert.Equal(["artist", "genre"], evaluated);
+    }
 }

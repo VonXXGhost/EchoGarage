@@ -81,6 +81,7 @@ public sealed class AudioPlaybackStateChangedEventArgs : EventArgs
     public required AudioPlaybackState State { get; init; }
     public string? TrackPath { get; init; }
     public string? Error { get; init; }
+    public string? Notice { get; init; }
 }
 
 /// <summary>

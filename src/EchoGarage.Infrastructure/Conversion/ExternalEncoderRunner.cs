@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text;
 
 namespace EchoGarage.Infrastructure.Conversion;
 
@@ -16,6 +15,8 @@ internal sealed class ExternalEncoderRunner
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         var startInfo = new ProcessStartInfo
         {
             FileName = executablePath,
@@ -31,30 +32,16 @@ internal sealed class ExternalEncoderRunner
         }
 
         using var process = new Process { StartInfo = startInfo };
-        var standardOutput = new StringBuilder();
-        var standardError = new StringBuilder();
-        process.OutputDataReceived += (_, eventArgs) =>
-        {
-            if (eventArgs.Data is not null)
-            {
-                standardOutput.AppendLine(eventArgs.Data);
-            }
-        };
-        process.ErrorDataReceived += (_, eventArgs) =>
-        {
-            if (eventArgs.Data is not null)
-            {
-                standardError.AppendLine(eventArgs.Data);
-            }
-        };
-
         process.Start();
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
 
         try
         {
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            var outputs = await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+            return new ExternalToolResult(process.ExitCode, outputs[0], outputs[1]);
         }
         catch (OperationCanceledException)
         {
@@ -67,9 +54,25 @@ internal sealed class ExternalEncoderRunner
                 // Process already exited.
             }
 
+            await ObserveStreamTasksAsync(stdoutTask, stderrTask).ConfigureAwait(false);
             throw;
         }
+        catch
+        {
+            await ObserveStreamTasksAsync(stdoutTask, stderrTask).ConfigureAwait(false);
+            throw;
+        }
+    }
 
-        return new ExternalToolResult(process.ExitCode, standardOutput.ToString(), standardError.ToString());
+    private static async Task ObserveStreamTasksAsync(Task<string> stdoutTask, Task<string> stderrTask)
+    {
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Streams cancel or fault when the process is killed; observing prevents unobserved task exceptions.
+        }
     }
 }

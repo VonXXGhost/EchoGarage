@@ -87,9 +87,6 @@ public sealed class ConversionCoordinator
 
         CloseCompletedWindow();
 
-        _running = true;
-        using var cancellation = new CancellationTokenSource();
-
         var rows = new List<ConversionResultRowViewModel>(plan.Items.Count);
         var rowsByItem = new Dictionary<ConversionPlanItem, ConversionResultRowViewModel>();
         foreach (var planItem in plan.Items)
@@ -99,54 +96,144 @@ public sealed class ConversionCoordinator
             rowsByItem[planItem] = row;
         }
 
+        var initialBatch = items
+            .Select(item => (
+                Item: item,
+                Preset: presetsByPath.TryGetValue(item.Track.Path, out var resolvedPreset) ? resolvedPreset : preset,
+                Row: rowsByItem[item]))
+            .ToList();
+
         var window = new ConversionProgressWindow(preset.Name, rows) { Owner = _owner };
-        window.CancelRequested += (_, _) => cancellation.Cancel();
-        window.Closed += (_, _) =>
+        CancellationTokenSource? batchCts = null;
+        List<(ConversionPlanItem Item, ConversionPreset Preset, ConversionResultRowViewModel Row)> failedItems = [];
+        EventHandler? onCancelRequested = null;
+        EventHandler? onRetryFailedRequested = null;
+        EventHandler? onClosed = null;
+
+        onCancelRequested = (_, _) => batchCts?.Cancel();
+        onRetryFailedRequested = async (_, _) =>
         {
+            if (_running || failedItems.Count == 0)
+            {
+                return;
+            }
+
+            var retryBatch = failedItems.ToList();
+            foreach (var entry in retryBatch)
+            {
+                entry.Row.Running = false;
+                entry.Row.Failed = false;
+                entry.Row.Warning = false;
+                entry.Row.Muted = false;
+                entry.Row.Status = "等待中";
+            }
+
+            window.BeginRetry(retryBatch.Count);
+            try
+            {
+                failedItems = await RunConversionBatchAsync(
+                    window,
+                    preset,
+                    retryBatch,
+                    initialSkippedCount: 0,
+                    cts => batchCts = cts);
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Error("Conversion retry failed unexpectedly", ex);
+                _dialogs.Error($"重试失败项时出错：{ex.Message}", "转换失败");
+            }
+        };
+        onClosed = (_, _) =>
+        {
+            window.CancelRequested -= onCancelRequested;
+            window.RetryFailedRequested -= onRetryFailedRequested;
+            window.Closed -= onClosed;
+            batchCts?.Cancel();
             if (ReferenceEquals(_window, window))
             {
                 _window = null;
             }
         };
+
+        window.CancelRequested += onCancelRequested;
+        window.RetryFailedRequested += onRetryFailedRequested;
+        window.Closed += onClosed;
         _window = window;
         window.Show();
 
-        var results = new List<(ConversionPlanItem Item, ConversionResult Result)>(items.Count);
+        var initialSkippedCount = plan.Items.Count(item => item.Skipped);
+        failedItems = await RunConversionBatchAsync(
+            window,
+            preset,
+            initialBatch,
+            initialSkippedCount,
+            cts => batchCts = cts);
+    }
+
+    private async Task<List<(ConversionPlanItem Item, ConversionPreset Preset, ConversionResultRowViewModel Row)>> RunConversionBatchAsync(
+        ConversionProgressWindow window,
+        ConversionPreset preset,
+        IReadOnlyList<(ConversionPlanItem Item, ConversionPreset Preset, ConversionResultRowViewModel Row)> batch,
+        int initialSkippedCount,
+        Action<CancellationTokenSource?> setBatchCts)
+    {
+        _running = true;
+        var cancellation = new CancellationTokenSource();
+        setBatchCts(cancellation);
+
+        var results = new List<(ConversionPlanItem Item, ConversionPreset Preset, ConversionResultRowViewModel Row, ConversionResult Result)>(batch.Count);
+        var fractions = new double[batch.Count];
+        var completedCount = 0;
+        var progressGate = new object();
+        var parallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
         var cancelled = false;
         try
         {
-            for (var index = 0; index < items.Count; index++)
+            var indexedItems = batch.Select((entry, index) => (Entry: entry, Index: index));
+            await Parallel.ForEachAsync(indexedItems, new ParallelOptions
             {
-                if (cancellation.IsCancellationRequested)
-                {
-                    cancelled = true;
-                    break;
-                }
-
-                var item = items[index];
-                var currentIndex = index;
-                rowsByItem[item].MarkRunning();
+                MaxDegreeOfParallelism = parallelism,
+                CancellationToken = cancellation.Token
+            }, async (indexed, token) =>
+            {
+                var ((item, itemPreset, row), currentIndex) = indexed;
+                var fileName = Path.GetFileName(item.Track.Path);
+                _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.MarkRunning()));
 
                 var progress = new Progress<ConversionProgress>(report =>
-                    window.Report(currentIndex, items.Count, Path.GetFileName(item.Track.Path),
-                        report.Stage, report.Fraction, report.Detail));
+                {
+                    double overall;
+                    int done;
+                    lock (progressGate)
+                    {
+                        fractions[currentIndex] = report.Fraction >= 0 ? Math.Clamp(report.Fraction, 0, 1) : 0;
+                        overall = batch.Count > 0 ? fractions.Sum() / batch.Count : 0;
+                        done = completedCount;
+                    }
 
-                var itemPreset = presetsByPath.TryGetValue(item.Track.Path, out var resolvedPreset)
-                    ? resolvedPreset
-                    : preset;
+                    window.ReportBatch(done, batch.Count, overall, fileName, report.Stage, report.Detail);
+                });
+
                 var result = await _host.Converter.ConvertAsync(
                     new ConversionRequest(item.Track.Path, item.OutputPath, itemPreset, _host.Settings.Current.Encoders),
                     progress,
-                    cancellation.Token);
-                results.Add((item, result));
-                rowsByItem[item].ApplyResult(result);
+                    token);
 
-                if (cancellation.IsCancellationRequested)
+                double overallAfter;
+                int doneAfter;
+                lock (progressGate)
                 {
-                    cancelled = true;
-                    break;
+                    results.Add((item, itemPreset, row, result));
+                    fractions[currentIndex] = 1.0;
+                    completedCount++;
+                    doneAfter = completedCount;
+                    overallAfter = batch.Count > 0 ? fractions.Sum() / batch.Count : 1.0;
                 }
-            }
+
+                _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.ApplyResult(result)));
+                window.ReportBatch(doneAfter, batch.Count, overallAfter, fileName, ConversionStage.Done, null);
+            });
         }
         catch (OperationCanceledException)
         {
@@ -154,18 +241,35 @@ public sealed class ConversionCoordinator
         }
         finally
         {
+            setBatchCts(null);
+            cancelled = cancelled || cancellation.IsCancellationRequested;
+            cancellation.Dispose();
             if (cancelled)
             {
-                foreach (var pendingRow in rows.Where(pendingRow => pendingRow.IsPending))
+                foreach (var entry in batch)
                 {
-                    pendingRow.MarkCancelled();
+                    if (entry.Row.IsPending)
+                    {
+                        entry.Row.MarkCancelled();
+                    }
                 }
             }
 
             _running = false;
         }
 
-        ReportSummary(window, preset, results, plan, cancelled);
+        var summaryResults = results.Select(entry => (entry.Item, entry.Result)).ToList();
+        var failedItems = results
+            .Where(entry => !entry.Result.Success && !entry.Result.Skipped)
+            .Select(entry => (entry.Item, entry.Preset, entry.Row))
+            .ToList();
+        var outputDirectory = batch
+            .Select(entry => Path.GetDirectoryName(entry.Item.OutputPath))
+            .FirstOrDefault(dir => !string.IsNullOrWhiteSpace(dir));
+
+        ReportSummary(window, preset, summaryResults, initialSkippedCount, cancelled);
+        window.SetCompletionActions(outputDirectory, failedItems.Count > 0);
+        return failedItems;
     }
 
     /// <summary>
@@ -291,12 +395,12 @@ public sealed class ConversionCoordinator
         ConversionProgressWindow window,
         ConversionPreset preset,
         IReadOnlyList<(ConversionPlanItem Item, ConversionResult Result)> results,
-        ConversionPlan plan,
+        int initialSkippedCount,
         bool cancelled)
     {
         var succeeded = results.Count(entry => entry.Result.Success);
         var failed = results.Count(entry => !entry.Result.Success && !entry.Result.Skipped);
-        var skipped = plan.Items.Count(item => item.Skipped) + results.Count(entry => entry.Result.Skipped);
+        var skipped = initialSkippedCount + results.Count(entry => entry.Result.Skipped);
 
         // 只列出非零项：全成功时不再出现“失败 0 个 / 跳过 0 个”的噪音。
         var parts = new List<string>(3);

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using EchoGarage.App.Services;
 using EchoGarage.Core.Models;
@@ -36,6 +37,7 @@ public partial class LoudnessAdjustWindow : ThemedWindow
     private bool _suppressEvents = true;
     private bool _busy;
     private bool _succeeded;
+    private bool _hasOvershoot;
     private bool _closeRequested;
     private string? _analysisError;
     private string? _lastOutputPath;
@@ -94,6 +96,7 @@ public partial class LoudnessAdjustWindow : ThemedWindow
 
         _measurement = null;
         _plan = null;
+        _hasOvershoot = false;
         _analysisError = null;
         SuccessPanel.Visibility = Visibility.Collapsed;
         ResetMeasurementTexts();
@@ -273,6 +276,7 @@ public partial class LoudnessAdjustWindow : ThemedWindow
             $"measured={FormatLufs(measurement.IntegratedLufs)}, target={target:0.0} LUFS, gain={FormatGain(gainDb)}, " +
             $"lossyCeiling={_isLossyFormat}, downsampled={downsampled}");
 
+        _hasOvershoot = false;
         _conversionCts = new CancellationTokenSource();
         BeginBusy("转换", "取消转换", "正在准备转换…");
 
@@ -363,6 +367,8 @@ public partial class LoudnessAdjustWindow : ThemedWindow
 
             if (double.IsFinite(measurement.TruePeakDb) && measurement.TruePeakDb > -1.0)
             {
+                _hasOvershoot = true;
+                _succeeded = false;
                 OvershootText.Text =
                     $"编码过冲：输出真峰值 {measurement.TruePeakDb:0.0} dBTP 超过 -1.0 dBTP，建议降低目标响度后重新导出。";
                 OvershootText.Visibility = Visibility.Visible;
@@ -633,6 +639,45 @@ public partial class LoudnessAdjustWindow : ThemedWindow
         }
     }
 
+    private void OnTargetPresetClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy || _succeeded)
+        {
+            return;
+        }
+
+        if ((sender as Button)?.Tag is not string tag ||
+            !double.TryParse(tag, NumberStyles.Float, CultureInfo.InvariantCulture, out var presetLufs))
+        {
+            return;
+        }
+
+        if (_measurement is { IntegratedLufs: double integrated } && double.IsFinite(integrated))
+        {
+            var previous = _suppressEvents;
+            _suppressEvents = true;
+            try
+            {
+                if (presetLufs > integrated)
+                {
+                    RaiseRadio.IsChecked = true;
+                }
+                else
+                {
+                    LowerRadio.IsChecked = true;
+                }
+            }
+            finally
+            {
+                _suppressEvents = previous;
+            }
+        }
+
+        _targetEdited = true;
+        SetTargetText(presetLufs);
+        ValidateAndClampTarget(showHint: true);
+    }
+
     private void OnModeChanged(object sender, RoutedEventArgs e)
     {
         if (_suppressEvents)
@@ -744,6 +789,15 @@ public partial class LoudnessAdjustWindow : ThemedWindow
 
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            Close();
+        }
+    }
+
     private void OnRevealOutputClick(object sender, RoutedEventArgs e)
     {
         var path = _lastOutputPath;
@@ -831,11 +885,16 @@ public partial class LoudnessAdjustWindow : ThemedWindow
         TargetBox.IsEnabled = targetEditable;
         LowerRadio.IsEnabled = targetEditable;
         RaiseRadio.IsEnabled = targetEditable;
+        PresetNeg14Button.IsEnabled = PresetNeg16Button.IsEnabled = PresetNeg23Button.IsEnabled = targetEditable && hasMeasurement;
         FormatCombo.IsEnabled = editable;
         OutputPathBox.IsEnabled = editable;
         BrowseButton.IsEnabled = editable;
         StartButton.IsEnabled = editable && hasMeasurement && _plan is not null;
-        StartButton.Content = _succeeded ? "已完成" : "开始调整";
+        StartButton.Content = _succeeded
+            ? "已完成"
+            : _hasOvershoot
+                ? "重新调整"
+                : "开始调整";
 
         ProgressPanel.Visibility = _busy ? Visibility.Visible : Visibility.Collapsed;
         CancelOperationButton.Visibility = _busy ? Visibility.Visible : Visibility.Collapsed;

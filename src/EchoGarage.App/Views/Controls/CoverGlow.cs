@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 
 namespace EchoGarage.App.Views.Controls;
 
@@ -47,6 +48,7 @@ public sealed class CoverGlow : Grid
     private CoverGlowLayer _inactiveLayer;
     private int _transitionVersion;
     private bool _hasPaintedGlow;
+    private bool _glowUpdatePending;
 
     public CoverGlow()
     {
@@ -91,7 +93,24 @@ public sealed class CoverGlow : Grid
     }
 
     private static void OnGlowPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) =>
-        ((CoverGlow)d).ApplyGlow(animate: true);
+        ((CoverGlow)d).ScheduleGlowUpdate();
+
+    private void ScheduleGlowUpdate()
+    {
+        if (_glowUpdatePending)
+        {
+            return;
+        }
+
+        _glowUpdatePending = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(FlushGlowUpdate));
+    }
+
+    private void FlushGlowUpdate()
+    {
+        _glowUpdatePending = false;
+        ApplyGlow(animate: IsVisible);
+    }
 
     private void ApplyGlow(bool animate)
     {
@@ -104,8 +123,8 @@ public sealed class CoverGlow : Grid
 
         var version = ++_transitionVersion;
 
-        // 首次赋值（页面刚加载 / 刚切到本页）直接显示，避免一进来就淡入一次。
-        if (!animate || !_hasPaintedGlow || !SystemParameters.ClientAreaAnimation)
+        // 首次赋值（页面刚加载 / 刚切到本页）或控件不可见时直接显示，避免一进来就淡入一次。
+        if (!animate || !IsVisible || !_hasPaintedGlow || !SystemParameters.ClientAreaAnimation)
         {
             incoming.BeginAnimation(OpacityProperty, null);
             incoming.Opacity = 1;

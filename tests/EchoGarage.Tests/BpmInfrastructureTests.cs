@@ -75,7 +75,7 @@ public sealed class BpmInfrastructureTests : IDisposable
         await using (var verCmd = check.CreateCommand())
         {
             verCmd.CommandText = "PRAGMA user_version;";
-            Assert.Equal(6, Convert.ToInt64(await verCmd.ExecuteScalarAsync()));
+            Assert.Equal(7, Convert.ToInt64(await verCmd.ExecuteScalarAsync()));
         }
 
         await using (var tblCmd = check.CreateCommand())
@@ -146,7 +146,7 @@ public sealed class BpmInfrastructureTests : IDisposable
             await check.OpenAsync();
             await using var verCmd = check.CreateCommand();
             verCmd.CommandText = "PRAGMA user_version;";
-            Assert.Equal(6, Convert.ToInt64(await verCmd.ExecuteScalarAsync()));
+            Assert.Equal(7, Convert.ToInt64(await verCmd.ExecuteScalarAsync()));
         }
 
         var cache = new SqliteBpmCache(db, new FileLogger(paths));

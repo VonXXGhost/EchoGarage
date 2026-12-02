@@ -441,6 +441,10 @@ public partial class TagPropertiesWindow : ThemedWindow
         {
             // 窗口已关闭 / 加载被取消：没有候选项也不影响标签编辑。
         }
+        catch (Exception)
+        {
+            // 候选项加载失败不阻塞标签编辑；静态字段编辑不受影响。
+        }
     }
 
     private void UpdateSuggestionPopup(FieldEditor editor)
@@ -920,14 +924,56 @@ public partial class TagPropertiesWindow : ThemedWindow
             return;
         }
 
+        LoadCoverFromFile(dialog.FileName);
+    }
+
+    private void OnCoverDragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = FindDroppedCoverPath(e.Data) is not null
+            ? DragDropEffects.Copy
+            : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private void OnCoverDrop(object sender, DragEventArgs e)
+    {
+        var path = FindDroppedCoverPath(e.Data);
+        if (path is null)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        LoadCoverFromFile(path);
+    }
+
+    private static string? FindDroppedCoverPath(IDataObject data)
+    {
+        if (!data.GetDataPresent(DataFormats.FileDrop) ||
+            data.GetData(DataFormats.FileDrop) is not string[] paths)
+        {
+            return null;
+        }
+
+        return paths.FirstOrDefault(path =>
+            !string.IsNullOrWhiteSpace(path)
+            && File.Exists(path)
+            && IsSupportedDroppedCoverExtension(path));
+    }
+
+    private static bool IsSupportedDroppedCoverExtension(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".webp";
+
+    private void LoadCoverFromFile(string path)
+    {
         try
         {
-            var bytes = File.ReadAllBytes(dialog.FileName);
-            SetCover(bytes, MimeForPath(dialog.FileName), CoverAction.Replace);
+            var bytes = File.ReadAllBytes(path);
+            SetCover(bytes, MimeForPath(path), CoverAction.Replace);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"读取图片失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ThemedMessageWindow.Show(this, $"读取图片失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -936,7 +982,7 @@ public partial class TagPropertiesWindow : ThemedWindow
         var directory = GetSongDirectory();
         if (directory is null || !Directory.Exists(directory))
         {
-            MessageBox.Show(this, "无法确定歌曲所在目录。", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Information);
+            ThemedMessageWindow.Show(this, "无法确定歌曲所在目录。", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
@@ -947,35 +993,27 @@ public partial class TagPropertiesWindow : ThemedWindow
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"读取目录失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ThemedMessageWindow.Show(this, $"读取目录失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         var images = AlbumCoverMatcher.FindImages(files);
         if (images.Count == 0)
         {
-            MessageBox.Show(this, "歌曲所在目录没有图片文件。", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Information);
+            ThemedMessageWindow.Show(this, "歌曲所在目录没有图片文件。", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
         var match = AlbumCoverMatcher.MatchCover(images);
         if (match is null)
         {
-            MessageBox.Show(this,
+            ThemedMessageWindow.Show(this,
                 "目录中有多个图片，但没有找到名为 cover 或 folder 的图片，请手动选择。",
                 "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
-        try
-        {
-            var bytes = File.ReadAllBytes(match);
-            SetCover(bytes, MimeForPath(match), CoverAction.Replace);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, $"读取图片失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
+        LoadCoverFromFile(match);
     }
 
     private string? GetSongDirectory()
@@ -1015,7 +1053,7 @@ public partial class TagPropertiesWindow : ThemedWindow
                 !string.IsNullOrEmpty(bpmText) &&
                 !BpmFormatter.TryParse(bpmText, out _))
             {
-                MessageBox.Show(
+                ThemedMessageWindow.Show(
                     this,
                     $"BPM 必须是 {BpmFormatter.MinBpm:0}–{BpmFormatter.MaxBpm:0} 之间的数字（或留空以清除）。",
                     "EchoGarage",
@@ -1143,6 +1181,42 @@ public partial class TagPropertiesWindow : ThemedWindow
 
     private static int ParseIntInRange(string text, int min, int max, int fallback) =>
         int.TryParse(text, out var value) ? Math.Clamp(value, min, max) : fallback;
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (DialogResult != true && HasUnsavedChanges())
+        {
+            var result = ThemedMessageWindow.Show(
+                this,
+                "标签或封面修改尚未保存，确定放弃修改并关闭？",
+                "未保存的修改",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (result != MessageBoxResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
+        }
+
+        base.OnClosing(e);
+    }
+
+    private bool HasUnsavedChanges()
+    {
+        if (_coverAction != CoverAction.None || _removedAdditionalTags.Count > 0)
+        {
+            return true;
+        }
+
+        if (_additionalTagEditors.Any(editor => !string.Equals(editor.Value, editor.InitialValue, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        return _editors.Any(editor => !string.Equals(editor.TextBox.Text, editor.InitialText, StringComparison.Ordinal));
+    }
 
     private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;
 

@@ -585,5 +585,35 @@ public sealed class SettingsTests : IDisposable
         Assert.Equal(1.0, reloaded.Current.DeviceVolumes["{0.0.0.00000000}.{demo-headphones}"].Shared!.Value, 6);
     }
 
+    [Fact]
+    public async Task ConcurrentSaveAsyncAndSaveImmediately_ProduceValidJsonWithoutTempLeftovers()
+    {
+        await _settings.LoadAsync();
+
+        var tasks = Enumerable.Range(0, 24)
+            .Select(i => Task.Run(async () =>
+            {
+                if (i % 2 == 0)
+                {
+                    await _settings.SaveAsync();
+                }
+                else
+                {
+                    _settings.SaveImmediately();
+                }
+            }))
+            .ToArray();
+
+        await Task.WhenAll(tasks);
+
+        Assert.True(File.Exists(_paths.SettingsFile));
+        var leftoverTemps = Directory.GetFiles(_paths.ConfigDirectory, "*.tmp*");
+        Assert.Empty(leftoverTemps);
+
+        var reloaded = new JsonSettingsService(_paths, new FileLogger(_paths));
+        await reloaded.LoadAsync();
+        Assert.Equal(0.75, reloaded.Current.Volume, 3);
+    }
+
     public void Dispose() => _workspace.Dispose();
 }

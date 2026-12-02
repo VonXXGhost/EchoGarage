@@ -1,10 +1,11 @@
-#Requires -Version 7
+﻿#Requires -Version 7
 <#
 .SYNOPSIS
   发布 EchoGarage（win-x64，框架依赖 .NET 10 Desktop Runtime）。
 #>
 param(
   [switch]$SelfContained,
+  [switch]$NoReadyToRun,
   [string]$Output = 'artifacts/publish/win-x64'
 )
 
@@ -32,6 +33,10 @@ if ($SelfContained) {
   $arguments += @('--self-contained', 'true', '-p:PublishSingleFile=false')
 } else {
   $arguments += @('--self-contained', 'false')
+}
+
+if (-not $NoReadyToRun) {
+  $arguments += '-p:PublishReadyToRun=true'
 }
 
 dotnet @arguments

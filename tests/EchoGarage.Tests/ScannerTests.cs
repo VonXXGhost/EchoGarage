@@ -180,5 +180,41 @@ public sealed class ScannerTests : IDisposable
         Assert.Contains(reports, r => r.Percent is > 0 and <= 100);
     }
 
+    [Fact]
+    public async Task Scan_WhenEnumerationThrows_PreservesExistingTracksAndSkipsTimestampUpdate()
+    {
+        var folderPath = _workspace.CreateFolder("Album");
+        TestAudio.CreateWav(Path.Combine(folderPath, "01.wav"));
+        TestAudio.CreateWav(Path.Combine(folderPath, "02.wav"));
+        var folder = await _library.AddFolderAsync(folderPath);
+        await _scanner.ScanFolderAsync(folder);
+
+        var initialScanTime = (await _library.GetFoldersAsync()).Single(f => f.Id == folder.Id).LastScanAtUtc;
+        Assert.NotNull(initialScanTime);
+
+        var paths = new AppPaths(_workspace.Combine("state"));
+        var logger = new FileLogger(paths);
+        var failingScanner = new LibraryScanner(
+            _library,
+            new TagLibTagService(logger),
+            logger,
+            _ => throw new IOException("Simulated enumeration failure"));
+
+        var result = await failingScanner.ScanFolderAsync(folder);
+
+        Assert.Equal(0, result.Added);
+        Assert.Equal(0, result.Removed);
+        Assert.Equal(0, result.Skipped);
+        Assert.Equal(0, result.Failed);
+        Assert.Equal(2, await _library.GetLibraryTrackCountAsync());
+
+        var states = await _library.GetTrackStatesAsync(folder.Id);
+        Assert.Equal(2, states.Count);
+        Assert.All(states, s => Assert.False(s.IsMissing));
+
+        var afterScanTime = (await _library.GetFoldersAsync()).Single(f => f.Id == folder.Id).LastScanAtUtc;
+        Assert.Equal(initialScanTime, afterScanTime);
+    }
+
     public void Dispose() => _workspace.Dispose();
 }

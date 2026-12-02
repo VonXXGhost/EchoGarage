@@ -28,11 +28,14 @@ public sealed class FileWaveformCache : IWaveformCache
     private const string FilePrefix = "wave_";
     private const string FileExtension = ".wfm";
     private const double TrimTargetRatio = 0.9;
+    private const int TrimWriteInterval = 16;
 
     private readonly IAppLogger _logger;
     private readonly int _analyzerVersion;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private string _directory;
+    private int _writesSinceTrim;
+    private long _bytesSinceTrim;
 
     /// <param name="directory">Waveforms 目录（本类会把它当作最终目录，不再拼子目录）。</param>
     /// <param name="logger">日志。</param>
@@ -161,7 +164,15 @@ public sealed class FileWaveformCache : IWaveformCache
                 TryDelete(tempPath, "写入临时文件清理");
             }
 
-            TrimToLimit(cachePath);
+            _writesSinceTrim++;
+            _bytesSinceTrim += data.Length;
+            if (LimitMb > 0 &&
+                (_writesSinceTrim >= TrimWriteInterval || _bytesSinceTrim >= (long)LimitMb * 1024 * 1024 / 10))
+            {
+                TrimToLimit(cachePath);
+                _writesSinceTrim = 0;
+                _bytesSinceTrim = 0;
+            }
         }
         finally
         {
@@ -179,44 +190,56 @@ public sealed class FileWaveformCache : IWaveformCache
         TryDelete(GetCachePath(filePath), "主动失效");
     }
 
-    public Task ClearAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(
-            () =>
-            {
-                try
+    public async Task ClearAsync(CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _writesSinceTrim = 0;
+            _bytesSinceTrim = 0;
+            await Task.Run(
+                () =>
                 {
-                    if (!System.IO.Directory.Exists(_directory))
+                    try
                     {
-                        return;
-                    }
+                        if (!System.IO.Directory.Exists(_directory))
+                        {
+                            return;
+                        }
 
-                    var removed = 0;
-                    foreach (var file in EnumerateCacheFiles())
+                        var removed = 0;
+                        foreach (var file in EnumerateCacheFiles())
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            try
+                            {
+                                file.Delete();
+                                removed++;
+                            }
+                            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                            {
+                                _logger.Warn($"删除波形缓存失败 path={file.FullName} error={exception.Message}");
+                            }
+                        }
+
+                        _logger.Info($"已清空波形缓存 directory={_directory} files={removed}");
+                    }
+                    catch (OperationCanceledException)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        try
-                        {
-                            file.Delete();
-                            removed++;
-                        }
-                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                        {
-                            _logger.Warn($"删除波形缓存失败 path={file.FullName} error={exception.Message}");
-                        }
+                        throw;
                     }
-
-                    _logger.Info($"已清空波形缓存 directory={_directory} files={removed}");
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception exception)
-                {
-                    _logger.Warn($"清空波形缓存失败 directory={_directory} error={exception.Message}");
-                }
-            },
-            cancellationToken);
+                    catch (Exception exception)
+                    {
+                        _logger.Warn($"清空波形缓存失败 directory={_directory} error={exception.Message}");
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
 
     public Task RelocateAsync(string newRoot, CancellationToken cancellationToken = default)
     {
@@ -275,6 +298,8 @@ public sealed class FileWaveformCache : IWaveformCache
         try
         {
             var removed = await Task.Run(() => TrimToLimit(null), cancellationToken).ConfigureAwait(false);
+            _writesSinceTrim = 0;
+            _bytesSinceTrim = 0;
             if (removed > 0)
             {
                 _logger.Info($"波形缓存已按上限裁剪 files={removed} limitMb={LimitMb}");

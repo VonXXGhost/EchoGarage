@@ -6,6 +6,7 @@
         xmlns:svc="clr-namespace:EchoGarage.App.Services"
         xmlns:views="clr-namespace:EchoGarage.App.Views"
         xmlns:controls="clr-namespace:EchoGarage.App.Views.Controls"
+        xmlns:sys="clr-namespace:System;assembly=System.Runtime"
         Title="EchoGarage"
         Icon="/EchoGarage;component/Resources/echogarage.ico"
         Height="880" Width="1440" MinHeight="600" MinWidth="980"
@@ -35,6 +36,7 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border x:Name="TabRoot" CornerRadius="6" Background="{TemplateBinding Background}"
+                                BorderThickness="1" BorderBrush="Transparent"
                                 Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
@@ -42,6 +44,10 @@
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="TabRoot" Property="Background"
                                         Value="{DynamicResource RowHoverBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="TabRoot" Property="BorderBrush"
+                                        Value="{DynamicResource AccentBrush}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -468,9 +474,17 @@
                 </Setter.Value>
             </Setter>
             <Style.Triggers>
-                <DataTrigger Binding="{Binding ShowCoverLoadingSpinner}" Value="True">
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding ShowCoverLoadingSpinner}" Value="True" />
+                        <Condition Binding="{Binding Tag, RelativeSource={RelativeSource Self}}">
+                            <Condition.Value>
+                                <sys:Boolean>True</sys:Boolean>
+                            </Condition.Value>
+                        </Condition>
+                    </MultiDataTrigger.Conditions>
                     <Setter Property="Visibility" Value="Visible" />
-                    <DataTrigger.EnterActions>
+                    <MultiDataTrigger.EnterActions>
                         <BeginStoryboard x:Name="CoverSpinnerStoryboard">
                             <Storyboard>
                                 <DoubleAnimation Storyboard.TargetProperty="Opacity" To="1"
@@ -479,11 +493,11 @@
                                                  From="0" To="360" Duration="0:0:1.05" RepeatBehavior="Forever" />
                             </Storyboard>
                         </BeginStoryboard>
-                    </DataTrigger.EnterActions>
-                    <DataTrigger.ExitActions>
+                    </MultiDataTrigger.EnterActions>
+                    <MultiDataTrigger.ExitActions>
                         <StopStoryboard BeginStoryboardName="CoverSpinnerStoryboard" />
-                    </DataTrigger.ExitActions>
-                </DataTrigger>
+                    </MultiDataTrigger.ExitActions>
+                </MultiDataTrigger>
             </Style.Triggers>
         </Style>
 
@@ -534,6 +548,9 @@
              鼠标移入子菜单时整条菜单链会被收起。 -->
         <ContextMenu x:Key="TrackMenu"
                      DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+            <MenuItem Header="下一首播放" Click="OnEnqueueNextClick" />
+            <MenuItem Header="加入待播队列" Click="OnEnqueueLastClick" />
+            <Separator />
             <MenuItem Header="移除列表" Click="OnRemoveSelectedClick" />
             <MenuItem Header="属性（标签）…" Click="OnPropertiesClick" />
             <MenuItem Header="Web 搜索标签…" Click="OnWebTagSearchClick" />
@@ -557,6 +574,9 @@
                      DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
             <MenuItem Header="新建播放列表…" Tag="NewPlaylist" Command="{Binding NewPlaylistCommand}" />
             <MenuItem Header="新建智能播放列表…" Tag="NewSmartPlaylist" Command="{Binding NewSmartPlaylistCommand}" />
+            <MenuItem Header="导入 M3U8 播放列表…" Tag="ImportM3u8" Command="{Binding ImportPlaylistM3u8Command}" />
+            <MenuItem Header="导出为 M3U8…" Tag="ExportM3u8" Command="{Binding ExportPlaylistM3u8Command}" />
+            <MenuItem Header="清理失效条目…" Tag="CleanupMissing" Command="{Binding CleanupMissingEntriesCommand}" />
             <Separator />
             <MenuItem Header="编辑智能条件…" Tag="EditSmartRules"
                       Click="OnSourceMenuEditSmartRulesClick" IsEnabled="False" />
@@ -600,6 +620,11 @@
                         <MenuItem Header="添加文件到当前播放列表…" Command="{Binding AddFilesCommand}" InputGestureText="Ctrl+O" />
                         <MenuItem Header="添加媒体库文件夹…" Command="{Binding AddLibraryFolderCommand}" />
                         <MenuItem Header="重新扫描媒体库" Command="{Binding RescanCommand}" InputGestureText="F5" />
+                        <Separator />
+                        <MenuItem Header="导入 M3U8 播放列表…" Command="{Binding ImportPlaylistM3u8Command}" />
+                        <MenuItem Header="导出当前列表为 M3U8…" Command="{Binding ExportPlaylistM3u8Command}" />
+                        <MenuItem Header="清理失效条目…" Command="{Binding CleanupMissingEntriesCommand}" />
+                        <Separator />
                         <MenuItem Header="导出配置…" Command="{Binding ExportConfigurationCommand}" />
                         <MenuItem Header="导入配置…" Command="{Binding ImportConfigurationCommand}" />
                         <Separator />
@@ -645,7 +670,7 @@
                         BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                         CornerRadius="8" Padding="3">
                     <StackPanel Orientation="Horizontal">
-                        <Button Content="☰ 播放列表" Command="{Binding ShowPlaylistPageCommand}"
+                        <Button Command="{Binding ShowPlaylistPageCommand}"
                                 AutomationProperties.AutomationId="PlaylistPageTab">
                             <Button.Style>
                                 <Style TargetType="Button" BasedOn="{StaticResource PageTabButton}">
@@ -658,8 +683,15 @@
                                     </Style.Triggers>
                                 </Style>
                             </Button.Style>
+                            <StackPanel Orientation="Horizontal">
+                                <Path Width="13" Height="13" Margin="0,0,6,0" VerticalAlignment="Center"
+                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                      Data="M2,3.5 H11 M2,6.5 H11 M2,9.5 H11" />
+                                <TextBlock Text="播放列表" VerticalAlignment="Center" />
+                            </StackPanel>
                         </Button>
-                        <Button Content="♪ 正在播放" Command="{Binding ShowNowPlayingPageCommand}"
+                        <Button Command="{Binding ShowNowPlayingPageCommand}"
                                 AutomationProperties.AutomationId="NowPlayingPageTab">
                             <Button.Style>
                                 <Style TargetType="Button" BasedOn="{StaticResource PageTabButton}">
@@ -672,6 +704,14 @@
                                     </Style.Triggers>
                                 </Style>
                             </Button.Style>
+                            <StackPanel Orientation="Horizontal">
+                                <Path Width="13" Height="13" Margin="0,0,6,0" VerticalAlignment="Center"
+                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
+                                      Data="M4.5,10.5 A1.5,1.5 0 1 1 4.5,7.5 A1.5,1.5 0 1 1 4.5,10.5 M6,9 V2.5 L11,1.5 V8 M9.5,9.5 A1.5,1.5 0 1 1 9.5,6.5 A1.5,1.5 0 1 1 9.5,9.5" />
+                                <TextBlock Text="正在播放" VerticalAlignment="Center" />
+                            </StackPanel>
                         </Button>
                     </StackPanel>
                 </Border>
@@ -726,7 +766,7 @@
                             <GroupStyle>
                                 <GroupStyle.HeaderTemplate>
                                     <DataTemplate>
-                                        <TextBlock Text="{Binding Name}" Style="{StaticResource SectionLabel}" />
+                                        <TextBlock Text="{Binding Name}" Style="{StaticResource SectionLabel}" Margin="12,10,8,6" />
                                     </DataTemplate>
                                 </GroupStyle.HeaderTemplate>
                             </GroupStyle>
@@ -1088,6 +1128,7 @@
                                                Visibility="{Binding ShowCoverPlaceholder, Converter={StaticResource BoolToVisibility}}" />
                                     <controls:CrossFadeImage Source="{Binding CurrentCover}" />
                                     <Grid Width="52" Height="52" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          Tag="{Binding IsNowPlayingPageActive}"
                                           Style="{StaticResource NowPlayingCoverSpinner}">
                                         <Ellipse Width="52" Height="52" Stroke="{DynamicResource CoverNoteBrush}"
                                                  StrokeThickness="3" Opacity="0.35" />
@@ -1122,23 +1163,32 @@
                                         <TextBlock x:Name="NowPlayingPageTitle" Text="{Binding CurrentTitle}"
                                                    FontSize="30" FontWeight="Bold"
                                                    Foreground="{DynamicResource TextPrimaryBrush}"
-                                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxHeight="78" />
-                                        <TextBlock FontSize="15" Foreground="{DynamicResource TextSecondaryBrush}"
+                                                   TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="84" />
+                                        <TextBlock Text="{Binding NowPlayingSubtitleLine}" FontSize="15"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}"
                                                    Margin="0,6,0,0" TextTrimming="CharacterEllipsis">
-                                            <Run Text="{Binding CurrentSubtitle, Mode=OneWay}" />
-                                            <Run Text="  ·  " Foreground="{DynamicResource TextMutedBrush}" />
-                                            <Run Text="{Binding CurrentInfo, Mode=OneWay}" />
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Style.Triggers>
+                                                        <Trigger Property="Text" Value="">
+                                                            <Setter Property="Visibility" Value="Collapsed" />
+                                                        </Trigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
                                         </TextBlock>
                                         <WrapPanel Margin="0,12,0,0">
                                             <Border Background="{DynamicResource AccentSoftBrush}"
                                                     BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1"
-                                                    CornerRadius="6" Padding="8,2" Margin="0,0,7,6">
+                                                    CornerRadius="6" Padding="8,2" Margin="0,0,7,6"
+                                                    Visibility="{Binding HasNowPlayingGenre, Converter={StaticResource BoolToVisibility}}">
                                                 <TextBlock Text="{Binding NowPlayingGenre}" FontSize="11.5"
                                                            Foreground="{DynamicResource AccentBrush}" />
                                             </Border>
                                             <Border Background="{DynamicResource PanelAltBackgroundBrush}"
                                                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                                                    CornerRadius="6" Padding="8,2" Margin="0,0,7,6">
+                                                    CornerRadius="6" Padding="8,2" Margin="0,0,7,6"
+                                                    Visibility="{Binding HasNowPlayingYear, Converter={StaticResource BoolToVisibility}}">
                                                 <TextBlock Text="{Binding NowPlayingYear}" FontSize="11.5"
                                                            FontFamily="{StaticResource MonoFont}"
                                                            Foreground="{DynamicResource TextSecondaryBrush}" />
@@ -1155,6 +1205,7 @@
                                             <Button Background="{DynamicResource PanelAltBackgroundBrush}"
                                                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                                                     Padding="8,2" Margin="0,0,7,6" Cursor="Hand"
+                                                    FocusVisualStyle="{x:Null}"
                                                     ToolTip="{Binding NowPlayingOutputTooltip}"
                                                     Click="OnNowPlayingAudioInfoClick"
                                                     AutomationProperties.AutomationId="NowPlayingAudioInfoButton">
@@ -1172,6 +1223,10 @@
                                                                 <Setter TargetName="OutputPill" Property="Background"
                                                                         Value="{DynamicResource RowHoverBrush}" />
                                                             </Trigger>
+                                                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                                                <Setter TargetName="OutputPill" Property="BorderBrush"
+                                                                        Value="{DynamicResource AccentBrush}" />
+                                                            </Trigger>
                                                         </ControlTemplate.Triggers>
                                                     </ControlTemplate>
                                                 </Button.Template>
@@ -1181,15 +1236,19 @@
                                                     <TextBlock Text="{Binding NowPlayingOutputText}" FontSize="11.5"
                                                                FontFamily="{StaticResource MonoFont}"
                                                                Foreground="{DynamicResource TextSecondaryBrush}" />
-                                                    <TextBlock Text="  ⓘ" FontSize="10.5" VerticalAlignment="Center"
-                                                               Foreground="{DynamicResource TextMutedBrush}" />
+                                                    <Grid Width="12" Height="12" Margin="6,0,0,0" VerticalAlignment="Center">
+                                                        <Ellipse Width="11" Height="11"
+                                                                 Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.2" />
+                                                        <Path Data="M6,3.2 V3.6 M6,5.2 V8.8"
+                                                              Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.3"
+                                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                                    </Grid>
                                                 </StackPanel>
                                             </Button>
                                         </WrapPanel>
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="12,0,0,0">
                                         <Button x:Name="NowPlayingMeasureBpmButton"
-                                                Content="{Binding BpmMeasureButtonText}"
                                                 Margin="0,0,4,0"
                                                 IsEnabled="{Binding HasCurrentTrack}"
                                                 ToolTip="{Binding BpmMeasureTooltip}"
@@ -1206,11 +1265,26 @@
                                                     </Style.Triggers>
                                                 </Style>
                                             </Button.Style>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Width="13" Height="13" VerticalAlignment="Center"
+                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"
+                                                      Data="M4.5,10.5 A1.5,1.5 0 1 1 4.5,7.5 A1.5,1.5 0 1 1 4.5,10.5 M6,9 V2.5 L11,1.5 V8 M9.5,9.5 A1.5,1.5 0 1 1 9.5,6.5 A1.5,1.5 0 1 1 9.5,9.5" />
+                                                <TextBlock Text="{Binding BpmMeasureButtonText}" Margin="5,0,0,0" VerticalAlignment="Center" />
+                                            </StackPanel>
                                         </Button>
-                                        <Button Content="✎ 标签属性"
-                                                Style="{StaticResource FlatButton}"
+                                        <Button Style="{StaticResource FlatButton}"
                                                 IsEnabled="{Binding HasCurrentTrack}"
-                                                Click="OnNowPlayingEditTagsClick" />
+                                                Click="OnNowPlayingEditTagsClick">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Width="13" Height="13" VerticalAlignment="Center"
+                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      StrokeThickness="1.3" StrokeLineJoin="Round"
+                                                      Data="M9.5,2.2 L10.8,3.5 L4.2,10.1 L2.3,10.7 L2.9,8.8 Z" />
+                                                <TextBlock Text="标签属性" Margin="5,0,0,0" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
                                     </StackPanel>
                                 </Grid>
 
@@ -1243,21 +1317,23 @@
                                             <TextBlock Text="{Binding NowPlayingComposer}" Style="{StaticResource TagFieldValue}" />
                                         </StackPanel>
                                         <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,11">
-                                            <TextBlock Text="流派" Style="{StaticResource TagFieldLabel}" />
-                                            <TextBlock Text="{Binding NowPlayingGenre}" Style="{StaticResource TagFieldValue}" />
-                                        </StackPanel>
-
-                                        <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,18,11">
-                                            <TextBlock Text="年份" Style="{StaticResource TagFieldLabel}" />
-                                            <TextBlock Text="{Binding NowPlayingYear}" Style="{StaticResource TagFieldValue}" />
-                                        </StackPanel>
-                                        <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,0,18,11">
                                             <TextBlock Text="音轨号" Style="{StaticResource TagFieldLabel}" />
                                             <TextBlock Text="{Binding NowPlayingTrackNumber}" Style="{StaticResource TagFieldValue}" />
                                         </StackPanel>
-                                        <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,11">
+
+                                        <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,18,11">
                                             <TextBlock Text="碟片号" Style="{StaticResource TagFieldLabel}" />
                                             <TextBlock Text="{Binding NowPlayingDiscNumber}" Style="{StaticResource TagFieldValue}" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,0,18,11">
+                                            <TextBlock Text="时长" Style="{StaticResource TagFieldLabel}" />
+                                            <TextBlock Text="{Binding NowPlayingDuration}" Style="{StaticResource TagFieldValue}"
+                                                       FontFamily="{StaticResource MonoFont}" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,11">
+                                            <TextBlock Text="文件大小" Style="{StaticResource TagFieldLabel}" />
+                                            <TextBlock Text="{Binding NowPlayingFileSize}" Style="{StaticResource TagFieldValue}"
+                                                       FontFamily="{StaticResource MonoFont}" />
                                         </StackPanel>
 
                                         <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,0,18,0">
@@ -1281,6 +1357,7 @@
                                                     <ControlTemplate TargetType="Button">
                                                         <Border x:Name="BpmPill"
                                                                 Background="{TemplateBinding Background}"
+                                                                BorderThickness="1" BorderBrush="Transparent"
                                                                 CornerRadius="5" Padding="{TemplateBinding Padding}">
                                                             <ContentPresenter VerticalAlignment="Center" />
                                                         </Border>
@@ -1293,10 +1370,14 @@
                                                                 <Setter TargetName="BpmPill" Property="Background"
                                                                         Value="{DynamicResource RowSelectedBrush}" />
                                                             </Trigger>
+                                                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                                                <Setter TargetName="BpmPill" Property="BorderBrush"
+                                                                        Value="{DynamicResource AccentBrush}" />
+                                                            </Trigger>
                                                         </ControlTemplate.Triggers>
                                                     </ControlTemplate>
                                                 </Button.Template>
-                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                     <TextBlock Text="{Binding NowPlayingBpmText}"
                                                                FontFamily="{StaticResource MonoFont}" FontSize="13"
                                                                Foreground="{DynamicResource TextPrimaryBrush}"
@@ -1306,7 +1387,7 @@
                                                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                                                             CornerRadius="4" Padding="5,1" Margin="6,0,0,0"
                                                             VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding NowPlayingBpmBadgeText}" FontSize="10">
+                                                        <TextBlock Text="{Binding NowPlayingBpmBadgeText}" FontSize="10.5">
                                                             <TextBlock.Style>
                                                                 <Style TargetType="TextBlock">
                                                                     <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
@@ -1335,7 +1416,7 @@
                                                                 </Style.Triggers>
                                                             </Style>
                                                         </Border.Style>
-                                                        <TextBlock Text="{Binding NowPlayingBpmTempoBadgeText}" FontSize="10">
+                                                        <TextBlock Text="{Binding NowPlayingBpmTempoBadgeText}" FontSize="10.5">
                                                             <TextBlock.Style>
                                                                 <Style TargetType="TextBlock">
                                                                     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
@@ -1349,10 +1430,12 @@
                                                             </TextBlock.Style>
                                                         </TextBlock>
                                                     </Border>
-                                                    <TextBlock Text="✎" FontSize="10" Margin="5,0,0,0" Opacity="0.65"
-                                                               Foreground="{DynamicResource TextMutedBrush}"
-                                                               VerticalAlignment="Center" />
-                                                </StackPanel>
+                                                    <Path Width="11" Height="11" Margin="5,0,0,0" Opacity="0.7"
+                                                          VerticalAlignment="Center"
+                                                          Stroke="{DynamicResource TextMutedBrush}"
+                                                          StrokeThickness="1.2" StrokeLineJoin="Round"
+                                                          Data="M8.0,1.8 L9.2,3.0 L3.5,8.7 L1.8,9.2 L2.3,7.5 Z" />
+                                                </WrapPanel>
                                             </Button>
 
                                             <!-- BPM 手动修正 / 变速段落分布 / Tap 轻点测速浮层（ADR-034） -->
@@ -1362,13 +1445,17 @@
                                                    StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade"
                                                    PreviewKeyDown="OnBpmPopupPreviewKeyDown"
                                                    Closed="OnBpmPopupClosed">
-                                                <Border Width="404" Margin="8,4,14,16" Padding="14,12" CornerRadius="8"
-                                                        Background="{DynamicResource PopupBackgroundBrush}"
-                                                        BorderBrush="{DynamicResource BorderStrongBrush}" BorderThickness="1"
-                                                        Effect="{StaticResource PopupShadow}">
-                                                    <ScrollViewer VerticalScrollBarVisibility="Auto"
-                                                                  HorizontalScrollBarVisibility="Disabled"
-                                                                  MaxHeight="620">
+                                                <Grid Width="404" Margin="8,4,14,16">
+                                                    <Border CornerRadius="8"
+                                                            Background="{DynamicResource PopupBackgroundBrush}"
+                                                            Effect="{DynamicResource PopupShadow}"
+                                                            IsHitTestVisible="False" />
+                                                    <Border Padding="14,12" CornerRadius="8"
+                                                            Background="{DynamicResource PopupBackgroundBrush}"
+                                                            BorderBrush="{DynamicResource BorderStrongBrush}" BorderThickness="1">
+                                                        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                                                      HorizontalScrollBarVisibility="Disabled"
+                                                                      MaxHeight="620">
                                                     <StackPanel>
                                                         <TextBlock Text="BPM 修正与轻点测速" FontSize="13" FontWeight="SemiBold"
                                                                    Foreground="{DynamicResource TextPrimaryBrush}" />
@@ -1392,7 +1479,7 @@
                                                                         <TextBlock x:Name="BpmSegmentsHeaderText" Grid.Column="0" FontSize="11.5"
                                                                                    FontWeight="SemiBold" TextWrapping="Wrap"
                                                                                    Foreground="{DynamicResource TextPrimaryBrush}" />
-                                                                        <TextBlock x:Name="BpmSegmentsHintText" Grid.Column="1" FontSize="10"
+                                                                        <TextBlock x:Name="BpmSegmentsHintText" Grid.Column="1" FontSize="10.5"
                                                                                    Margin="8,0,0,0"
                                                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                                                    HorizontalAlignment="Right" VerticalAlignment="Center"
@@ -1408,11 +1495,11 @@
                                                                     </Border>
 
                                                                     <Grid Margin="0,3,0,6">
-                                                                        <TextBlock Text="00:00" FontSize="9.5"
+                                                                        <TextBlock Text="00:00" FontSize="10.5"
                                                                                    FontFamily="{StaticResource MonoFont}"
                                                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                                                    HorizontalAlignment="Left" />
-                                                                        <TextBlock x:Name="BpmSegmentsEndTickText" FontSize="9.5"
+                                                                        <TextBlock x:Name="BpmSegmentsEndTickText" FontSize="10.5"
                                                                                    FontFamily="{StaticResource MonoFont}"
                                                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                                                    HorizontalAlignment="Right" />
@@ -1465,13 +1552,21 @@
                                                                         <ColumnDefinition Width="Auto" />
                                                                     </Grid.ColumnDefinitions>
                                                                     <Button x:Name="BpmTapButton" Grid.Column="0"
-                                                                            Content="♩ 轻点测速（点击或按空格 / T）"
                                                                             Style="{StaticResource FlatButton}"
                                                                             Background="{DynamicResource PanelBackgroundBrush}"
                                                                             BorderBrush="{DynamicResource BorderStrongBrush}"
                                                                             HorizontalAlignment="Stretch" Padding="8,6"
                                                                             Click="OnBpmTapClick"
-                                                                            AutomationProperties.AutomationId="BpmTapButton" />
+                                                                            AutomationProperties.AutomationId="BpmTapButton">
+                                                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                                            <Path Width="13" Height="13" VerticalAlignment="Center"
+                                                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                                                  StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                                                  StrokeLineJoin="Round"
+                                                                                  Data="M4.5,10.5 A1.5,1.5 0 1 1 4.5,7.5 A1.5,1.5 0 1 1 4.5,10.5 M6,9 V2.5 L11,1.5 V8 M9.5,9.5 A1.5,1.5 0 1 1 9.5,6.5 A1.5,1.5 0 1 1 9.5,9.5" />
+                                                                            <TextBlock Text="轻点测速（点击或按空格 / T）" Margin="5,0,0,0" VerticalAlignment="Center" />
+                                                                        </StackPanel>
+                                                                    </Button>
                                                                     <Button x:Name="BpmTapResetButton" Grid.Column="1"
                                                                             Content="重置" Style="{StaticResource FlatButton}"
                                                                             Padding="8,6" Margin="6,0,0,0"
@@ -1516,7 +1611,7 @@
                                                                     Click="OnBpmClearManualClick"
                                                                     Visibility="Collapsed" />
                                                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                                                                <Button Content="取消" Style="{StaticResource FlatButton}"
+                                                                <Button Content="取消" Style="{StaticResource SecondaryButton}"
                                                                         Margin="0,0,6,0" Click="OnBpmCancelClick" />
                                                                 <Button x:Name="BpmSaveButton" Content="保存"
                                                                         Style="{StaticResource AccentButton}"
@@ -1525,8 +1620,9 @@
                                                             </StackPanel>
                                                         </Grid>
                                                     </StackPanel>
-                                                    </ScrollViewer>
-                                                </Border>
+                                                        </ScrollViewer>
+                                                    </Border>
+                                                </Grid>
                                             </Popup>
                                         </StackPanel>
                                         <StackPanel Grid.Row="2" Grid.Column="2">
@@ -1590,10 +1686,19 @@
                                            FontFamily="{StaticResource MonoFont}"
                                            Foreground="{DynamicResource TextSecondaryBrush}" />
                             </Border>
-                            <Button Grid.Column="2" Content="◎" Style="{StaticResource ToolbarButton}"
+                            <Button Grid.Column="2" Style="{StaticResource ToolbarButton}"
                                     Width="26" Padding="0" ToolTip="定位到正在播放的歌曲"
                                     Click="OnNowPlayingLocateClick"
-                                    AutomationProperties.AutomationId="NowPlayingLocateButton" />
+                                    AutomationProperties.AutomationId="NowPlayingLocateButton">
+                                <Grid Width="14" Height="14">
+                                    <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Data="M7,3 A4,4 0 1 1 7,11 A4,4 0 1 1 7,3 M7,1 V3 M7,11 V13 M1,7 H3 M11,7 H13" />
+                                    <Ellipse Width="2.4" Height="2.4"
+                                             Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                             HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Grid>
+                            </Button>
                         </Grid>
 
                         <ListView x:Name="NowPlayingPageList" Grid.Row="1"
@@ -1622,7 +1727,7 @@
                                         </Grid.ColumnDefinitions>
 
                                         <!-- 序号；播放中的行改为 ♪ 强调色。 -->
-                                        <TextBlock Grid.Column="0" Text="{Binding IndexDisplay}" FontSize="9.5"
+                                        <TextBlock Grid.Column="0" Text="{Binding IndexDisplay}" FontSize="10.5"
                                                    FontFamily="{StaticResource MonoFont}"
                                                    Foreground="{DynamicResource TextMutedBrush}"
                                                    VerticalAlignment="Center">
@@ -1656,7 +1761,7 @@
                                                 Background="{DynamicResource CoverPlaceholderBrush}"
                                                 BorderBrush="{DynamicResource CoverStrokeBrush}" BorderThickness="1"
                                                 ClipToBounds="True">
-                                            <Image Source="{Binding CoverImage}" Stretch="Uniform"
+                                            <Image Source="{Binding CoverImage}" Stretch="UniformToFill"
                                                    RenderOptions.BitmapScalingMode="HighQuality" />
                                         </Border>
 
@@ -1674,11 +1779,18 @@
                                                     </Style>
                                                 </TextBlock.Style>
                                             </TextBlock>
-                                            <TextBlock FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}"
+                                            <TextBlock Text="{Binding ArtistAlbumDisplay}" FontSize="10.5"
+                                                       Foreground="{DynamicResource TextMutedBrush}"
                                                        Margin="0,1,0,0" TextTrimming="CharacterEllipsis">
-                                                <Run Text="{Binding Artist, Mode=OneWay}" />
-                                                <Run Text=" · " />
-                                                <Run Text="{Binding Album, Mode=OneWay}" />
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Style.Triggers>
+                                                            <Trigger Property="Text" Value="">
+                                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                            </Trigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
                                             </TextBlock>
                                         </StackPanel>
 
@@ -1730,6 +1842,7 @@
                                                Visibility="{Binding ShowCoverPlaceholder, Converter={StaticResource BoolToVisibility}}" />
                                     <controls:CrossFadeImage Source="{Binding CurrentCover}" />
                                     <Grid Width="52" Height="52" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          Tag="{Binding ShowPlaylistAlbumPanel}"
                                           Style="{StaticResource NowPlayingCoverSpinner}">
                                         <Ellipse Width="52" Height="52" Stroke="{DynamicResource CoverNoteBrush}"
                                                  StrokeThickness="3" Opacity="0.35" />
@@ -1794,6 +1907,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <!-- Double-click: jump to and center the playing row when it is part of the
                      list that is currently browsed (see MainWindow.NowPlaying.cs). -->
@@ -1815,14 +1929,22 @@
                         </ToolTip>
                     </TextBlock.ToolTip>
                 </TextBlock>
-                <TextBlock Grid.Column="1" Text="{Binding StatusMessage}" MaxWidth="620"
+                <Button x:Name="QueueBadgeButton" Grid.Column="1"
+                        Content="{Binding QueueBadgeText}"
+                        ToolTip="{Binding QueueToolTip}"
+                        Visibility="{Binding HasQueuedTracks, Converter={StaticResource BoolToVisibility}}"
+                        Style="{StaticResource FlatButton}" Padding="8,2" FontSize="11"
+                        Foreground="{DynamicResource AccentBrush}" Margin="12,0,0,0"
+                        VerticalAlignment="Center"
+                        Click="OnQueueBadgeClick" />
+                <TextBlock Grid.Column="2" Text="{Binding StatusMessage}" MaxWidth="620"
                            AutomationProperties.AutomationId="StatusHint"
                            Foreground="{DynamicResource TextMutedBrush}"
                            VerticalAlignment="Center" FontSize="12"
                            TextTrimming="CharacterEllipsis" Margin="16,0,0,0"
                            ToolTip="{Binding StatusMessage}"
                            Visibility="{Binding HasStatusHint, Converter={StaticResource BoolToVisibility}}" />
-                <ProgressBar Grid.Column="2" Width="120" Height="3" Margin="12,0,0,0" VerticalAlignment="Center"
+                <ProgressBar Grid.Column="3" Width="120" Height="3" Margin="12,0,0,0" VerticalAlignment="Center"
                              Value="{Binding ScanProgress}" Maximum="100"
                              Visibility="{Binding IsScanning, Converter={StaticResource BoolToVisibility}}" />
             </Grid>
@@ -1839,22 +1961,64 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button Content="⏮" Style="{StaticResource TransportButton}" Command="{Binding PlayPreviousCommand}"
-                            ToolTip="上一首" />
-                    <Button Content="{Binding PlayGlyph}" Style="{StaticResource PlayButton}" Margin="6,0"
-                            Command="{Binding PlayPauseCommand}" ToolTip="播放 / 暂停 (空格)" />
-                    <Button Content="⏹" Style="{StaticResource TransportButton}" Command="{Binding StopCommand}"
-                            ToolTip="停止" />
-                    <Button Content="⏭" Style="{StaticResource TransportButton}" Command="{Binding PlayNextCommand}"
-                            ToolTip="下一首" />
+                    <Button Style="{StaticResource TransportButton}" Command="{Binding PlayPreviousCommand}"
+                            ToolTip="上一首">
+                        <Path Width="16" Height="16"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="M3,3.5 H4.6 V12.5 H3 Z M13,3.5 L6,8 L13,12.5 Z" />
+                    </Button>
+                    <Button Style="{StaticResource PlayButton}" Margin="6,0"
+                            Command="{Binding PlayPauseCommand}" ToolTip="播放 / 暂停 (空格)">
+                        <Grid Width="16" Height="16">
+                            <!-- 播放三角（暂停/停止时显示，右移 1.5px 做视觉居中） -->
+                            <Path Margin="1.5,0,0,0"
+                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="M3.5,2.5 L13.5,8 L3.5,13.5 Z">
+                                <Path.Style>
+                                    <Style TargetType="Path">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsPlaying}" Value="True">
+                                                <Setter Property="Visibility" Value="Collapsed" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Path.Style>
+                            </Path>
+                            <!-- 暂停双竖条（播放中显示） -->
+                            <Path Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="M3.5,3 H6.5 V13 H3.5 Z M9.5,3 H12.5 V13 H9.5 Z">
+                                <Path.Style>
+                                    <Style TargetType="Path">
+                                        <Setter Property="Visibility" Value="Collapsed" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsPlaying}" Value="True">
+                                                <Setter Property="Visibility" Value="Visible" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Path.Style>
+                            </Path>
+                        </Grid>
+                    </Button>
+                    <Button Style="{StaticResource TransportButton}" Command="{Binding StopCommand}"
+                            ToolTip="停止">
+                        <Rectangle Width="10" Height="10" RadiusX="1.5" RadiusY="1.5"
+                                   Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                    </Button>
+                    <Button Style="{StaticResource TransportButton}" Command="{Binding PlayNextCommand}"
+                            ToolTip="下一首">
+                        <Path Width="16" Height="16"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="M11.4,3.5 H13 V12.5 H11.4 Z M3,3.5 L10,8 L3,12.5 Z" />
+                    </Button>
                 </StackPanel>
 
                 <Grid Grid.Column="1" Margin="20,0" VerticalAlignment="Stretch">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="30" />
-                        <ColumnDefinition Width="46" />
+                        <ColumnDefinition Width="Auto" MinWidth="46" />
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="46" />
+                        <ColumnDefinition Width="Auto" MinWidth="46" />
                     </Grid.ColumnDefinitions>
                     <ToggleButton Grid.Column="0" Style="{StaticResource WaveformModeToggle}"
                                   VerticalAlignment="Center"
@@ -1903,7 +2067,8 @@
                         </Grid>
                     </ToggleButton>
                     <TextBlock Grid.Column="1" Text="{Binding PositionText}" Foreground="{DynamicResource TextSecondaryBrush}"
-                               FontFamily="{StaticResource MonoFont}" FontSize="12" VerticalAlignment="Center" />
+                               FontFamily="{StaticResource MonoFont}" FontSize="12" VerticalAlignment="Center"
+                               Margin="4,0,8,0" />
                     <Grid Grid.Column="2">
                         <Slider x:Name="SeekSlider" Minimum="0" Maximum="{Binding SeekMaximum}"
                                 AutomationProperties.AutomationId="SeekSlider"
@@ -1925,7 +2090,7 @@
                     </Grid>
                     <TextBlock Grid.Column="3" Text="{Binding DurationText}" Foreground="{DynamicResource TextMutedBrush}"
                                FontFamily="{StaticResource MonoFont}" FontSize="12" VerticalAlignment="Center"
-                               HorizontalAlignment="Right" />
+                               HorizontalAlignment="Right" Margin="8,0,0,0" />
                 </Grid>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -1934,17 +2099,36 @@
                         <Button Command="{Binding ToggleMuteCommand}" ToolTip="{Binding MuteToolTip}"
                                 AutomationProperties.AutomationId="VolumePercentButton"
                                 AutomationProperties.Name="{Binding MuteToolTip}"
-                                Cursor="Hand" Padding="0,4" VerticalAlignment="Center">
+                                FocusVisualStyle="{x:Null}"
+                                Cursor="Hand" Padding="5,4" VerticalAlignment="Center">
                             <Button.Style>
                                 <Style TargetType="Button">
                                     <Setter Property="Background" Value="Transparent" />
-                                    <Setter Property="BorderThickness" Value="0" />
+                                    <Setter Property="BorderThickness" Value="1" />
+                                    <Setter Property="BorderBrush" Value="Transparent" />
                                     <Setter Property="Template">
                                         <Setter.Value>
                                             <ControlTemplate TargetType="Button">
-                                                <Border Background="Transparent" Padding="{TemplateBinding Padding}">
+                                                <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                                        BorderThickness="{TemplateBinding BorderThickness}"
+                                                        CornerRadius="4" Padding="{TemplateBinding Padding}">
                                                     <ContentPresenter VerticalAlignment="Center" />
                                                 </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="Bd" Property="Background"
+                                                                Value="{DynamicResource RowHoverBrush}" />
+                                                    </Trigger>
+                                                    <Trigger Property="IsPressed" Value="True">
+                                                        <Setter TargetName="Bd" Property="Background"
+                                                                Value="{DynamicResource RowSelectedBrush}" />
+                                                    </Trigger>
+                                                    <Trigger Property="IsKeyboardFocused" Value="True">
+                                                        <Setter TargetName="Bd" Property="BorderBrush"
+                                                                Value="{DynamicResource AccentBrush}" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
                                             </ControlTemplate>
                                         </Setter.Value>
                                     </Setter>
