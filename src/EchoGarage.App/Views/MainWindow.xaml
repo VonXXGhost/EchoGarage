@@ -1520,6 +1520,7 @@
                                                                 <ColumnDefinition Width="*" />
                                                                 <ColumnDefinition Width="Auto" />
                                                                 <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
                                                             </Grid.ColumnDefinitions>
                                                             <TextBox x:Name="BpmEditBox" Grid.Column="0" Height="30"
                                                                      FontFamily="{StaticResource MonoFont}" FontSize="13.5"
@@ -1539,6 +1540,12 @@
                                                                     ToolTip="翻倍（修正半频误判，如 64 → 128）"
                                                                     Click="OnBpmDoubleClick"
                                                                     AutomationProperties.AutomationId="BpmDoubleButton" />
+                                                            <Button x:Name="BpmRoundButton" Grid.Column="3" Content="取整"
+                                                                    Style="{StaticResource FlatButton}"
+                                                                    BorderBrush="{DynamicResource BorderStrongBrush}"
+                                                                    Height="30" Padding="10,0" Margin="4,0,0,0"
+                                                                    Click="OnBpmRoundClick"
+                                                                    AutomationProperties.AutomationId="BpmRoundButton" />
                                                         </Grid>
 
                                                         <!-- Tap 轻点测速区 -->

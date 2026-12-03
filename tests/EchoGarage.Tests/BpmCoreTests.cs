@@ -67,6 +67,59 @@ public sealed class BpmCoreTests
     }
 
     [Theory]
+    [InlineData(128.0, 128.0)]
+    [InlineData(128.1, 128.0)]
+    [InlineData(128.2, 128.0)]
+    [InlineData(128.3, 128.0)]
+    [InlineData(128.4, 128.0)]
+    [InlineData(128.41, 128.41)]
+    [InlineData(128.44, 128.44)]
+    [InlineData(128.49, 128.49)]
+    [InlineData(128.5, 128.5)]
+    [InlineData(128.51, 128.51)]
+    [InlineData(128.59, 128.59)]
+    [InlineData(128.6, 129.0)]
+    [InlineData(128.7, 129.0)]
+    [InlineData(128.8, 129.0)]
+    [InlineData(128.9, 129.0)]
+    [InlineData(128.99, 129.0)]
+    [InlineData(20.0, 20.0)]
+    [InlineData(20.4, 20.0)]
+    [InlineData(20.41, 20.41)]
+    [InlineData(20.5, 20.5)]
+    [InlineData(20.59, 20.59)]
+    [InlineData(20.6, 21.0)]
+    [InlineData(299.4, 299.0)]
+    [InlineData(299.41, 299.41)]
+    [InlineData(299.5, 299.5)]
+    [InlineData(299.59, 299.59)]
+    [InlineData(299.6, 300.0)]
+    [InlineData(300.0, 300.0)]
+    public void BpmFormatter_TryRoundMainBpm_AppliesCustomRule(double input, double expected)
+    {
+        Assert.True(BpmFormatter.TryRoundMainBpm(input, out var rounded));
+        Assert.Equal(expected, rounded, precision: 2);
+    }
+
+    [Theory]
+    [InlineData(19.9)]
+    [InlineData(300.1)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    public void BpmFormatter_TryRoundMainBpm_RejectsInvalidValues(double input)
+    {
+        Assert.False(BpmFormatter.TryRoundMainBpm(input, out var rounded));
+        if (double.IsNaN(input))
+        {
+            Assert.True(double.IsNaN(rounded));
+        }
+        else
+        {
+            Assert.Equal(input, rounded);
+        }
+    }
+
+    [Theory]
     [InlineData("track.m4a", true)]
     [InlineData("track.MP4", true)]
     [InlineData("track.m4b", true)]

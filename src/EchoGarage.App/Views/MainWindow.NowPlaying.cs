@@ -805,6 +805,28 @@ public partial class MainWindow
         ClearBpmEditError();
     }
 
+    private void OnBpmRoundClick(object sender, RoutedEventArgs e)
+    {
+        if (!BpmFormatter.TryParse(BpmEditBox.Text, out var current))
+        {
+            ShowBpmEditError("请先输入有效 BPM（20.0 – 300.0），或先轻点测速。");
+            return;
+        }
+
+        if (!BpmFormatter.TryRoundMainBpm(current, out var rounded))
+        {
+            ShowBpmEditError($"BPM 需为 {BpmFormatter.MinBpm:0} – {BpmFormatter.MaxBpm:0} 之间的数值。");
+            return;
+        }
+
+        if (Math.Abs(rounded - current) >= 1e-9)
+        {
+            BpmEditBox.Text = BpmFormatter.FormatInput(rounded, _vm.Settings.Bpm.DecimalPlaces);
+        }
+
+        ClearBpmEditError();
+    }
+
     private void OnBpmTapClick(object sender, RoutedEventArgs e) => RecordBpmTap();
 
     private void OnBpmTapResetClick(object sender, RoutedEventArgs e)

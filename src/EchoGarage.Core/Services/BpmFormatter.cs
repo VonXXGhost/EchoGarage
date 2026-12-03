@@ -156,6 +156,35 @@ public static class BpmFormatter
         return false;
     }
 
+    public static bool TryRoundMainBpm(double bpm, out double rounded)
+    {
+        if (!IsValid(bpm))
+        {
+            rounded = bpm;
+            return false;
+        }
+
+        var normalized = RoundForStorage(bpm);
+        var scaledHundredths = (int)Math.Round(normalized * 100.0, MidpointRounding.AwayFromZero);
+        var whole = scaledHundredths / 100;
+        var fracHundredths = scaledHundredths % 100;
+        double candidate = fracHundredths switch
+        {
+            <= 40 => whole,
+            >= 60 => whole + 1,
+            _ => normalized
+        };
+
+        if (IsValid(candidate))
+        {
+            rounded = candidate;
+            return true;
+        }
+
+        rounded = bpm;
+        return false;
+    }
+
     public static string FormatSourceBadge(BpmSource source) => source switch
     {
         BpmSource.CachedMeasured => "缓存",
