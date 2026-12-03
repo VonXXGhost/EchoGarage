@@ -10,6 +10,7 @@ namespace EchoGarage.App;
 public partial class App : Application
 {
     private SingleInstanceGuard? _singleInstance;
+    private bool _isDiagnosticCapture;
 
     public static AppHost Host { get; private set; } = null!;
     public static StartupTimeline Timeline { get; } = new();
@@ -19,17 +20,21 @@ public partial class App : Application
         base.OnStartup(e);
         Timeline.Mark("process-start");
         AppIdentity.Apply();
+        _isDiagnosticCapture = HasDiagnosticCaptureSwitch(e.Args);
 
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-        _singleInstance = new SingleInstanceGuard();
-        if (!_singleInstance.TryAcquire())
+        if (!_isDiagnosticCapture)
         {
-            var forwarded = _singleInstance.ForwardToPrimary(e.Args);
-            Shutdown(forwarded ? 0 : 1);
-            return;
+            _singleInstance = new SingleInstanceGuard();
+            if (!_singleInstance.TryAcquire())
+            {
+                var forwarded = _singleInstance.ForwardToPrimary(e.Args);
+                Shutdown(forwarded ? 0 : 1);
+                return;
+            }
         }
 
         try
@@ -52,11 +57,14 @@ public partial class App : Application
             Timeline.Mark("window-shown");
             Host.StartWarmup();
 
-            _singleInstance.StartServer(paths =>
+            if (_singleInstance is not null)
             {
-                Dispatcher.BeginInvoke(new Action(() => window.HandleExternalFiles(paths)),
-                    DispatcherPriority.Background);
-            });
+                _singleInstance.StartServer(paths =>
+                {
+                    Dispatcher.BeginInvoke(new Action(() => window.HandleExternalFiles(paths)),
+                        DispatcherPriority.Background);
+                });
+            }
 
             var playIndex = Array.FindIndex(e.Args, a => string.Equals(a, "--play-file", StringComparison.OrdinalIgnoreCase));
             if (playIndex >= 0 && playIndex + 1 < e.Args.Length)
@@ -162,6 +170,12 @@ public partial class App : Application
 
             Host.Logger.Info($"Startup complete in {Timeline.ElapsedSinceStart.TotalMilliseconds:F0} ms " +
                              $"(window shown at {Timeline.ElapsedAt("window-shown").TotalMilliseconds:F0} ms).");
+
+            if (_isDiagnosticCapture && !HasSwitch(e.Args, "--keep-open"))
+            {
+                Host.Logger.Info("Diagnostic capture complete; exiting.");
+                Shutdown(0);
+            }
         }
         catch (Exception ex)
         {
@@ -184,15 +198,19 @@ public partial class App : Application
                 // Best effort only.
             }
 
-            ShowThemedOrFallbackMessage(
-                $"EchoGarage 启动失败：\n{ex.Message}\n\n" +
-                "EchoGarage 默认把配置和数据放在 exe 旁的 EchoGarageData 目录。" +
-                "当前程序目录不可写（例如放在 Program Files 下）时，请把整个程序文件夹移动到可写目录（如 D:\\Apps\\EchoGarage），" +
-                $"或设置环境变量 {EchoGarage.Infrastructure.Configuration.AppPaths.DataRootEnvironmentVariable} 指向一个可写目录后重试。\n\n" +
-                $"当前默认配置目录：{Host?.Paths.ConfigDirectory ?? defaults.ConfigDirectory}\n" +
-                $"当前默认数据目录：{Host?.Paths.DataDirectory ?? defaults.DataDirectory}\n\n" +
-                $"详细错误已写入：{System.IO.Path.Combine(System.IO.Path.GetTempPath(), "EchoGarage-startup-error.log")}",
-                MessageBoxImage.Error);
+            if (!_isDiagnosticCapture)
+            {
+                ShowThemedOrFallbackMessage(
+                    $"EchoGarage 启动失败：\n{ex.Message}\n\n" +
+                    "EchoGarage 默认把配置和数据放在 exe 旁的 EchoGarageData 目录。" +
+                    "当前程序目录不可写（例如放在 Program Files 下）时，请把整个程序文件夹移动到可写目录（如 D:\\Apps\\EchoGarage），" +
+                    $"或设置环境变量 {EchoGarage.Infrastructure.Configuration.AppPaths.DataRootEnvironmentVariable} 指向一个可写目录后重试。\n\n" +
+                    $"当前默认配置目录：{Host?.Paths.ConfigDirectory ?? defaults.ConfigDirectory}\n" +
+                    $"当前默认数据目录：{Host?.Paths.DataDirectory ?? defaults.DataDirectory}\n\n" +
+                    $"详细错误已写入：{System.IO.Path.Combine(System.IO.Path.GetTempPath(), "EchoGarage-startup-error.log")}",
+                    MessageBoxImage.Error);
+            }
+
             Shutdown(1);
         }
     }
@@ -217,10 +235,25 @@ public partial class App : Application
     {
         Host?.Logger.Error("Unhandled UI exception", e.Exception);
         e.Handled = true;
+        if (_isDiagnosticCapture)
+        {
+            Shutdown(1);
+            return;
+        }
+
         ShowThemedOrFallbackMessage(
             $"发生未处理的错误：\n{e.Exception.Message}\n\n详细信息已写入日志：{Host?.Paths.LogsDirectory}",
             MessageBoxImage.Warning);
     }
+
+    private static bool HasDiagnosticCaptureSwitch(string[] args) =>
+        HasSwitch(args, "--screenshot") ||
+        HasSwitch(args, "--screenshot-all") ||
+        HasSwitch(args, "--waveform") ||
+        HasSwitch(args, "--visualizer");
+
+    private static bool HasSwitch(string[] args, string name) =>
+        Array.Exists(args, a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase));
 
     private static void ShowThemedOrFallbackMessage(string message, MessageBoxImage icon)
     {

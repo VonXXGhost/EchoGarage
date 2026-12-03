@@ -1,6 +1,6 @@
 # ADR-033：按输出设备与模式记忆音量，并按模式设置音量上限
 
-- 状态：已批准（Accepted，2026-11-22，owner；2026-12-02 增补可选对数音量曲线）
+- 状态：已批准（Accepted，2026-11-22，owner；2026-12-02 增补可选对数音量曲线；2026-12-03 改为固定对数曲线并移除设置项）
 - 日期：2026-11-22
 - 关联：ADR-032（输出设备热插拔与“上次使用的设备”记忆）、ADR-009（WASAPI 音频管线）、ADR-012（测试静音约定）
 
@@ -26,35 +26,32 @@
      `Shared` / `Exclusive` 两个 `double?` 显示音量，`null` 表示该模式无记忆；
    - 新增 `VolumeCeilings`（`OutputVolumeCeilings { double Shared = 1.0; double Exclusive = 1.0; }`）：
      按模式配置的音量上限（0–1）；
-   - 新增 `VolumeCurve` 枚举（`Linear = 0` 默认 / `Logarithmic = 1`）与 `AppSettings.VolumeCurve`：
-     可选启用对数感知音量曲线；
-   - 不提升 `SchemaVersion`：所有新字段都有合理默认值，旧 `settings.json` 读入后行为与之前一致。
+   - 不保留音量曲线设置项（旧 `settings.json` 中的 `"volumeCurve"` 字段由反序列化静默忽略，并在下次保存时自动清理）；
+   - 不提升 `SchemaVersion`：所有新字段都有合理默认值，旧 `settings.json` 读入后行为一致。
 2. **音量记忆的键 = 当前实际输出端点 ID + 模式**：
    - 用播放器实际输出的设备（`SelectedDevice.Id`）而不是“用户偏好 ID”。这样即使用户选择
      “跟随系统默认设备”，不同默认设备（扬声器 / 蓝牙耳机 / HDMI）也各自拥有音量记忆；
    - 设备 ID 匹配忽略大小写；条目上限 32 个（长期插拔不会让配置无限增长），超出后不再新增；
    - 没有记忆时回落到全局 `Volume`（旧用户首次升级后的音量保持原样）。
-3. **实际增益 = 曲线映射(显示音量) × 该模式上限**（`Core/Services/OutputVolumeResolver`）：
-   - 保留 `GetEffectiveGain(displayVolume, ceiling)` 默认线性映射（`display × ceiling`）并兼容旧调用；
-   - 新增重载 `GetEffectiveGain(displayVolume, ceiling, curve)`：
-     - `VolumeCurve.Linear`（默认）：`display × ceiling`；
-     - `VolumeCurve.Logarithmic`：`display <= 0` 严格为 `0`，`display >= 1` 严格等于 `ceiling`，中间区段为
-       `((10^(2.4 × display) - 1) / (10^2.4 - 1)) × ceiling`（约 48 dB 感知动态范围）；
+3. **实际增益 = 对数曲线(显示音量) × 该模式上限**（`Core/Services/OutputVolumeResolver`）：
+   - `GetEffectiveGain(displayVolume, ceiling)` 固定采用约 48 dB 动态范围的对数感知曲线（无线性分支或开关）：
+     - `display <= 0` 严格为 `0`，`display >= 1` 严格等于 `ceiling`；
+     - 中间区段为 `((10^(2.4 × display) - 1) / (10^2.4 - 1)) × ceiling`；
    - 音量滑块仍显示 0–100%，100% 始终代表“该模式的上限”；
    - 上限范围 5%–100%（下限 5% 防止上限被拖到 0 后完全无声且无法调回）；非有限值回退 100%；
-   - 静音仍然把增益置 0，但不改动记住的显示音量；取消静音恢复对应曲线映射后的“显示音量 × 上限”。
+   - 静音仍然把增益置 0，但不改动记住的显示音量；取消静音恢复对数映射后的 `对数曲线(显示音量) × 上限`。
 4. **记忆写入时机**：用户拖动音量滑块 / 滚轮调节时，立即写“当前设备 + 当前模式”的记忆并同步更新
    全局回落音量；切换设备或模式时读取对应记忆并刷新滑块显示。程序退出、导入配置、设备刷新都不会
    用当前状态覆盖记忆（与 ADR-032“偏好只由显式操作写入”一致）。
 5. **启动与导入**：
-   - `AppHost.InitializeAsync` 用“启动时的设备 ID + 模式”解析显示音量并乘上限后写入
-     `IAudioPlayer.Volume`，并记录诊断日志 `Initial output volume: ... display × ceiling = gain`；
+   - `AppHost.InitializeAsync` 用“启动时的设备 ID + 模式”解析显示音量，经对数曲线与模式上限映射后写入
+     `IAudioPlayer.Volume`，并记录诊断日志 `Initial output volume: ... display (log) × ... ceiling = gain ...`；
    - 导入配置时同步 `Volume` / `DeviceVolumes` / `VolumeCeilings` 并强制重新加载当前上下文的音量。
 6. **设置界面**（`SettingsWindow` 播放页）：
-   - 在“音频输出”区域新增“音量上限（按模式）”：共享 / 独占两行 5–100% 滑块 + 百分比读数；
+   - 在“音频输出”区域提供“音量上限（按模式）”：共享 / 独占两行 5–100% 滑块 + 百分比读数（不再提供曲线切换下拉框）；
    - 底部主界面音量滑块增加悬停提示“音量 X% · 某模式音量上限 Y%”，让“100% = 上限”可见；
    - 设置页与主界面共用同一个 `MainViewModel`，上限改动即时生效并随配置保存。
-7. **规范化**（`JsonSettingsService.Normalize`）：上限夹到 5%–100%；`VolumeCurve` 非法枚举值回落 `Linear`；
+7. **规范化**（`JsonSettingsService.Normalize`）：上限夹到 5%–100%；
    设备记忆去空白键、去无效值、音量夹到 0–1、键去重（忽略大小写）、限 32 条；不新增文件、不新增依赖。
 
 ## 理由
@@ -97,11 +94,11 @@
 2. 用独立数据目录（`ECHOGARAGE_DATA_DIR`）写一份 `settings.json`：`volume` 0.75、
    `volumeCeilings` `{ "shared": 0.5, "exclusive": 0.3 }`、
    `deviceVolumes` 为当前输出设备的 demo 端点 ID、其 `shared` 0.8 / `exclusive` 0.4；
-   启动发布版后日志应出现 `Initial output volume: 80% display × 50% Shared ceiling = gain 0.4`，
+   启动发布版后日志应出现 `Initial output volume: 80% display (log) × 50% Shared ceiling = gain 0.165`，
    主界面音量显示 80%，设置页上限显示共享 50% / 独占 30%。
 3. 在界面把音量拖到 50%（共享），退出后重开：音量应保持 50%；切到独占模式应恢复 40%；
    切回共享应恢复 50%。
-4. 修改共享上限为 60%：实际输出应为 50% × 60% = 30%（可结合日志
+4. 修改共享上限为 60%：实际输出应为对数映射后的 `0.036`（可结合日志
    `Applied output volume: display=... ceiling=... gain=...` 核对）。
-5. 静音 / 取消静音：静音时增益 0，取消后恢复 显示音量 × 上限，且不改变记住的显示音量。
+5. 静音 / 取消静音：静音时增益 0，取消后恢复 `对数曲线(显示音量) × 上限`，且不改变记住的显示音量。
 6. 运行验证时保持静音或把上限调低，避免真实播放造成过大音量（ADR-012）。

@@ -142,16 +142,15 @@ public sealed class AppHost : IAsyncDisposable
             analysisStartDelay: TimeSpan.FromMilliseconds(350));
 
         Player.ConfigureOutput(Settings.Current.OutputDeviceId, Settings.Current.OutputMode);
-        // 音量按“设备 + 模式”记忆，实际增益 = 显示音量 × 模式上限（ADR-033）；
-        // 没有记忆时回落到全局 Volume，因此旧配置行为不变。
+        // 音量按“设备 + 模式”记忆，实际增益 = 对数曲线(显示音量) × 模式上限（ADR-033）；
+        // 没有记忆时回落到全局 Volume。
         var startupVolume = OutputVolumeResolver.ResolveDisplayVolume(
             Settings.Current, Settings.Current.OutputDeviceId, Settings.Current.OutputMode);
         var startupCeiling = OutputVolumeResolver.GetCeiling(Settings.Current, Settings.Current.OutputMode);
-        var startupGain = OutputVolumeResolver.GetEffectiveGain(
-            startupVolume, startupCeiling, Settings.Current.VolumeCurve);
+        var startupGain = OutputVolumeResolver.GetEffectiveGain(startupVolume, startupCeiling);
         Player.Volume = startupGain;
         Logger.Info(
-            $"Initial output volume: {Math.Round(startupVolume * 100)}% display × " +
+            $"Initial output volume: {Math.Round(startupVolume * 100)}% display (log) × " +
             $"{Math.Round(startupCeiling * 100)}% {Settings.Current.OutputMode} ceiling = gain {startupGain:0.###}.");
 
         Logger.Info($"Host initialized in {_lifetime.ElapsedMilliseconds} ms. " +

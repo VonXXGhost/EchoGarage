@@ -185,22 +185,9 @@
                                            FontFamily="{StaticResource MonoFont}" FontSize="12"
                                            Text="{Binding ExclusiveVolumeCeiling, StringFormat={}{0:0}%}" />
                             </Grid>
-                            <TextBlock Text="音量滑块的 100% 对应这里设置的上限：实际输出 = 滑块百分比 × 上限。"
+                            <TextBlock Text="音量滑块的 100% 对应这里设置的上限。"
                                        Foreground="{DynamicResource TextMutedBrush}" FontSize="11" TextWrapping="Wrap"
                                        Margin="90,8,0,0" />
-                            <Grid Margin="0,12,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="90" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="音量曲线" VerticalAlignment="Center"
-                                           Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <ComboBox Grid.Column="1" Width="180" HorizontalAlignment="Left"
-                                          ItemsSource="{Binding VolumeCurveOptions}" SelectedIndex="{Binding VolumeCurveIndex}" />
-                            </Grid>
-                            <TextBlock Text="对数曲线让低音量段调节更平滑；两种曲线下 100% 均对应当前模式上限。"
-                                       Foreground="{DynamicResource TextMutedBrush}" FontSize="11" TextWrapping="Wrap"
-                                       Margin="90,6,0,0" />
                         </StackPanel>
                     </Border>
 

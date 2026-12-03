@@ -561,6 +561,33 @@ public sealed class SettingsTests : IDisposable
     }
 
     [Fact]
+    public async Task Load_IgnoresRemovedVolumeCurveFieldAndCleansUpFile()
+    {
+        await _settings.LoadAsync();
+        _settings.Current.Volume = 0.65;
+        _settings.Current.VolumeCeilings = new OutputVolumeCeilings { Shared = 0.8, Exclusive = 0.4 };
+        await _settings.SaveAsync();
+
+        var json = await File.ReadAllTextAsync(_paths.SettingsFile);
+        var legacyJson = json.Replace(
+            "\"volume\": 0.65,",
+            "\"volume\": 0.65,\r\n  \"volumeCurve\": \"Linear\",",
+            StringComparison.Ordinal);
+        Assert.Contains("volumeCurve", legacyJson, StringComparison.Ordinal);
+        await File.WriteAllTextAsync(_paths.SettingsFile, legacyJson);
+
+        var reloaded = new JsonSettingsService(_paths, new FileLogger(_paths));
+        await reloaded.LoadAsync();
+
+        Assert.Equal(0.65, reloaded.Current.Volume, 6);
+        Assert.Equal(0.8, reloaded.Current.VolumeCeilings.Shared, 6);
+        Assert.Equal(0.4, reloaded.Current.VolumeCeilings.Exclusive, 6);
+
+        var cleanedJson = await File.ReadAllTextAsync(_paths.SettingsFile);
+        Assert.DoesNotContain("volumeCurve", cleanedJson, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task Save_DeviceVolumes_TrimsClampsAndDropsInvalidEntries()
     {
         await _settings.LoadAsync();

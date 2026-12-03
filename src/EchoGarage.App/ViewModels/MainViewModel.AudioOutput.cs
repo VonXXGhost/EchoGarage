@@ -19,36 +19,11 @@ public sealed partial class MainViewModel
     /// <summary>当前音量记忆上下文（设备端点 ID + 模式，ADR-033）；变化时才从记忆加载显示音量。</summary>
     private string? _volumeContextKey;
     private bool _suppressThemeApply;
-    private bool _suppressVolumeCurveApply;
 
     public ObservableCollection<AudioDeviceInfo> Devices { get; }
 
     public IReadOnlyList<string> OutputModeOptions { get; } = ["共享模式", "独占模式"];
-    public IReadOnlyList<string> VolumeCurveOptions { get; } = ["线性（默认）", "对数（低音量更细腻）"];
     public IReadOnlyList<string> ThemeOptions { get; } = ThemeCatalog.All.Select(theme => theme.DisplayName).ToArray();
-
-    [ObservableProperty]
-    private int _volumeCurveIndex;
-
-    partial void OnVolumeCurveIndexChanged(int value)
-    {
-        if (_suppressVolumeCurveApply)
-        {
-            return;
-        }
-
-        var curve = value == 1 ? VolumeCurve.Logarithmic : VolumeCurve.Linear;
-        if (Settings.VolumeCurve == curve)
-        {
-            return;
-        }
-
-        Settings.VolumeCurve = curve;
-        ApplyEffectiveVolume();
-        OnPropertyChanged(nameof(VolumeToolTip));
-        QueueSettingsSave();
-        SetStatus(curve == VolumeCurve.Logarithmic ? "音量曲线已切换为对数曲线" : "音量曲线已切换为线性曲线");
-    }
 
     [ObservableProperty]
     private int _themeIndex;
@@ -91,9 +66,7 @@ public sealed partial class MainViewModel
     /// 音量滑块的悬停提示：显示当前模式下 100% 对应的上限（ADR-033）。
     /// </summary>
     public string VolumeToolTip =>
-        Settings.VolumeCurve == VolumeCurve.Logarithmic
-            ? $"音量 {Math.Round(Volume)}% · {CurrentModeText}音量上限 {Math.Round(CurrentVolumeCeiling * 100)}% · 对数曲线"
-            : $"音量 {Math.Round(Volume)}% · {CurrentModeText}音量上限 {Math.Round(CurrentVolumeCeiling * 100)}%";
+        $"音量 {Math.Round(Volume)}% · {CurrentModeText}音量上限 {Math.Round(CurrentVolumeCeiling * 100)}%";
 
     /// <summary>共享模式的音量上限（百分比 5–100）：音量滑块的 100% 映射到此值。ADR-033。</summary>
     [ObservableProperty]
@@ -300,16 +273,16 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(VolumeToolTip));
     }
 
-    /// <summary>把显示音量 × 当前模式上限写入播放器（静音时写 0）。</summary>
+    /// <summary>把对数曲线映射后的显示音量 × 当前模式上限写入播放器（静音时写 0）。</summary>
     private void ApplyEffectiveVolume()
     {
         var display = Math.Clamp(Volume / 100.0, 0, 1);
         var ceiling = CurrentVolumeCeiling;
-        var gain = OutputVolumeResolver.GetEffectiveGain(display, ceiling, Settings.VolumeCurve);
+        var gain = OutputVolumeResolver.GetEffectiveGain(display, ceiling);
         _host.Player.Volume = IsMuted ? 0 : gain;
         _host.Logger.Debug(
             $"Applied output volume: display={display:0.###} ceiling={ceiling:0.###} " +
-            $"curve={Settings.VolumeCurve} gain={gain:0.###} muted={IsMuted} mode={CurrentOutputMode}.");
+            $"gain={gain:0.###} muted={IsMuted} mode={CurrentOutputMode}.");
     }
 
     private static string BuildVolumeContextKey(string? deviceId, OutputMode mode) =>
@@ -616,14 +589,10 @@ public sealed partial class MainViewModel
             Settings.Volume = _host.Settings.Current.Volume;
             Settings.DeviceVolumes = _host.Settings.Current.DeviceVolumes;
             Settings.VolumeCeilings = _host.Settings.Current.VolumeCeilings;
-            Settings.VolumeCurve = _host.Settings.Current.VolumeCurve;
             Settings.Bpm = _host.Settings.Current.Bpm;
             _host.Bpm.UnloadRuntime();
             RefreshNowPlayingBpmDisplay();
             SyncVolumeCeilingsFromSettings();
-            _suppressVolumeCurveApply = true;
-            VolumeCurveIndex = Settings.VolumeCurve == VolumeCurve.Logarithmic ? 1 : 0;
-            _suppressVolumeCurveApply = false;
             OnPropertyChanged(nameof(VolumeToolTip));
             // 强制接下来的设备刷新按导入的音量记忆重新加载显示音量（ADR-033）。
             _volumeContextKey = null;

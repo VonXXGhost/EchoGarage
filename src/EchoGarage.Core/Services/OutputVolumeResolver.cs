@@ -6,7 +6,7 @@ namespace EchoGarage.Core.Services;
 /// <summary>
 /// 输出音量记忆与音量上限的纯逻辑（ADR-033）。
 /// <para>
-/// 音量滑块显示值（0–1）按模式映射到该模式的上限：实际增益 = 显示音量 × 上限。
+/// 音量滑块显示值（0–1）按对数感知曲线映射到该模式的上限：实际增益 = 对数曲线(显示音量) × 上限。
 /// 每个输出设备分别记住共享 / 独占模式的显示音量；没有记忆时回落到全局
 /// <see cref="AppSettings.Volume"/>。设备键使用当前实际输出的端点 ID，
 /// 因此“跟随系统默认设备”时不同默认设备也各自有音量记忆。
@@ -67,34 +67,25 @@ public static class OutputVolumeResolver
         return Math.Clamp(double.IsFinite(settings.Volume) ? settings.Volume : 0, 0, 1);
     }
 
-    /// <summary>实际输出增益 = 显示音量 × 上限，两者都规范到 0–1。</summary>
-    public static double GetEffectiveGain(double displayVolume, double ceiling) =>
-        GetEffectiveGain(displayVolume, ceiling, VolumeCurve.Linear);
-
     /// <summary>
-    /// 按指定音量曲线把显示音量（0–1）与模式上限（0–1）映射为实际输出线性增益（0–1）。
-    /// 对数模式采用约 48 dB 动态范围的指数感知曲线：0% 严格为 0，100% 严格等于上限。
+    /// 按对数感知曲线把显示音量（0–1）与模式上限（0–1）映射为实际输出线性增益（0–1）。
+    /// 采用约 48 dB 动态范围的指数感知曲线：0% 严格为 0，100% 严格等于上限。
     /// </summary>
-    public static double GetEffectiveGain(double displayVolume, double ceiling, VolumeCurve curve)
+    public static double GetEffectiveGain(double displayVolume, double ceiling)
     {
         var d = Math.Clamp(double.IsFinite(displayVolume) ? displayVolume : 0, 0, 1);
         var c = ClampCeiling(ceiling);
-        if (curve == VolumeCurve.Logarithmic)
+        if (d <= 0)
         {
-            if (d <= 0)
-            {
-                return 0;
-            }
-
-            if (d >= 1)
-            {
-                return c;
-            }
-
-            return ((Math.Pow(10.0, 2.4 * d) - 1.0) / (Math.Pow(10.0, 2.4) - 1.0)) * c;
+            return 0;
         }
 
-        return d * c;
+        if (d >= 1)
+        {
+            return c;
+        }
+
+        return ((Math.Pow(10.0, 2.4 * d) - 1.0) / (Math.Pow(10.0, 2.4) - 1.0)) * c;
     }
 
     /// <summary>

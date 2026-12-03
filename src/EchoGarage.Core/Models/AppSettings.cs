@@ -43,7 +43,7 @@ public sealed class AppSettings
 
     /// <summary>
     /// 全局音量（0–1），也是“该设备/模式还没有记忆”时的回落音量。ADR-033。
-    /// 实际输出增益 = 显示音量 × 对应模式的上限（见 <see cref="VolumeCeilings"/>）。
+    /// 实际输出增益 = 对数曲线(显示音量) × 对应模式的上限（见 <see cref="VolumeCeilings"/>）。
     /// </summary>
     public double Volume { get; set; } = 0.75;
 
@@ -53,9 +53,6 @@ public sealed class AppSettings
 
     /// <summary>按模式配置的音量上限（0–1），默认 100%。ADR-033。</summary>
     public OutputVolumeCeilings VolumeCeilings { get; set; } = new();
-
-    /// <summary>音量曲线模式（线性默认 / 对数感知曲线）。ADR-033。</summary>
-    public VolumeCurve VolumeCurve { get; set; } = VolumeCurve.Linear;
 
     public PlaybackMode PlaybackMode { get; set; } = PlaybackMode.Sequential;
     public SeekBarMode SeekBarMode { get; set; } = SeekBarMode.Slider;

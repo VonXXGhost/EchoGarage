@@ -39,7 +39,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-030](ADR-030-file-association-tolerant-registration.md) | 文件关联注册的容错与 Windows 11 候选来源 | Accepted | 2026-11-21（修订 ADR-008 §3） | 逐个扩展名容错注册（单条失败不再中止整批）、按格式回报结果、注册表异常写日志；候选来源补充 Windows 11 的 `UserChoice` / `OpenWithProgids` 判定 |
 | [ADR-031](ADR-031-now-playing-page-and-cover-glow.md) | 「正在播放」页与封面柔光取色 | Accepted | 2026-11-22 | 顶栏 TAB 切换的平行「正在播放」页：左侧封面 + 元数据 + 标签卡片 + 频谱，右侧播放列表按当前播放顺序快照（不分组、不可排序）；封面柔光用 OKLCH 中位切分取色，无彩/失败回退主题强调色，透明度由主题令牌控制，切歌交叉淡入 |
 | [ADR-032](ADR-032-audio-output-device-hotplug.md) | 输出设备热插拔检测与“上次使用的设备”记忆 | Accepted | 2026-11-22（修订 ADR-009 §8） | 专用后台线程 + `IMMNotificationClient` + 250 ms 去抖 + 10 s 兜底轮询；`OutputDeviceId` 只存用户偏好、缺失时回退系统默认且退出不改写、设备恢复后自动切回；播放中切换设备在后台重建输出并从原位置续播，暂停只释放输出、恢复时再重建 |
-| [ADR-033](ADR-033-output-volume-memory-and-ceiling.md) | 按输出设备与模式记忆音量，并按模式设置音量上限 | Accepted | 2026-11-22（2026-12-02 增补音量曲线） | `Volume` 保留全局回落；`DeviceVolumes` 按“实际端点 ID + 模式”记忆显示音量（无记忆回落全局）；`VolumeCeilings` 按模式设 5%–100% 上限，实际增益支持线性（默认）或可选对数感知曲线（0%→0、100%→上限）；不升 schema，旧配置行为不变 |
+| [ADR-033](ADR-033-output-volume-memory-and-ceiling.md) | 按输出设备与模式记忆音量，并按模式设置音量上限 | Accepted | 2026-11-22（2026-12-03 修订固定对数曲线） | `Volume` 保留全局回落；`DeviceVolumes` 按“实际端点 ID + 模式”记忆显示音量（无记忆回落全局）；`VolumeCeilings` 按模式设 5%–100% 上限，实际增益固定采用 48 dB 对数感知曲线（0%→0、100%→上限，无开关）；不升 schema，旧配置兼容 |
 | [ADR-034](ADR-034-bpm-measurement-and-caching.md) | 「正在播放」页 BPM 测量、ONNX/DirectML 推理、缓存持久化与 Tap 修正 | Accepted | 2026-11-25（2026-11-26 并入分段 BPM 与 schema v6；2026-11-30 增补 10 段上限与渐变段落聚合；2026-12-02 增补规则半速/倍速计入主 BPM 与 100–200 优选） | 「正在播放」页手动「BPM 测量」按钮；ONNX Runtime DirectML GPU 加速 + CPU 回退，内置 `beat_this_small0.onnx`（MIT）并在设置页提供 `final0` 下载安装指引；懒加载 + 60 s 空闲卸载保非 BPM 零影响；SQLite schema v5/v6 新增 `track_bpm_cache` 表（含速度段落明细、渐变起止速度与半速/倍速标记，清空缓存保护手动修正）；默认 1 位小数；标签卡片内联修正含进度条比例可视化 + 明细列表（>10 有效变速段自动隐藏提示；同向连续渐变聚合为一段，整段计一次变速；规则半速/倍速归入主 BPM 不计变速，时长未超一倍时优先取 100–200 BPM 为主速）+ `÷2`/`×2` + OLS Tap 轻点测速 + 可选 ADR-020 无中断写入文件标签（同步修复 M4A `tmpo`） |
 
 ## 相关长期知识（KB）
@@ -87,3 +87,4 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - 2026-12-02：修订 ADR-009 §4：独占模式所有候选格式失败时临时回退共享模式（不改写用户独占设置），记录 `Warn` 日志并通过状态栏提示，仅共享回退也失败时报错。
 - 2026-12-02：增补 ADR-004（经 owner 批准）：SQLite schema v7 为 `playlist_items(TrackPath)` 新增索引 `IX_playlist_items_TrackPath`，加速按路径清理与改名同步。
 - 2026-12-02：增补 ADR-016 §5.5（纯 WinRT COM 互操作集成 Windows SMTC，零新增依赖）与 ADR-033（可选对数音量曲线 `VolumeCurve`，保留模式上限语义与配置向后兼容）。
+- 2026-12-03：按 owner 指示修订 ADR-033：音量调整固定采用 48 dB 对数感知曲线，移除 `VolumeCurve` 设置项与线性曲线分支（旧配置文件中的 `"volumeCurve"` 字段静默忽略并在保存时清理）。

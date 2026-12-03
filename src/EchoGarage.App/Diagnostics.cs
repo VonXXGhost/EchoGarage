@@ -6,6 +6,7 @@ using System.Windows.Threading;
 using EchoGarage.App.Services;
 using EchoGarage.App.ViewModels;
 using EchoGarage.App.Views;
+using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
 
@@ -51,7 +52,7 @@ internal static class Diagnostics
             await main.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         }
 
-        await CaptureWindowAsync(new TextInputWindow("新建播放列表", "播放列表名称", "新播放列表"), directory, "dialog-input.png", main);
+        await CaptureWindowAsync(new TextInputWindow("新建播放列表", "播放列表名称", "新播放列表"), directory, "dialog-input.png", main, host.Logger);
 
         var firstTrack = vm.Tracks.FirstOrDefault()?.Track;
         if (firstTrack is not null)
@@ -71,7 +72,8 @@ internal static class Diagnostics
                 new TagPropertiesWindow([firstTrack], [tags], host.Settings.Current.TagNormalizationRules, host.TagSuggestions),
                 directory,
                 "dialog-tags.png",
-                main);
+                main,
+                host.Logger);
 
             var multiTracks = vm.Tracks.Take(3).Select(r => r.Track).ToList();
             if (multiTracks.Count > 1)
@@ -93,7 +95,8 @@ internal static class Diagnostics
                     new TagPropertiesWindow(multiTracks, multiTags, host.Settings.Current.TagNormalizationRules, host.TagSuggestions),
                     directory,
                     "dialog-tags-multi.png",
-                    main);
+                    main,
+                    host.Logger);
             }
         }
 
@@ -105,22 +108,23 @@ internal static class Diagnostics
                 new SmartRule { Field = "artist", Operator = "contains", Value = "测试" },
                 new SmartRule { Field = "durationSeconds", Operator = "greaterThan", Value = "10" }
             ]
-        }), directory, "dialog-smart.png", main);
+        }), directory, "dialog-smart.png", main, host.Logger);
 
-        await CaptureWindowAsync(new ColumnsWindow(vm.CurrentLayout, vm.Presets.ToList()), directory, "dialog-columns.png", main);
+        await CaptureWindowAsync(new ColumnsWindow(vm.CurrentLayout, vm.Presets.ToList()), directory, "dialog-columns.png", main, host.Logger);
         await CaptureWindowAsync(
             new SearchWindow(new SearchQuery("Demo Artist", [SearchField.Composer, SearchField.Artist])),
             directory,
             "dialog-search.png",
-            main);
-        await CaptureWindowAsync(new FieldGuideWindow(), directory, "dialog-field-guide.png", main);
-        await CaptureWindowAsync(new SettingsWindow(host, vm), directory, "dialog-settings.png", main);
+            main,
+            host.Logger);
+        await CaptureWindowAsync(new FieldGuideWindow(), directory, "dialog-field-guide.png", main, host.Logger);
+        await CaptureWindowAsync(new SettingsWindow(host, vm), directory, "dialog-settings.png", main, host.Logger);
         var settingsPlaybackWindow = new SettingsWindow(host, vm);
         settingsPlaybackWindow.SelectPage("Playback");
-        await CaptureWindowAsync(settingsPlaybackWindow, directory, "dialog-settings-playback.png", main);
+        await CaptureWindowAsync(settingsPlaybackWindow, directory, "dialog-settings-playback.png", main, host.Logger);
         var settingsFilesWindow = new SettingsWindow(host, vm);
         settingsFilesWindow.SelectPage("Files");
-        await CaptureWindowAsync(settingsFilesWindow, directory, "dialog-settings-files.png", main);
+        await CaptureWindowAsync(settingsFilesWindow, directory, "dialog-settings-files.png", main, host.Logger);
         var dialogs = new DialogService(main, host);
 
         // 响度计算 / 调整（ADR-028）：实例化窗口即可验证 XAML 解析与布局，
@@ -128,7 +132,7 @@ internal static class Diagnostics
         var scanRows = vm.Tracks.Take(3).Select(row => new LoudnessScanRowViewModel(row.Track)).ToList();
         if (scanRows.Count > 0)
         {
-            await CaptureWindowAsync(new LoudnessScanWindow(scanRows), directory, "dialog-loudness-scan.png", main);
+            await CaptureWindowAsync(new LoudnessScanWindow(scanRows), directory, "dialog-loudness-scan.png", main, host.Logger);
         }
 
         var adjustmentTrack = vm.Tracks.Select(row => row.Track).FirstOrDefault(track => File.Exists(track.Path));
@@ -140,6 +144,7 @@ internal static class Diagnostics
                 directory,
                 "dialog-loudness-adjust.png",
                 main,
+                host.Logger,
                 delayMs: 7000);
         }
 
@@ -147,12 +152,13 @@ internal static class Diagnostics
             new ConversionSettingsWindow(host.Settings.Current.ConversionPresets, dialogs),
             directory,
             "dialog-conversion-settings.png",
-            main);
-        await CaptureWindowAsync(new ConversionConflictWindow(3), directory, "dialog-conversion-conflict.png", main);
-        await CaptureWindowAsync(new FileAssociationWindow(host), directory, "dialog-associations.png", main);
+            main,
+            host.Logger);
+        await CaptureWindowAsync(new ConversionConflictWindow(3), directory, "dialog-conversion-conflict.png", main, host.Logger);
+        await CaptureWindowAsync(new FileAssociationWindow(host), directory, "dialog-associations.png", main, host.Logger);
         await CaptureWindowAsync(new PlaylistPickerWindow(
             [new Playlist { Id = 2, Name = "测试播放列表" }, new Playlist { Id = 3, Name = "另一个列表" }],
-            "添加到播放列表"), directory, "dialog-picker.png", main);
+            "添加到播放列表"), directory, "dialog-picker.png", main, host.Logger);
 
         host.Logger.Info($"Diagnostic screenshots written to {directory}.");
     }
@@ -181,7 +187,13 @@ internal static class Diagnostics
         }
     }
 
-    private static async Task CaptureWindowAsync(Window window, string directory, string fileName, Window owner, int delayMs = 450)
+    private static async Task CaptureWindowAsync(
+        Window window,
+        string directory,
+        string fileName,
+        Window owner,
+        IAppLogger logger,
+        int delayMs = 450)
     {
         try
         {
@@ -195,8 +207,7 @@ internal static class Diagnostics
         }
         catch (Exception ex)
         {
-            owner.Dispatcher.Invoke(() =>
-                ThemedMessageWindow.Show(owner, ex.ToString(), "Diagnostics", MessageBoxButton.OK, MessageBoxImage.Error));
+            logger.Error($"Diagnostics capture failed for {fileName}", ex);
         }
         finally
         {

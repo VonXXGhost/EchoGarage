@@ -114,11 +114,20 @@ public sealed class OutputVolumeResolverTests
     }
 
     [Fact]
-    public void GetEffectiveGain_MultipliesDisplayByCeiling()
+    public void GetEffectiveGain_UsesLogarithmicCurveAndRespectsCeiling()
     {
-        Assert.Equal(0.25, OutputVolumeResolver.GetEffectiveGain(0.5, 0.5), 6);
-        Assert.Equal(0.025, OutputVolumeResolver.GetEffectiveGain(0.5, OutputVolumeResolver.MinCeiling), 6);
+        Assert.Equal(0.0, OutputVolumeResolver.GetEffectiveGain(0.0, 0.8), 6);
+        Assert.Equal(0.8, OutputVolumeResolver.GetEffectiveGain(1.0, 0.8), 6);
         Assert.Equal(0.0, OutputVolumeResolver.GetEffectiveGain(-0.2, 1.0), 6);
+        Assert.Equal(0.8, OutputVolumeResolver.GetEffectiveGain(1.5, 0.8), 6);
+        Assert.Equal(0.0, OutputVolumeResolver.GetEffectiveGain(double.NaN, 0.8), 6);
+
+        var expectedHalfHalf = ((Math.Pow(10.0, 1.2) - 1.0) / (Math.Pow(10.0, 2.4) - 1.0)) * 0.5;
+        Assert.Equal(expectedHalfHalf, OutputVolumeResolver.GetEffectiveGain(0.5, 0.5), 6);
+        Assert.Equal(
+            ((Math.Pow(10.0, 1.2) - 1.0) / (Math.Pow(10.0, 2.4) - 1.0)) * OutputVolumeResolver.MinCeiling,
+            OutputVolumeResolver.GetEffectiveGain(0.5, OutputVolumeResolver.MinCeiling),
+            6);
     }
 
     [Fact]
@@ -233,32 +242,21 @@ public sealed class OutputVolumeResolverTests
     }
 
     [Fact]
-    public void GetEffectiveGain_Logarithmic_PreservesEndpointsAndCeiling()
+    public void GetEffectiveGain_IsPerceptuallyQuieterAtMidpointAndMonotonic()
     {
-        Assert.Equal(0.0, OutputVolumeResolver.GetEffectiveGain(0.0, 0.8, VolumeCurve.Logarithmic), 6);
-        Assert.Equal(0.8, OutputVolumeResolver.GetEffectiveGain(1.0, 0.8, VolumeCurve.Logarithmic), 6);
-        Assert.Equal(0.0, OutputVolumeResolver.GetEffectiveGain(-0.5, 0.8, VolumeCurve.Logarithmic), 6);
-        Assert.Equal(0.8, OutputVolumeResolver.GetEffectiveGain(1.5, 0.8, VolumeCurve.Logarithmic), 6);
-        Assert.Equal(0.0, OutputVolumeResolver.GetEffectiveGain(double.NaN, 0.8, VolumeCurve.Logarithmic), 6);
-    }
-
-    [Fact]
-    public void GetEffectiveGain_Logarithmic_IsPerceptuallyQuieterAtMidpointAndMonotonic()
-    {
-        var linearMid = OutputVolumeResolver.GetEffectiveGain(0.5, 1.0, VolumeCurve.Linear);
-        var logMid = OutputVolumeResolver.GetEffectiveGain(0.5, 1.0, VolumeCurve.Logarithmic);
+        var logMid = OutputVolumeResolver.GetEffectiveGain(0.5, 1.0);
 
         var expectedMid = (Math.Pow(10.0, 1.2) - 1.0) / (Math.Pow(10.0, 2.4) - 1.0);
         Assert.Equal(expectedMid, logMid, 6);
-        Assert.True(logMid > 0 && logMid < linearMid);
+        Assert.True(logMid > 0 && logMid < 0.5);
 
         // 严格单调递增，且按上限等比例缩放
         var prev = 0.0;
         for (var i = 1; i <= 10; i++)
         {
             var display = i / 10.0;
-            var full = OutputVolumeResolver.GetEffectiveGain(display, 1.0, VolumeCurve.Logarithmic);
-            var halved = OutputVolumeResolver.GetEffectiveGain(display, 0.5, VolumeCurve.Logarithmic);
+            var full = OutputVolumeResolver.GetEffectiveGain(display, 1.0);
+            var halved = OutputVolumeResolver.GetEffectiveGain(display, 0.5);
             Assert.True(full > prev);
             Assert.Equal(full * 0.5, halved, 6);
             prev = full;

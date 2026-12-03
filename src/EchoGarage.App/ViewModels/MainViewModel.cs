@@ -108,9 +108,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         InitializeVolumeState();
-        _suppressVolumeCurveApply = true;
-        VolumeCurveIndex = Settings.VolumeCurve == VolumeCurve.Logarithmic ? 1 : 0;
-        _suppressVolumeCurveApply = false;
         _suppressThemeApply = true;
         ThemeIndex = (int)Settings.Theme;
         _suppressThemeApply = false;

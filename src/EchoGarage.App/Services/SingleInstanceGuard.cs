@@ -178,12 +178,14 @@ public static class FileArgumentParser
 
             if (arg.StartsWith("--", StringComparison.Ordinal))
             {
-                // --visualizer 后面跟 2–3 个位置参数（音频、截图、可选秒数），它们都不是“启动时打开的文件”。
-                skipPositionalUntilSwitch = string.Equals(arg, "--visualizer", StringComparison.OrdinalIgnoreCase);
+                // --visualizer / --waveform 后面跟 2–3 个位置参数（音频、截图、可选秒数），它们都不是“启动时打开的文件”。
+                skipPositionalUntilSwitch = string.Equals(arg, "--visualizer", StringComparison.OrdinalIgnoreCase) ||
+                                            string.Equals(arg, "--waveform", StringComparison.OrdinalIgnoreCase);
                 skipNext = string.Equals(arg, "--screenshot", StringComparison.OrdinalIgnoreCase) ||
                            string.Equals(arg, "--screenshot-all", StringComparison.OrdinalIgnoreCase) ||
                            string.Equals(arg, "--play-file", StringComparison.OrdinalIgnoreCase) ||
-                           string.Equals(arg, "--seek-seconds", StringComparison.OrdinalIgnoreCase);
+                           string.Equals(arg, "--seek-seconds", StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(arg, "--search", StringComparison.OrdinalIgnoreCase);
                 continue;
             }
 
