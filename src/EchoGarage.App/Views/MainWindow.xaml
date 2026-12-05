@@ -81,7 +81,7 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ListViewItem">
                         <Border x:Name="RowRoot" Background="{TemplateBinding Background}" CornerRadius="7"
-                                Padding="8,6" SnapsToDevicePixels="True">
+                                Padding="2,6,8,6" SnapsToDevicePixels="True">
                             <ContentPresenter />
                         </Border>
                         <ControlTemplate.Triggers>
@@ -1743,7 +1743,9 @@
                                 <DataTemplate>
                                     <Grid>
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="22" />
+                                            <!-- 30px 容纳 “1.01” 这类四位等宽序号并留出呼吸空间；
+                                                 行左内边距 2px，使序号与上方列表标题左对齐。 -->
+                                            <ColumnDefinition Width="30" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
@@ -1753,6 +1755,7 @@
                                         <TextBlock Grid.Column="0" Text="{Binding IndexDisplay}" FontSize="10.5"
                                                    FontFamily="{StaticResource MonoFont}"
                                                    Foreground="{DynamicResource TextMutedBrush}"
+                                                   TextAlignment="Center"
                                                    VerticalAlignment="Center">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
@@ -1766,6 +1769,7 @@
                                         </TextBlock>
                                         <TextBlock Grid.Column="0" Text="♪" FontSize="11"
                                                    Foreground="{DynamicResource AccentBrush}"
+                                                   TextAlignment="Center"
                                                    VerticalAlignment="Center">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
