@@ -29,6 +29,26 @@ public sealed class NowPlayingGlowService
         return CoverPaletteThemeMapper.Map(raw, CreateProfile());
     }
 
+    /// <summary>
+    /// 丢弃一张封面的取色缓存。手动刷新封面缓存时，解码后的图片会换新，但缓存键
+    /// （路径 + 修改戳 + 大小）可能没变，必须显式忘掉旧的调色板，否则柔光会沿用旧图的颜色。
+    /// </summary>
+    public void Forget(string cacheKey)
+    {
+        lock (_gate)
+        {
+            if (!_rawPalettes.Remove(cacheKey))
+            {
+                return;
+            }
+
+            if (_recentKeys.Find(cacheKey) is { } node)
+            {
+                _recentKeys.Remove(node);
+            }
+        }
+    }
+
     /// <summary>主题切换后只重做「原始色 → 当前主题」的映射；未缓存时返回 null，由调用方重新取色。</summary>
     public CoverPalette? Remap(string cacheKey)
     {

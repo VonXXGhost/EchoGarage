@@ -199,6 +199,61 @@ public sealed class CoverImageTests
         Assert.Equal(1, cache.EnsureCalls);
     }
 
+    [Fact]
+    public async Task CoverImageService_Invalidate_DropsInFlightLoadAndReloads()
+    {
+        using var workspace = new TempWorkspace();
+        var paths = new AppPaths(workspace.Combine("state"));
+        paths.EnsureCreated();
+        var logger = new FileLogger(paths);
+
+        var coverFile = workspace.Combine("cover.png");
+        byte[] pngBytes =
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+            0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x60,
+            0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x87, 0xB8,
+            0x14, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+            0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+        ];
+        await File.WriteAllBytesAsync(coverFile, pngBytes);
+
+        var cache = new BlockingCoverCache(workspace.Root, coverFile);
+        using var service = new CoverImageService(cache, logger);
+        var request = new CoverRequest(
+            workspace.Combine("track.flac"),
+            "test-album-key",
+            DateTime.UtcNow,
+            1024);
+
+        var first = service.GetAsync(request, 64);
+        await cache.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Manual cover refresh invalidates while the old decode is still in flight. The
+        // follow-up request must start a new load instead of joining the stale one.
+        service.Invalidate("test-album-key");
+        var second = service.GetAsync(request, 64);
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (Volatile.Read(ref cache.EnsureCalls) < 2 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        cache.Release.TrySetResult(coverFile);
+        Assert.NotNull(await first);
+        Assert.NotNull(await second);
+        Assert.Equal(2, cache.EnsureCalls);
+
+        // The invalidated (old) load must not poison the memory cache with its result.
+        Assert.NotNull(await service.GetAsync(request, 64));
+        Assert.Equal(2, cache.EnsureCalls);
+    }
+
     private sealed class BlockingCoverCache(string directory, string coverFile) : ICoverCache
     {
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

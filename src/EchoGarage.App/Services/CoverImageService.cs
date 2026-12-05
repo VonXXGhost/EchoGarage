@@ -31,6 +31,11 @@ public sealed class CoverImageService : IDisposable
     private readonly IAppLogger _logger;
     private readonly ConcurrentDictionary<string, BitmapSource?> _images = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<BitmapSource?>>> _inFlight = new(StringComparer.Ordinal);
+
+    // 每次 Invalidate / Clear 都给受影响的键递增版本号：已经开始的加载任务只能把结果交给
+    // 当时的调用者，不能把旧图（或旧“无封面”结论）写回缓存，否则手动刷新会被并发中的
+    // 旧解码覆盖，界面看起来“刷新了但还是旧封面”。
+    private readonly ConcurrentDictionary<string, long> _keyVersions = new(StringComparer.Ordinal);
     private readonly CoverCacheBudget _budget = new(MemoryCacheByteLimit, MemoryCacheEntryLimit);
     private readonly object _lruGate = new();
     private readonly SemaphoreSlim _concurrency = new(3, 3);
@@ -57,6 +62,8 @@ public sealed class CoverImageService : IDisposable
 
     public void ClearMemoryCache()
     {
+        BumpVersions(_images.Keys);
+        BumpVersions(_inFlight.Keys);
         _images.Clear();
         _inFlight.Clear();
         lock (_lruGate)
@@ -72,9 +79,11 @@ public sealed class CoverImageService : IDisposable
             return;
         }
 
-        foreach (var key in _images.Keys.Where(k => k.EndsWith("|" + coverKey, StringComparison.Ordinal)).ToList())
+        var suffix = "|" + coverKey;
+        foreach (var key in _images.Keys.Where(k => k.EndsWith(suffix, StringComparison.Ordinal)).ToList())
         {
             _images.TryRemove(key, out _);
+            BumpVersion(key);
 
             // 同步摘除 LRU 节点，否则账本里会堆积已经没有对应图片的僵尸条目。
             lock (_lruGate)
@@ -82,7 +91,29 @@ public sealed class CoverImageService : IDisposable
                 _budget.Remove(key);
             }
         }
+
+        // 正在提取 / 解码同一封面的任务也一并摘掉：之后的请求必须重新读文件，
+        // 而不是复用 Invalidate 之前就启动的旧任务。
+        foreach (var key in _inFlight.Keys.Where(k => k.EndsWith(suffix, StringComparison.Ordinal)).ToList())
+        {
+            BumpVersion(key);
+            _inFlight.TryRemove(key, out _);
+        }
     }
+
+    private void BumpVersion(string memoryKey) =>
+        _keyVersions.AddOrUpdate(memoryKey, 1, static (_, current) => current + 1);
+
+    private void BumpVersions(IEnumerable<string> memoryKeys)
+    {
+        foreach (var key in memoryKeys.ToList())
+        {
+            BumpVersion(key);
+        }
+    }
+
+    private long ReadVersion(string memoryKey) =>
+        _keyVersions.TryGetValue(memoryKey, out var version) ? version : 0;
 
     public async Task<BitmapSource?> GetAsync(CoverRequest request, int decodeWidth, CancellationToken cancellationToken = default)
     {
@@ -118,6 +149,7 @@ public sealed class CoverImageService : IDisposable
         int decodeWidth,
         CancellationToken cancellationToken)
     {
+        var version = ReadVersion(memoryKey);
         try
         {
             if (_images.TryGetValue(memoryKey, out var cached))
@@ -152,7 +184,15 @@ public sealed class CoverImageService : IDisposable
                 if (path is null)
                 {
                     // The cache confirmed there is no artwork for this track (negative marker).
-                    Remember(memoryKey, null);
+                    if (ReadVersion(memoryKey) == version)
+                    {
+                        Remember(memoryKey, null);
+                    }
+                    else
+                    {
+                        _logger.Debug($"Cover load discarded (invalidated): {request.TrackPath}");
+                    }
+
                     return null;
                 }
 
@@ -179,7 +219,17 @@ public sealed class CoverImageService : IDisposable
                     return null;
                 }
 
-                Remember(memoryKey, bitmap);
+                if (ReadVersion(memoryKey) == version)
+                {
+                    Remember(memoryKey, bitmap);
+                }
+                else
+                {
+                    // 刷新已经清掉这张封面并重新加载：旧任务的结果只能交给当时的调用者，
+                    // 不能覆盖刷新后的新图。
+                    _logger.Debug($"Cover load discarded (invalidated): {request.TrackPath}");
+                }
+
                 return bitmap;
             }
             finally

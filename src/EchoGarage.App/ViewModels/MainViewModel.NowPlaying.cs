@@ -1045,12 +1045,15 @@ public sealed partial class MainViewModel
     /// 直到新封面解码完成由视图交叉淡入（CrossFadeImage），切歌因此不会闪白或硬切。
     /// 新曲目没有封面时，加载完成会把 CurrentCover 置空，视图再淡出旧图露出占位符。
     /// </summary>
-    private void BeginNowPlayingCoverLoad(Track track)
+    private void BeginNowPlayingCoverLoad(Track track) => _ = ReloadNowPlayingCoverAsync(track);
+
+    /// <summary>可等待版本：手动刷新封面缓存时先等新图加载完，再收尾（避免 SMTC 缩略图先被清空）。</summary>
+    private async Task ReloadNowPlayingCoverAsync(Track track)
     {
         var version = ++_nowPlayingCoverVersion;
         // 有旧封面时转圈会被 ShowCoverLoadingSpinner 隐藏，这里照常置位以覆盖首图尚无封面的情况。
         IsNowPlayingCoverLoading = true;
-        _ = LoadNowPlayingCoverAsync(track, version);
+        await LoadNowPlayingCoverAsync(track, version);
     }
 
     private async Task LoadNowPlayingCoverAsync(Track track, int version)
@@ -1190,9 +1193,9 @@ public sealed partial class MainViewModel
     /// Loads the larger cover used by album group headers. 512px keeps the art sharp at
     /// the maximum grouped cover size (320 DIP) even on 150% DPI, and the cache is bounded.
     /// </summary>
-    public async Task LoadGroupCoverAsync(TrackRowViewModel row)
+    public async Task LoadGroupCoverAsync(TrackRowViewModel row, bool force = false)
     {
-        if (row.GroupCoverImage is not null)
+        if (!force && row.GroupCoverImage is not null)
         {
             return;
         }
@@ -1200,6 +1203,11 @@ public sealed partial class MainViewModel
         var track = row.Track;
         if (string.IsNullOrWhiteSpace(track.CoverKey))
         {
+            if (force)
+            {
+                row.GroupCoverImage = null;
+            }
+
             return;
         }
 
@@ -1207,10 +1215,14 @@ public sealed partial class MainViewModel
         {
             var image = await _host.CoverImages.GetAsync(new CoverRequest(track.Path, track.CoverKey,
                 track.ModifiedAtUtc, track.FileSize), GroupCoverDecodeWidth);
-            if (image is not null)
+            // force 时即使新结果是 null 也要写回，手动刷新后图片被删掉 / 变成缺失必须能清掉旧图。
+            if (image is not null || force)
             {
                 row.GroupCoverImage = image;
-                TrackVisibleGroupCover(row);
+                if (image is not null)
+                {
+                    TrackVisibleGroupCover(row);
+                }
             }
         }
         catch (Exception ex)
@@ -1310,6 +1322,11 @@ public sealed partial class MainViewModel
         var track = row.Track;
         if (string.IsNullOrWhiteSpace(track.CoverKey))
         {
+            if (force)
+            {
+                row.CoverImage = null;
+            }
+
             return;
         }
 
@@ -1317,7 +1334,9 @@ public sealed partial class MainViewModel
         {
             var image = await _host.CoverImages.GetAsync(new CoverRequest(track.Path, track.CoverKey,
                 track.ModifiedAtUtc, track.FileSize), RowCoverDecodeWidth);
-            if (image is not null)
+            // force 时即使新结果是 null 也要写回：标签里删掉封面、或外部封面文件被删除后，
+            // 刷新必须让旧图消失，而不是继续显示已经不存在的封面。
+            if (image is not null || force)
             {
                 row.CoverImage = image;
             }

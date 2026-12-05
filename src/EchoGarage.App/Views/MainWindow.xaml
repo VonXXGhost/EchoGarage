@@ -128,6 +128,14 @@
                     Visibility="{Binding DataContext.IsGroupedViewActive, RelativeSource={RelativeSource AncestorType=Window},
                                          Converter={StaticResource InverseBoolToVisibility}}">
                 <Image Source="{Binding CoverImage}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality" />
+                <Border.ToolTip>
+                    <TextBlock Text="右键可刷新这首歌的封面缓存" />
+                </Border.ToolTip>
+                <Border.ContextMenu>
+                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+                        <MenuItem Header="刷新歌曲封面缓存" Click="OnRefreshRowCoverCacheClick" />
+                    </ContextMenu>
+                </Border.ContextMenu>
             </Border>
         </DataTemplate>
 
@@ -280,6 +288,14 @@
                                         Unloaded="OnGroupCoverUnloaded">
                                     <Image Source="{Binding Items[0].GroupCoverImage}" Stretch="UniformToFill"
                                            RenderOptions.BitmapScalingMode="HighQuality" />
+                                    <Border.ToolTip>
+                                        <TextBlock Text="右键可刷新这个分组的封面缓存" />
+                                    </Border.ToolTip>
+                                    <Border.ContextMenu>
+                                        <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+                                            <MenuItem Header="刷新分组封面缓存" Click="OnRefreshGroupCoverCacheClick" />
+                                        </ContextMenu>
+                                    </Border.ContextMenu>
                                 </Border>
                                 <ItemsPresenter Grid.Column="1" />
                             </Grid>

@@ -278,6 +278,40 @@ public sealed class TagAndCoverTests : IDisposable
     }
 
     [Fact]
+    public async Task CoverCache_AlbumKey_KeepsReplacedFolderCoverUntilExplicitInvalidate()
+    {
+        var paths = new AppPaths(_workspace.Combine("state"));
+        paths.EnsureCreated();
+        var logger = new FileLogger(paths);
+        var cache = new FileCoverCache(paths.DefaultCacheDirectory, logger);
+
+        var folder = _workspace.CreateFolder("folder-cover");
+        var track = TestAudio.CreateWav(Path.Combine(folder, "song.wav"));
+        // No embedded artwork: the folder cover is the only source, and the album key is shared
+        // by every track of the album, so it ignores the individual track's mtime/size stamp.
+        var coverPath = Path.Combine(folder, "cover.png");
+        byte[] oldArtwork = [1, 2, 3, 4];
+        byte[] newArtwork = [9, 8, 7, 6, 5];
+        await File.WriteAllBytesAsync(coverPath, oldArtwork);
+
+        var info = new FileInfo(track);
+        var key = CoverKeyFactory.ForTrack(track, "album", "artist");
+        var resolved = await cache.EnsureAsync(new CoverRequest(track, key, info.LastWriteTimeUtc, info.Length));
+        Assert.NotNull(resolved);
+        Assert.Equal(oldArtwork, await File.ReadAllBytesAsync(resolved!));
+
+        // Simulates replacing cover.jpg outside the app while the track file is untouched.
+        await File.WriteAllBytesAsync(coverPath, newArtwork);
+        var beforeRefresh = await cache.EnsureAsync(new CoverRequest(track, key, info.LastWriteTimeUtc, info.Length));
+        Assert.Equal(oldArtwork, await File.ReadAllBytesAsync(beforeRefresh!));
+
+        cache.Invalidate(key);
+        var afterRefresh = await cache.EnsureAsync(new CoverRequest(track, key, info.LastWriteTimeUtc, info.Length));
+        Assert.NotNull(afterRefresh);
+        Assert.Equal(newArtwork, await File.ReadAllBytesAsync(afterRefresh!));
+    }
+
+    [Fact]
     public async Task CoverCache_AlbumKey_SurvivesDifferentTrackStamps()
     {
         var paths = new AppPaths(_workspace.Combine("state"));

@@ -1802,6 +1802,29 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void OnRefreshRowCoverCacheClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { DataContext: TrackRowViewModel row })
+        {
+            await _vm.RefreshRowCoverCacheAsync(row);
+        }
+    }
+
+    private async void OnRefreshGroupCoverCacheClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { DataContext: CollectionViewGroup group })
+        {
+            return;
+        }
+
+        // 组封面绑定的是 Items[0]，刷新也必须以第一行为准；用其它行会失效错误的封面键。
+        var first = group.Items.OfType<TrackRowViewModel>().FirstOrDefault();
+        if (first is not null)
+        {
+            await _vm.RefreshGroupCoverCacheAsync(first);
+        }
+    }
+
     private void OnSourceSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (SourceList.SelectedItem is SourceNodeViewModel node && !ReferenceEquals(node, _vm.SelectedSource))
