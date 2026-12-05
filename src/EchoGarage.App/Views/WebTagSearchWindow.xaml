@@ -39,6 +39,30 @@
             </Style.Triggers>
         </Style>
 
+        <!-- 搜索结果不理想时的 Google 兜底文字链：常驻次要位置，悬停提亮 -->
+        <Style x:Key="GoogleFallbackLinkButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="Transparent" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter VerticalAlignment="Center" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
         <Style x:Key="StepBase" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
             <Setter Property="FontSize" Value="12" />
@@ -666,9 +690,20 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <TextBlock Grid.Column="0" Text="{Binding WriteHint}" Style="{StaticResource MutedText}"
-                       Visibility="{Binding HasWriteHint, Converter={StaticResource BoolToVisibility}}"
-                       VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0" />
+            <!-- 左栏：写入提示（第三步）与 Google 兜底链接（第二步）不会同时出现；
+                 用 StackPanel 而非同一格叠放，避免从第三步返回第二步时残留提示与链接重叠。 -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Margin="0,0,16,0" VerticalAlignment="Center">
+                <TextBlock Text="{Binding WriteHint}" Style="{StaticResource MutedText}"
+                           Visibility="{Binding HasWriteHint, Converter={StaticResource BoolToVisibility}}"
+                           VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0" />
+
+                <!-- 第二步左下角：结果不理想时改用 Google 搜索当前关键词（自动去掉连字符） -->
+                <Button Content="没有结果？点我谷歌搜索" Style="{StaticResource GoogleFallbackLinkButton}"
+                        VerticalAlignment="Center"
+                        Command="{Binding OpenGoogleSearchCommand}"
+                        Visibility="{Binding IsStep2, Converter={StaticResource BoolToVisibility}}"
+                        ToolTip="用系统浏览器在 Google 搜索当前关键词；连字符会自动去掉，避免被 Google 当成排除语法" />
+            </StackPanel>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
                         Visibility="{Binding IsStep1, Converter={StaticResource BoolToVisibility}}">

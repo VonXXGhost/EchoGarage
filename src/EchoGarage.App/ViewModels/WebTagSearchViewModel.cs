@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Windows.Media;
@@ -346,6 +347,32 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         => !IsBusy
            && Step == 2
            && Results.Any(r => r.Thumbnail is null && !string.IsNullOrWhiteSpace(r.Item.ArtworkUrl));
+
+    /// <summary>第二步左下角的兜底入口：用系统浏览器在 Google 搜索当前关键词。</summary>
+    [RelayCommand(CanExecute = nameof(CanOpenGoogleSearch))]
+    private void OpenGoogleSearch()
+    {
+        var url = GoogleSearchUrl.Build(Keyword);
+        if (url.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            _logger.Info($"已在默认浏览器打开 Google 搜索：{GoogleSearchUrl.NormalizeKeyword(Keyword)}");
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"打开默认浏览器失败：{ex.Message}");
+            ShowMessage($"无法打开默认浏览器：{ex.Message}", "Web 标签搜索", isError: true);
+        }
+    }
+
+    // Google 会把连字符当成排除语法，Build 内部会先去掉；这里同步判断以避免打开空搜索。
+    private bool CanOpenGoogleSearch()
+        => !IsBusy && Step == 2 && GoogleSearchUrl.NormalizeKeyword(Keyword).Length > 0;
 
     [RelayCommand(CanExecute = nameof(CanToggleManualLink))]
     private void ToggleManualLink() => IsManualLinkOpen = !IsManualLinkOpen;
@@ -1737,6 +1764,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         BackCommand.NotifyCanExecuteChanged();
         GoToMatchCommand.NotifyCanExecuteChanged();
         RetryThumbnailsCommand.NotifyCanExecuteChanged();
+        OpenGoogleSearchCommand.NotifyCanExecuteChanged();
         ToggleManualLinkCommand.NotifyCanExecuteChanged();
         UseManualLinkCommand.NotifyCanExecuteChanged();
         WriteCommand.NotifyCanExecuteChanged();
