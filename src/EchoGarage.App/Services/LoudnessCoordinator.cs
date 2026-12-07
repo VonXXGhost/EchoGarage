@@ -253,7 +253,7 @@ public sealed class LoudnessCoordinator
 
             var summary = canceled
                 ? $"已取消（完成 {finished}/{rows.Count}）"
-                : $"完成 {success} 个，失败 {failed} 个，用时 {FormatElapsed(elapsed)}，平均 {speed:0.0} 倍实时";
+                : $"完成 {success} 个，失败 {failed} 个，用时 {FormatElapsed(elapsed)}";
 
             window.Complete(summary, canceled);
             _scanRunning = false;

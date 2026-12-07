@@ -20,7 +20,7 @@
 
         <StackPanel Grid.Row="0">
             <TextBlock Text="响度计算" Style="{StaticResource SectionLabel}" Margin="0,0,0,4" />
-            <TextBlock Text="对所选歌曲做 EBU R128 / BS.1770 响度测量（只读分析，不会修改音频文件）。"
+            <TextBlock Text="EBU R128 / BS.1770 响度测量"
                        Foreground="{DynamicResource TextMutedBrush}"
                        FontSize="11" />
         </StackPanel>
@@ -95,7 +95,7 @@
                     </DataGridTextColumn.ElementStyle>
                 </DataGridTextColumn>
 
-                <DataGridTextColumn Header="LRA LU" Width="60"
+                <DataGridTextColumn Header="LRA LU" Width="76"
                                     Binding="{Binding LoudnessRangeText}"
                                     SortMemberPath="LoudnessRange">
                     <DataGridTextColumn.ElementStyle>
