@@ -45,4 +45,49 @@ public sealed class TagSuggestionMatcherTests
         Assert.Equal(["Alpha", "Alpine"], matches);
         Assert.Empty(TagSuggestionMatcher.Match(["Alpha"], "al", 0));
     }
+
+    [Fact]
+    public void MatchWithPriority_PutsPrimaryListBeforeSecondaryList()
+    {
+        var matches = TagSuggestionMatcher.MatchWithPriority(
+            ["Future Bass", "Hardcore"],
+            ["Hard Techno", "Happy Hardcore"],
+            "har");
+
+        Assert.Equal(["Hardcore", "Hard Techno", "Happy Hardcore"], matches);
+    }
+
+    [Fact]
+    public void MatchWithPriority_PrimaryContainsBeatSecondaryPrefix()
+    {
+        var matches = TagSuggestionMatcher.MatchWithPriority(
+            ["Acid House"],
+            ["House Music"],
+            "house");
+
+        Assert.Equal(["Acid House", "House Music"], matches);
+    }
+
+    [Fact]
+    public void MatchWithPriority_DeduplicatesAcrossLists()
+    {
+        var matches = TagSuggestionMatcher.MatchWithPriority(
+            ["House"],
+            ["house", "House Music"],
+            "hou");
+
+        Assert.Equal(["House", "House Music"], matches);
+    }
+
+    [Fact]
+    public void MatchWithPriority_RespectsLimit()
+    {
+        var matches = TagSuggestionMatcher.MatchWithPriority(
+            ["Alpha", "Alpine"],
+            ["Alps", "Alto"],
+            "al",
+            3);
+
+        Assert.Equal(["Alpha", "Alpine", "Alps"], matches);
+    }
 }

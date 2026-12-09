@@ -101,6 +101,9 @@
                     </Grid.RowDefinitions>
                 </Grid>
 
+                <TextBlock x:Name="GenreDictionaryStatusText" Foreground="{DynamicResource TextSecondaryBrush}"
+                           FontSize="11" TextWrapping="Wrap" Margin="0,-2,0,8" Visibility="Collapsed" />
+
                 <TextBlock x:Name="ExtraTagsHeader" Text="其他标签" Style="{StaticResource SectionLabel}"
                            Margin="0,18,0,8" />
                 <Border x:Name="ExtraTagsPanel" Background="{DynamicResource PanelBackgroundBrush}"

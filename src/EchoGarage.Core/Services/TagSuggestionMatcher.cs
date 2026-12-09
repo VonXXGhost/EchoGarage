@@ -18,15 +18,22 @@ public static class TagSuggestionMatcher
     public static IReadOnlyList<string> Match(
         IReadOnlyList<string> candidates,
         string? input,
+        int limit = DefaultLimit) =>
+        MatchWithPriority(candidates, [], input, limit);
+
+    /// <summary>
+    /// 两级候选匹配：先返回 <paramref name="primary"/> 的前缀命中与包含命中，
+    /// 再补充 <paramref name="secondary"/> 中尚未重复的值。流派字段用它在
+    /// 流派字典与媒体库历史值之间保持“字典优先”的展示顺序。
+    /// </summary>
+    public static IReadOnlyList<string> MatchWithPriority(
+        IReadOnlyList<string> primary,
+        IReadOnlyList<string> secondary,
+        string? input,
         int limit = DefaultLimit)
     {
-        if (candidates.Count == 0 || limit <= 0)
-        {
-            return [];
-        }
-
         var query = input?.Trim() ?? string.Empty;
-        if (query.Length == 0)
+        if (limit <= 0 || query.Length == 0 || (primary.Count == 0 && secondary.Count == 0))
         {
             return [];
         }
@@ -34,46 +41,41 @@ public static class TagSuggestionMatcher
         var results = new List<string>(Math.Min(limit, 16));
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // 第一轮：前缀命中（输入越多，前缀匹配越接近用户目标）。
-        foreach (var candidate in candidates)
-        {
-            if (results.Count >= limit)
-            {
-                return results;
-            }
-
-            var value = candidate?.Trim() ?? string.Empty;
-            if (value.Length == 0 || !value.StartsWith(query, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (seen.Add(value))
-            {
-                results.Add(value);
-            }
-        }
-
-        // 第二轮：仅包含（例如输入 "rock" 命中 "Classic Rock"）。
-        foreach (var candidate in candidates)
-        {
-            if (results.Count >= limit)
-            {
-                break;
-            }
-
-            var value = candidate?.Trim() ?? string.Empty;
-            if (value.Length == 0 || !value.Contains(query, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (seen.Add(value))
-            {
-                results.Add(value);
-            }
-        }
-
+        // 字典优先：primary 的两轮匹配都排在 secondary 之前。
+        AddMatches(primary, prefixOnly: true);
+        AddMatches(primary, prefixOnly: false);
+        AddMatches(secondary, prefixOnly: true);
+        AddMatches(secondary, prefixOnly: false);
         return results;
+
+        void AddMatches(IReadOnlyList<string> source, bool prefixOnly)
+        {
+            foreach (var candidate in source)
+            {
+                if (results.Count >= limit)
+                {
+                    return;
+                }
+
+                var value = candidate?.Trim() ?? string.Empty;
+                if (value.Length == 0)
+                {
+                    continue;
+                }
+
+                var matched = prefixOnly
+                    ? value.StartsWith(query, StringComparison.OrdinalIgnoreCase)
+                    : value.Contains(query, StringComparison.OrdinalIgnoreCase);
+                if (!matched)
+                {
+                    continue;
+                }
+
+                if (seen.Add(value))
+                {
+                    results.Add(value);
+                }
+            }
+        }
     }
 }

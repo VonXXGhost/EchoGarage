@@ -35,6 +35,20 @@ public sealed class SettingsTests : IDisposable
     }
 
     [Fact]
+    public async Task Save_RoundTripsGenreDictionary_AndNormalizesEntries()
+    {
+        await _settings.LoadAsync();
+        _settings.Current.GenreDictionary = ["  Hardcore  ", "future  bass", "HARDCORE", "", "dnb"];
+
+        await _settings.SaveAsync();
+
+        var reloaded = new JsonSettingsService(_paths, new FileLogger(_paths));
+        await reloaded.LoadAsync();
+
+        Assert.Equal(["Hardcore", "future bass", "dnb"], reloaded.Current.GenreDictionary);
+    }
+
+    [Fact]
     public async Task Load_MissingPlaybackModeDefaultsToSequential()
     {
         await _settings.LoadAsync();

@@ -57,6 +57,7 @@ public partial class SettingsWindow : ThemedWindow
         UpdateAssociationStatus();
         PopulateWebTagSettings();
         PopulateVisualizer();
+        PopulateGenreDictionary();
         PopulateTagNormalizationRules();
         SelectDefaultSettingsPage();
     }
@@ -79,7 +80,7 @@ public partial class SettingsWindow : ThemedWindow
         return $"EchoGarage v{version}";
     }
 
-    /// <summary>诊断截图用：按导航 Tag 选中设置页（Appearance/Playback/Hotkeys/Library/Files/Network/About）。</summary>
+    /// <summary>诊断截图用：按导航 Tag 选中设置页（Appearance/Playback/Hotkeys/Library/Files/About）。</summary>
     public void SelectPage(string tag)
     {
         foreach (var item in SettingsNav.Items)
@@ -128,7 +129,6 @@ public partial class SettingsWindow : ThemedWindow
         PageHotkeys.Visibility = tag == "Hotkeys" ? Visibility.Visible : Visibility.Collapsed;
         PageLibrary.Visibility = tag == "Library" ? Visibility.Visible : Visibility.Collapsed;
         PageFiles.Visibility = tag == "Files" ? Visibility.Visible : Visibility.Collapsed;
-        PageNetwork.Visibility = tag == "Network" ? Visibility.Visible : Visibility.Collapsed;
         PageAbout.Visibility = tag == "About" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPageScroll?.ScrollToTop();
     }
@@ -140,7 +140,6 @@ public partial class SettingsWindow : ThemedWindow
         PageHotkeys,
         PageLibrary,
         PageFiles,
-        PageNetwork,
         PageAbout
     ];
 

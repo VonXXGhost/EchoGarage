@@ -205,6 +205,8 @@ public sealed class JsonSettingsService : ISettingsService
         settings.LibraryLayout = ViewLayoutFactory.Normalize(settings.LibraryLayout);
         settings.ColumnPresets ??= [];
         settings.FileDestinations = FileDestinations.Normalize(settings.FileDestinations);
+        // 流派字典：去空白、折叠空格、忽略大小写去重并限制条目数；保留用户设置的大小写（ADR-035）。
+        settings.GenreDictionary = TagGenreText.NormalizeEntries(settings.GenreDictionary);
         settings.Hotkeys = NormalizeHotkeys(settings.Hotkeys);
         settings.TagNormalizationRules = TagNormalization.NormalizeRules(settings.TagNormalizationRules, _logger);
         settings.ConversionPresets = ConversionPresetFactory.NormalizeAll(settings.ConversionPresets, settings.Hotkeys, _logger);

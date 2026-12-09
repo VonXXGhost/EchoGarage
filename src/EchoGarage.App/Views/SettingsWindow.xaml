@@ -96,8 +96,7 @@
                 <ListBoxItem Content="播放与音频" Tag="Playback" />
                 <ListBoxItem Content="快捷键" Tag="Hotkeys" />
                 <ListBoxItem Content="媒体库与缓存" Tag="Library" />
-                <ListBoxItem Content="文件与转换" Tag="Files" />
-                <ListBoxItem Content="网络与标签" Tag="Network" />
+                <ListBoxItem Content="标签与转换" Tag="Files" />
                 <ListBoxItem Content="关于" Tag="About" />
             </ListBox>
         </Border>
@@ -757,6 +756,107 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- 流派字典（ADR-035） -->
+                    <TextBlock Text="流派字典" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                    <Border Background="{DynamicResource PanelBackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="6" Padding="14">
+                        <StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Grid>
+                                    <TextBox x:Name="GenreDictionarySearchBox" Height="26"
+                                             VerticalContentAlignment="Center" Padding="6,0"
+                                             TextChanged="OnGenreDictionarySearchChanged"
+                                             ToolTip="按流派名称筛选；不区分大小写。" />
+                                    <TextBlock x:Name="GenreDictionarySearchPlaceholder" Text="搜索流派…"
+                                               Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
+                                               Margin="8,0,0,0" VerticalAlignment="Center"
+                                               IsHitTestVisible="False" />
+                                </Grid>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="8,0,0,0"
+                                            VerticalAlignment="Center">
+                                    <TextBlock Text="排序" Foreground="{DynamicResource TextSecondaryBrush}"
+                                               FontSize="12" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="GenreDictionarySortBox" Width="118" Height="26"
+                                              Margin="6,0,0,0" SelectionChanged="OnGenreDictionarySortChanged">
+                                        <ComboBoxItem Content="添加顺序" Tag="Added" IsSelected="True" />
+                                        <ComboBoxItem Content="名称 A–Z" Tag="NameAsc" />
+                                        <ComboBoxItem Content="名称 Z–A" Tag="NameDesc" />
+                                    </ComboBox>
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock x:Name="GenreDictionaryEmptyHint"
+                                       Text="流派字典为空。在下方输入流派名称，或在标签属性窗口点流派栏旁的图标快速加入。"
+                                       Foreground="{DynamicResource TextMutedBrush}" FontSize="11" TextWrapping="Wrap"
+                                       Margin="0,8,0,0" Visibility="Collapsed" />
+                            <ListBox x:Name="GenreDictionaryList" Margin="0,8,0,0" Background="Transparent"
+                                     BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                     ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="Padding" Value="0" />
+                                        <Setter Property="Margin" Value="0,0,0,5" />
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        <Setter Property="Focusable" Value="False" />
+                                        <Setter Property="Background" Value="Transparent" />
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox Height="26" VerticalContentAlignment="Center"
+                                                     Text="{Binding Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     TextChanged="OnGenreDictionaryEntryChanged"
+                                                     ToolTip="流派名称；大小写按你的写法原样保存。" />
+                                            <Button Grid.Column="1" Content="删除" Style="{StaticResource DangerButton}"
+                                                    Height="26" Padding="10,0" Margin="8,0,0,0"
+                                                    Click="OnRemoveGenreDictionaryEntry"
+                                                    ToolTip="从流派字典删除该条目（立即保存）。" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <Grid Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="GenreDictionaryPageText" Foreground="{DynamicResource TextMutedBrush}"
+                                           FontSize="11" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                    <Button x:Name="GenreDictionaryPrevButton" Content="上一页"
+                                            Style="{StaticResource SecondaryButton}" Height="24" Padding="8,0"
+                                            Click="OnGenreDictionaryPrevPage" />
+                                    <Button x:Name="GenreDictionaryNextButton" Content="下一页"
+                                            Style="{StaticResource SecondaryButton}" Height="24" Padding="8,0"
+                                            Margin="6,0,0,0" Click="OnGenreDictionaryNextPage" />
+                                </StackPanel>
+                            </Grid>
+                            <Grid Margin="0,8,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="GenreDictionaryInput" Height="26" VerticalContentAlignment="Center"
+                                         KeyDown="OnGenreDictionaryInputKeyDown"
+                                         ToolTip="输入流派名称；可以用逗号一次添加多个。按 Enter 或点「添加」。" />
+                                <Button x:Name="AddGenreDictionaryButton" Grid.Column="1" Content="添加"
+                                        Style="{StaticResource SecondaryButton}" Height="26" Padding="12,0"
+                                        Margin="8,0,0,0" Click="OnAddGenreDictionaryEntry"
+                                        ToolTip="加入流派字典（条目大小写按输入内容保存）。" />
+                            </Grid>
+                            <TextBlock x:Name="GenreDictionaryStatusText" Foreground="{DynamicResource TextMutedBrush}"
+                                       FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Border>
+
                     <!-- Tag normalization rules (ADR-025) -->
                     <TextBlock Text="标签规范化" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
                     <Border Background="{DynamicResource PanelBackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}"
@@ -896,11 +996,9 @@
                                        Margin="0,8,0,0" />
                         </StackPanel>
                     </Border>
-                </StackPanel>
 
-                <StackPanel x:Name="PageNetwork" Visibility="Collapsed">
                     <!-- Network / Web tag sources (ADR-022) -->
-                    <TextBlock Text="网络与 Web 标签" Style="{StaticResource SectionLabel}" Margin="0,0,0,8" />
+                    <TextBlock Text="网络与 Web 标签" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
                     <Border Background="{DynamicResource PanelBackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="1" CornerRadius="6" Padding="14">
                         <StackPanel>

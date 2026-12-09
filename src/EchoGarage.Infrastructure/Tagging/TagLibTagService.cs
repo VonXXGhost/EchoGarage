@@ -71,7 +71,9 @@ public sealed class TagLibTagService : ITagService
         var albumArtist = FirstNonEmpty(tag?.JoinedAlbumArtists, tag?.FirstAlbumArtist);
         var composer = FirstNonEmpty(tag?.JoinedComposers, tag?.FirstComposer);
         var album = tag?.Album ?? string.Empty;
-        var genre = tag?.JoinedGenres ?? string.Empty;
+        // 多流派统一用半角逗号 + 空格分隔（ADR-035）；TagLib 的 JoinedGenres 分隔符不固定，
+        // 这里直接取 Genres 数组自行拼接，保证显示 / 编辑 / 写回三处一致。
+        var genre = TagGenreText.Join(tag?.Genres);
         var comment = tag?.Comment ?? string.Empty;
 
         // Nero AAC 等旧式标签器把音轨号/碟片号写在 ---- 自由标签（com.apple.iTunes:track / disc）
@@ -208,7 +210,8 @@ public sealed class TagLibTagService : ITagService
         tag.Album = edit.Album;
         tag.AlbumArtists = Split(edit.AlbumArtist);
         tag.Composers = Split(edit.Composer);
-        tag.Genres = Split(edit.Genre);
+        // 流派允许多值，按界面约定用半角逗号 + 空格分隔；其余字段仍沿用 ';' 拆分（ADR-035）。
+        tag.Genres = TagGenreText.Split(edit.Genre).ToArray();
         tag.Comment = edit.Comment;
 
         // 只有用户真正修改了年份字段才写入，否则保留文件里原始的年份/日期文本

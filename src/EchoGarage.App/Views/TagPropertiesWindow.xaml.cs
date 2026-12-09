@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -12,6 +13,8 @@ using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
 using Track = EchoGarage.Core.Models.Track;
+using WpfPath = System.Windows.Shapes.Path;
+using WpfShape = System.Windows.Shapes.Shape;
 
 namespace EchoGarage.App.Views;
 
@@ -91,6 +94,10 @@ public partial class TagPropertiesWindow : ThemedWindow
     private readonly IReadOnlyList<AudioTagData> _tags;
     private readonly IReadOnlyList<TagNormalizationRule> _normalizationRules;
     private readonly ITagSuggestionService? _suggestions;
+    private readonly ISettingsService? _settings;
+
+    /// <summary>流派字典的快照（用户在设置页配置）；为空时流派补全退化为媒体库候选。</summary>
+    private readonly List<string> _genreDictionary;
     private readonly List<FieldEditor> _editors = [];
     private readonly ObservableCollection<AdditionalTagEditor> _additionalTagEditors = [];
     private readonly List<AudioTagChange> _removedAdditionalTags = [];
@@ -125,11 +132,16 @@ public partial class TagPropertiesWindow : ThemedWindow
     /// <param name="tagSuggestions">
     /// 媒体库标签候选值服务（ADR-025（候选值））；为 null 时不提供自动补全（诊断/截图与单元测试无需数据库）。
     /// </param>
+    /// <param name="settings">
+    /// 应用设置（提供流派字典并接收“快速加入字典”的写回，ADR-035）。
+    /// 为 null 时不启用流派字典按钮（诊断/截图等两参调用）。
+    /// </param>
     public TagPropertiesWindow(
         IReadOnlyList<Track> tracks,
         IReadOnlyList<AudioTagData> tags,
         IReadOnlyList<TagNormalizationRule>? normalizationRules = null,
-        ITagSuggestionService? tagSuggestions = null)
+        ITagSuggestionService? tagSuggestions = null,
+        ISettingsService? settings = null)
     {
         if (tracks.Count == 0 || tags.Count == 0)
         {
@@ -141,6 +153,8 @@ public partial class TagPropertiesWindow : ThemedWindow
         _tracks = tracks;
         _tags = tags;
         _suggestions = tagSuggestions;
+        _settings = settings;
+        _genreDictionary = TagGenreText.NormalizeEntries(settings?.Current.GenreDictionary);
 
         // null 交给 Core 归一化为内置默认规则；设置页里被用户删空时是空列表，保持“没有规则”。
         _normalizationRules = TagNormalization.NormalizeRules(normalizationRules);
@@ -279,6 +293,12 @@ public partial class TagPropertiesWindow : ThemedWindow
             var editorHost = new Grid();
             editorHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             editorHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var isGenreField = definition.Key == TagFieldKeys.Genre;
+            if (isGenreField)
+            {
+                // 流派行多一个“加入流派字典”的图标按钮，放在输入框右侧、多值下拉按钮之前。
+                editorHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            }
 
             var textBox = new TextBox
             {
@@ -298,8 +318,26 @@ public partial class TagPropertiesWindow : ThemedWindow
                 Focusable = false
             };
             picker.Style = (Style)FindResource("ValuePickerButton");
-            Grid.SetColumn(picker, 1);
             editorHost.Children.Add(picker);
+
+            var editor = new FieldEditor
+            {
+                Key = definition.Key,
+                TextBox = textBox,
+                Picker = picker
+            };
+
+            if (isGenreField)
+            {
+                var dictionaryButton = CreateGenreDictionaryButton(editor);
+                Grid.SetColumn(dictionaryButton, 1);
+                editorHost.Children.Add(dictionaryButton);
+                Grid.SetColumn(picker, 2);
+            }
+            else
+            {
+                Grid.SetColumn(picker, 1);
+            }
 
             Grid.SetColumn(editorHost, 1);
             cell.Children.Add(editorHost);
@@ -308,23 +346,152 @@ public partial class TagPropertiesWindow : ThemedWindow
             Grid.SetColumn(cell, (i % 2) * 2);
             FieldsGrid.Children.Add(cell);
 
-            var editor = new FieldEditor
-            {
-                Key = definition.Key,
-                TextBox = textBox,
-                Picker = picker
-            };
             textBox.TextChanged += (_, _) => UpdateEditorForeground(editor);
             picker.Click += (_, _) => OpenValuePicker(editor);
             if (IsSuggestionField(definition.Key))
             {
-                textBox.ToolTip = "输入时会列出媒体库中其它歌曲使用过的同字段值；↓/↑ 选择，Enter 采用，Esc 关闭。";
+                textBox.ToolTip = definition.Key == TagFieldKeys.Genre
+                    ? "多个流派用半角逗号 + 空格分隔（如 Hardcore, Future Bass）。输入时优先推荐流派字典，其次是媒体库候选；↓/↑ 选择，Enter 采用，Esc 关闭。"
+                    : "输入时会列出媒体库中其它歌曲使用过的同字段值；↓/↑ 选择，Enter 采用，Esc 关闭。";
                 textBox.PreviewKeyDown += OnSuggestionPreviewKeyDown;
                 textBox.LostKeyboardFocus += OnSuggestionTextBoxLostKeyboardFocus;
                 textBox.TextChanged += (_, _) => UpdateSuggestionPopup(editor);
             }
 
             _editors.Add(editor);
+        }
+    }
+
+    /// <summary>流派输入框右侧的图标按钮：把当前流派（多值时逐个）规范化后加入流派字典。</summary>
+    private Button CreateGenreDictionaryButton(FieldEditor editor)
+    {
+        var icon = new WpfPath
+        {
+            // 书本 + 加号，24×24 按钮内以 15×15 居中显示。
+            Data = Geometry.Parse(
+                "M2.2,2.2 H8.2 V12.4 H2.2 Z M2.2,2.2 V12.4 M4.4,4.6 H6.2 M4.4,6.9 H6.2 " +
+                "M11,9.6 V14.8 M8.4,12.2 H13.6"),
+            StrokeThickness = 1.25,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round,
+            Width = 15,
+            Height = 15,
+            Stretch = Stretch.Uniform
+        };
+        // 图标颜色跟随按钮前景（主题令牌），悬停 / 禁用时与普通图标按钮一致。
+        icon.SetBinding(
+            WpfShape.StrokeProperty,
+            new Binding(nameof(Control.Foreground))
+            {
+                RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1)
+            });
+
+        var button = new Button
+        {
+            Content = icon,
+            Width = 24,
+            Height = 24,
+            Margin = new Thickness(4, 0, 0, 0),
+            Focusable = false,
+            IsEnabled = _settings is not null,
+            ToolTip = _settings is null
+                ? "流派字典不可用"
+                : "把当前流派加入流派字典（英文单词默认首字母大写，可在设置里改成小写）"
+        };
+        button.Style = (Style)FindResource("ValuePickerButton");
+        button.Click += (_, _) => OnAddGenreToDictionary(editor);
+        return button;
+    }
+
+    private int _genreDictionaryStatusVersion;
+
+    private void OnAddGenreToDictionary(FieldEditor editor)
+    {
+        if (_settings is null)
+        {
+            return;
+        }
+
+        var tokens = CollectGenreTokens(editor);
+        if (tokens.Count == 0)
+        {
+            ShowGenreDictionaryStatus("流派栏为空，没有可加入字典的内容。");
+            return;
+        }
+
+        var settings = _settings.Current;
+        settings.GenreDictionary ??= [];
+        var existing = new HashSet<string>(settings.GenreDictionary, StringComparer.OrdinalIgnoreCase);
+        var added = new List<string>();
+        foreach (var token in tokens)
+        {
+            var normalized = TagGenreText.DefaultCase(TagGenreText.NormalizeEntry(token));
+            if (normalized.Length == 0 || !existing.Add(normalized))
+            {
+                continue;
+            }
+
+            settings.GenreDictionary.Add(normalized);
+            added.Add(normalized);
+        }
+
+        settings.GenreDictionary = TagGenreText.NormalizeEntries(settings.GenreDictionary);
+        _genreDictionary.Clear();
+        _genreDictionary.AddRange(settings.GenreDictionary);
+
+        if (added.Count == 0)
+        {
+            ShowGenreDictionaryStatus("这些流派已经在流派字典里了。");
+            return;
+        }
+
+        ShowGenreDictionaryStatus($"已加入流派字典：{string.Join("、", added)}（共 {_genreDictionary.Count} 条）");
+        _ = SaveGenreDictionaryAsync();
+    }
+
+    /// <summary>当前流派输入框里的流派；多值占位时取所有文件的流派之和。</summary>
+    private IReadOnlyList<string> CollectGenreTokens(FieldEditor editor)
+    {
+        var text = editor.TextBox.Text;
+        if (text == MultiValueText)
+        {
+            return TagGenreText.SplitMany(_tags.Select(tag => tag.Genre));
+        }
+
+        return TagGenreText.Split(text);
+    }
+
+    private async Task SaveGenreDictionaryAsync()
+    {
+        if (_settings is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _settings.SaveAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowGenreDictionaryStatus($"流派字典保存失败：{ex.Message}", isError: true);
+        }
+    }
+
+    private async void ShowGenreDictionaryStatus(string message, bool isError = false)
+    {
+        var version = ++_genreDictionaryStatusVersion;
+        GenreDictionaryStatusText.Text = message;
+        GenreDictionaryStatusText.SetResourceReference(
+            TextBlock.ForegroundProperty,
+            isError ? "DangerBrush" : "TextSecondaryBrush");
+        GenreDictionaryStatusText.Visibility = Visibility.Visible;
+
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        if (version == _genreDictionaryStatusVersion)
+        {
+            GenreDictionaryStatusText.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -449,7 +616,7 @@ public partial class TagPropertiesWindow : ThemedWindow
 
     private void UpdateSuggestionPopup(FieldEditor editor)
     {
-        if (_suppressSuggestionPopup || _suggestions is null || !IsSuggestionField(editor.Key))
+        if (_suppressSuggestionPopup || !IsSuggestionField(editor.Key))
         {
             return;
         }
@@ -464,18 +631,7 @@ public partial class TagPropertiesWindow : ThemedWindow
             return;
         }
 
-        if (!_suggestionValues.TryGetValue(editor.Key, out var candidates) || candidates.Count == 0)
-        {
-            if (ReferenceEquals(_suggestionEditor, editor))
-            {
-                CloseSuggestionPopup();
-            }
-
-            return;
-        }
-
-        var matches = TagSuggestionMatcher.Match(candidates, editor.TextBox.Text);
-        if (matches.Count == 0)
+        if (!TryBuildSuggestionMatches(editor, out var matches))
         {
             if (ReferenceEquals(_suggestionEditor, editor))
             {
@@ -486,6 +642,43 @@ public partial class TagPropertiesWindow : ThemedWindow
         }
 
         ShowSuggestionPopup(editor, matches);
+    }
+
+    /// <summary>
+    /// 计算当前输入框应显示的候选。流派字段按“光标所在的那一个流派”匹配，
+    /// 字典条目全部排在媒体库候选之前（ADR-035）。
+    /// </summary>
+    private bool TryBuildSuggestionMatches(FieldEditor editor, out IReadOnlyList<string> matches)
+    {
+        matches = [];
+
+        if (editor.Key == TagFieldKeys.Genre)
+        {
+            var text = editor.TextBox.Text;
+            if (text == MultiValueText)
+            {
+                return false;
+            }
+
+            TagGenreText.TryGetTokenAt(text, editor.TextBox.CaretIndex, out var token);
+            _suggestionValues.TryGetValue(TagFieldKeys.Genre, out var libraryValues);
+            var libraryGenres = TagGenreText.SplitMany(libraryValues);
+            matches = TagSuggestionMatcher.MatchWithPriority(_genreDictionary, libraryGenres, token.Value);
+            return matches.Count > 0;
+        }
+
+        if (_suggestions is null)
+        {
+            return false;
+        }
+
+        if (!_suggestionValues.TryGetValue(editor.Key, out var candidates) || candidates.Count == 0)
+        {
+            return false;
+        }
+
+        matches = TagSuggestionMatcher.Match(candidates, editor.TextBox.Text);
+        return matches.Count > 0;
     }
 
     private void ShowSuggestionPopup(FieldEditor editor, IReadOnlyList<string> matches)
@@ -528,8 +721,22 @@ public partial class TagPropertiesWindow : ThemedWindow
         _suppressSuggestionPopup = true;
         try
         {
-            editor.TextBox.Text = value;
-            editor.TextBox.CaretIndex = value.Length;
+            if (editor.Key == TagFieldKeys.Genre)
+            {
+                // 多流派只替换光标所在的逗号分段，保留同一框里的其它流派。
+                var replaced = TagGenreText.ReplaceToken(
+                    editor.TextBox.Text,
+                    editor.TextBox.CaretIndex,
+                    value,
+                    out var caret);
+                editor.TextBox.Text = replaced;
+                editor.TextBox.CaretIndex = Math.Clamp(caret, 0, replaced.Length);
+            }
+            else
+            {
+                editor.TextBox.Text = value;
+                editor.TextBox.CaretIndex = value.Length;
+            }
         }
         finally
         {

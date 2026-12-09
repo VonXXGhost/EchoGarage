@@ -62,7 +62,8 @@ public sealed class DialogService : IDialogService
             tracks,
             currentTags,
             _host.Settings.Current.TagNormalizationRules,
-            _host.TagSuggestions)
+            _host.TagSuggestions,
+            _host.Settings)
         {
             Owner = _owner,
         };

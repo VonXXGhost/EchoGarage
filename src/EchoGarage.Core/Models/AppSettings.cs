@@ -100,6 +100,12 @@ public sealed class AppSettings
     /// <summary>「复制到 / 移动到」记住的目标文件夹（绝对路径，顺序即菜单顺序；ADR-021）。</summary>
     public List<string> FileDestinations { get; set; } = [];
 
+    /// <summary>
+    /// 用户维护的流派字典（ADR-035）。编辑歌曲标签时流派字段优先推荐这里的条目，
+    /// 其次才是媒体库里其它歌曲用过的流派；条目大小写按用户写法原样保留。
+    /// </summary>
+    public List<string> GenreDictionary { get; set; } = [];
+
     /// <summary>网络代理设置（ADR-022）。</summary>
     public NetworkSettings Network { get; set; } = new();
 
