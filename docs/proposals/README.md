@@ -13,6 +13,8 @@
 
 - 当前没有待批准的提案。
 
+2026-12-10 批准的 ADR-035（流派字典）已移入 `docs/adr/ADR-035-genre-dictionary.md`（状态 Accepted）
+并更新 `docs/adr/ADR-index.md`，提案文件已删除。
 2026-12-02 批准的 ADR-034 增补（规则半速/倍速计入主 BPM 与 `100–200 BPM` 主速优选）已并入
 `docs/adr/ADR-034-bpm-measurement-and-caching.md`（§10）并更新 `docs/adr/ADR-index.md`，提案文件已删除。
 2026-11-26 批准的 ADR-034 增补（变速曲目分段 BPM 识别、SQLite schema v6 与进度条比例可视化）已并入

@@ -209,7 +209,7 @@ settings.TagNormalizationRules = TagNormalization.NormalizeRules(settings.TagNor
 
 #### 2.8.1 设置页规则管理
 
-- 位置：设置 → **文件与转换**（`PageFiles`），编码器段之后、文件操作目标文件夹之前。
+- 位置：设置 → **标签与转换**（`PageFiles`），编码器 / 响度 / BPM / 流派字典段之后、文件操作目标文件夹之前。
 - 规则列表绑定 `AppSettings.TagNormalizationRules`，每行提供：启用复选框、名称、目标字段
   `ComboBox`（`TagNormalization.SupportedTargetFields`，含“全部可文本字段” `*` 与中文字段名）、
   正则、替换文本、删除；正则输入实时用 `TagNormalization.IsValidPattern` 校验，
@@ -417,3 +417,5 @@ settings.TagNormalizationRules = TagNormalization.NormalizeRules(settings.TagNor
   （2.5–2.7）两部分，界面接线统一为「已实现」（2.8，实现笔记 KB-018）；补充候选值备选方案、
   后果、性能实测与测试；「task-7 后续接线」「待 owner 确认」等过期表述更新为已实现；
   原 ADR-027 文件删除（内容已并入本文）。
+- 2026-12-10：设置页导航「文件与转换」「网络与标签」合并为「标签与转换」（owner 批准）；
+  2.8.1 的页面入口与段落位置描述同步，规则管理功能本身不变。

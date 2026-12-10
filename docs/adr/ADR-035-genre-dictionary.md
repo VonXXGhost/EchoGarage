@@ -1,7 +1,7 @@
 # ADR-035：流派字典（设置项、优先候选与快速收录）
 
-- 状态：Proposed（待 owner 批准）
-- 日期：2026-12-09
+- 状态：Accepted（owner 2026-12-10 批准）
+- 日期：2026-12-09（2026-12-10 批准）
 - 关联：ADR-003（文件是唯一真相）、ADR-006（设置与媒体库分离）、ADR-019（标签编辑页）、
   ADR-025（标签规范化规则与候选值）、AGENTS.md §5 / §7
 - 影响范围：`EchoGarage.Core` 领域模型与纯逻辑、`EchoGarage.Infrastructure` 设置持久化与标签读写、
@@ -148,4 +148,4 @@ public static IReadOnlyList<string> MatchWithPriority(
 已在工作区实现，Debug / Release 构建通过；全量测试 1203 通过、1 跳过、0 失败。已在发布版上手动验证：
 设置页添加 / 删除条目并持久化、标签页流派候选按“字典优先”展示、多流派只替换光标所在 token、
 图标按钮快速收录并写入 `settings.json`。发布版位于 `artifacts/publish/win-x64`（未打包）。
-待 owner 批准后移动到 `docs/adr/` 并更新 `docs/adr/ADR-index.md`。
+已由 owner 于 2026-12-10 批准并移入 `docs/adr/`，同步更新 `docs/adr/ADR-index.md`。

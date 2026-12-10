@@ -235,7 +235,7 @@ public static class LoudnessGain
   - `Task ScanSelectedAsync()`：取选中 tracks、去重、创建/激活 `LoudnessScanWindow`、顺序分析、每文件更新行与总进度、处理取消；
   - `Task AdjustSingleAsync(Track track)`：打开模态调整窗口并驱动分析/转换（窗口 code-behind 也可承担，但分析/转换编排统一放 coordinator，便于测试与复用）。
 - `IDialogService` 不新增方法：输出路径用现有 `PickSaveFile`，覆盖确认用现有 `Confirm`。
-- 新增一个设置项（owner 2026-11-19 要求）：`AppSettings.LoudnessDefaultTargetLufs`（默认 `-10.0`，范围 -60.0…0.0，步进 0.1，`JsonSettingsService.Normalize` 中做 NaN/越界归一与 1 位小数取整）；设置窗口「文件与转换」页新增「响度调整 → 默认目标响度」数值框，失焦/回车时保存。该值仅作为 `LoudnessAdjustWindow` 打开时的初始目标，不记忆每首歌上次输入；峰值天花板仍写死为常量（-1.0/-2.0 dBTP）。
+- 新增一个设置项（owner 2026-11-19 要求）：`AppSettings.LoudnessDefaultTargetLufs`（默认 `-10.0`，范围 -60.0…0.0，步进 0.1，`JsonSettingsService.Normalize` 中做 NaN/越界归一与 1 位小数取整）；设置窗口「标签与转换」页新增「响度调整 → 默认目标响度」数值框，失焦/回车时保存。该值仅作为 `LoudnessAdjustWindow` 打开时的初始目标，不记忆每首歌上次输入；峰值天花板仍写死为常量（-1.0/-2.0 dBTP）。
 
 ### 3.8 错误处理与日志
 
@@ -342,3 +342,8 @@ public static class LoudnessGain
 1. **副标题精简**：`LoudnessScanWindow` 顶部只显示「EBU R128 / BS.1770 响度测量」，不再重复「对所选歌曲做 …（只读分析，不会修改音频文件）」。
 2. **结束摘要去掉实时倍速**：底部改为「完成 N 个，失败 M 个，用时 mm:ss」；`avgSpeed` 仍写 INFO 日志，界面不显示。
 3. **只读 / 不缓存提示**：窗口关闭即丢弃结果；界面不再单独提示「结果仅本次有效」。
+
+### 2026-12-10 修订：设置页导航名称（owner 批准）
+
+设置页左侧导航「文件与转换」「网络与标签」合并为「标签与转换」；3.7 中的页面入口名称同步更新，
+响度设置项的位置与功能不变。
