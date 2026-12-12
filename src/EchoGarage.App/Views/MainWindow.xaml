@@ -632,6 +632,7 @@
                     <Menu.ItemContainerStyle>
                         <Style TargetType="MenuItem" BasedOn="{StaticResource TopLevelMenuItem}" />
                     </Menu.ItemContainerStyle>
+                    <MenuItem Header="设置" Command="{Binding OpenSettingsCommand}" />
                     <MenuItem Header="文件">
                         <MenuItem Header="添加文件到当前播放列表…" Command="{Binding AddFilesCommand}" InputGestureText="Ctrl+O" />
                         <MenuItem Header="添加媒体库文件夹…" Command="{Binding AddLibraryFolderCommand}" />
@@ -677,7 +678,6 @@
                         <Separator />
                         <MenuItem Header="打开配置目录" Command="{Binding OpenConfigFolderCommand}" />
                     </MenuItem>
-                    <MenuItem Header="设置" Command="{Binding OpenSettingsCommand}" />
                 </Menu>
 
                 <!-- 页面切换（设计稿顶部 TAB）：播放列表 / 正在播放。 -->
