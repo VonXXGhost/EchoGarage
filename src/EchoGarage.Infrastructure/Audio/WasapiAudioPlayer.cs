@@ -1,5 +1,6 @@
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
+using EchoGarage.Infrastructure.Cue;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
@@ -27,9 +28,10 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     private readonly object _gate = new();
     private readonly IAppLogger _logger;
     private readonly IAudioSampleSink? _sampleSink;
+    private readonly CueSheetRegistry? _cueSheets;
 
     private WasapiOut? _output;
-    private SharedAudioFileReader? _reader;
+    private ISampleAudioReader? _reader;
     private BufferedAudioSampleProvider? _bufferedProvider;
     private SmoothVolumeSampleProvider? _volumeProvider;
     private MMDevice? _device;
@@ -61,10 +63,14 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
     private bool _reconfigureWorkerActive;
 
-    public WasapiAudioPlayer(IAppLogger logger, IAudioSampleSink? sampleSink = null)
+    public WasapiAudioPlayer(
+        IAppLogger logger,
+        IAudioSampleSink? sampleSink = null,
+        CueSheetRegistry? cueSheets = null)
     {
         _logger = logger;
         _sampleSink = sampleSink;
+        _cueSheets = cueSheets;
     }
 
     public event EventHandler<AudioPlaybackStateChangedEventArgs>? StateChanged;
@@ -399,7 +405,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     DisposeDevice();
                     CurrentTrackPath = path;
 
-                    var reader = new SharedAudioFileReader(path);
+                    var reader = AudioReaderFactory.Create(path, _cueSheets);
                     _reader = reader;
 
                     if (playWhenReady)
@@ -655,7 +661,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         }
     }
 
-    private void StartOutput(SharedAudioFileReader reader, TimeSpan position, bool keepReaderPosition = false)
+    private void StartOutput(ISampleAudioReader reader, TimeSpan position, bool keepReaderPosition = false)
     {
         if (!keepReaderPosition && position > TimeSpan.Zero)
         {
@@ -685,7 +691,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     }
 
     private bool TryStartOutputForMode(
-        SharedAudioFileReader reader,
+        ISampleAudioReader reader,
         MMDevice device,
         OutputMode mode,
         TimeSpan position,

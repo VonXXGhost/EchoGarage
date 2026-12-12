@@ -1,7 +1,9 @@
+using System.Globalization;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
 using EchoGarage.Infrastructure.Configuration;
+using EchoGarage.Infrastructure.Cue;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -18,14 +20,20 @@ public sealed class AudioConverter : IAudioConverter
     private readonly ITagService _tagService;
     private readonly IAppLogger _logger;
     private readonly AppPaths _paths;
+    private readonly CueSheetRegistry? _cueSheets;
     private readonly EncoderLocator _locator;
     private readonly ExternalEncoderRunner _runner = new();
 
-    public AudioConverter(ITagService tagService, IAppLogger logger, AppPaths paths)
+    public AudioConverter(
+        ITagService tagService,
+        IAppLogger logger,
+        AppPaths paths,
+        CueSheetRegistry? cueSheets = null)
     {
         _tagService = tagService ?? throw new ArgumentNullException(nameof(tagService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
+        _cueSheets = cueSheets;
         _locator = new EncoderLocator();
     }
 
@@ -46,9 +54,31 @@ public sealed class AudioConverter : IAudioConverter
 
         try
         {
-            if (!File.Exists(sourcePath))
+            ResolvedCueTrack? cueTrack = null;
+            string physicalAudioPath;
+            if (MediaPath.IsCuePath(sourcePath))
             {
-                return ConversionResult.Fail("源文件不存在。");
+                if (_cueSheets is null || !_cueSheets.TryResolve(sourcePath, out cueTrack) || cueTrack is null ||
+                    !File.Exists(cueTrack.AudioPath))
+                {
+                    return ConversionResult.Fail("CUE 条目不存在或对应的音频文件缺失。");
+                }
+
+                physicalAudioPath = cueTrack.AudioPath;
+            }
+            else
+            {
+                if (!File.Exists(sourcePath))
+                {
+                    return ConversionResult.Fail("源文件不存在。");
+                }
+
+                physicalAudioPath = sourcePath;
+            }
+
+            if (ConversionNaming.PathsEqual(outputPath, physicalAudioPath))
+            {
+                return ConversionResult.Fail("输出路径与源音频文件相同，已中止以防覆盖源文件。");
             }
 
             var outputDirectory = Path.GetDirectoryName(outputPath);
@@ -73,7 +103,9 @@ public sealed class AudioConverter : IAudioConverter
             }
 
             Report(ConversionStage.Decoding, 0.1);
-            var decoded = MediaDecoder.Open(sourcePath);
+            var decoded = cueTrack is not null
+                ? MediaDecoder.OpenSegment(cueTrack.AudioPath, cueTrack.Track.Start, cueTrack.Track.End)
+                : MediaDecoder.Open(physicalAudioPath);
             // ADR-028 §3.6：响度调整的线性增益在解码之后、重采样/写中间 WAV 之前施加。
             // GainDb = 0 时不包装，保证旧调用（4 参 ConversionRequest）行为逐位不变。
             ISampleProvider decodedProvider = request.GainDb == 0.0
@@ -87,7 +119,7 @@ public sealed class AudioConverter : IAudioConverter
                 var sourceSampleRate = decodedProvider.WaveFormat.SampleRate;
                 var sourceBits = decoded.SourceBitsPerSample > 0
                     ? decoded.SourceBitsPerSample
-                    : ProbeBitsPerSample(sourcePath);
+                    : ProbeBitsPerSample(physicalAudioPath);
                 var intermediateBits = ResolveBitDepth(effectivePreset, sourceBits);
                 // ADR-028 §3.6.1：只有 16-bit 无损输出（Flac/WAV）才加 TPDF dither，
                 // 24-bit、32f 与有损格式（编码器自己处理量化）都不加。
@@ -178,7 +210,14 @@ public sealed class AudioConverter : IAudioConverter
                 Report(ConversionStage.WritingTags, 0.9);
                 try
                 {
-                    CopyTags(sourcePath, encodedPath, effectivePreset.CopyCover);
+                    if (cueTrack is not null)
+                    {
+                        CopyCueTags(cueTrack, encodedPath, effectivePreset.CopyCover);
+                    }
+                    else
+                    {
+                        CopyTags(sourcePath, encodedPath, effectivePreset.CopyCover);
+                    }
                 }
                 catch (Exception exception)
                 {
@@ -240,9 +279,25 @@ public sealed class AudioConverter : IAudioConverter
             return null;
         }
 
+        var physicalPath = path;
+        if (MediaPath.IsCuePath(path))
+        {
+            if (_cueSheets is null || !_cueSheets.TryResolve(path, out var resolved) || resolved is null)
+            {
+                return null;
+            }
+
+            if (_cueSheets.GetProbe(resolved.AudioPath) is { SampleRate: > 0 } cachedProbe)
+            {
+                return cachedProbe.SampleRate;
+            }
+
+            physicalPath = resolved.AudioPath;
+        }
+
         try
         {
-            using var file = TagLib.File.Create(path, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
+            using var file = TagLib.File.Create(physicalPath, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
             var sampleRate = file.Properties.AudioSampleRate;
             if (sampleRate > 0)
             {
@@ -251,12 +306,12 @@ public sealed class AudioConverter : IAudioConverter
         }
         catch (Exception exception)
         {
-            _logger.Debug($"TagLib sample rate probe failed for {path}: {exception.Message}");
+            _logger.Debug($"TagLib sample rate probe failed for {physicalPath}: {exception.Message}");
         }
 
         try
         {
-            var decoded = MediaDecoder.Open(path);
+            var decoded = MediaDecoder.Open(physicalPath);
             try
             {
                 var sampleRate = decoded.Provider.WaveFormat.SampleRate;
@@ -269,7 +324,7 @@ public sealed class AudioConverter : IAudioConverter
         }
         catch (Exception exception)
         {
-            _logger.Debug($"Media Foundation sample rate probe failed for {path}: {exception.Message}");
+            _logger.Debug($"Media Foundation sample rate probe failed for {physicalPath}: {exception.Message}");
             return null;
         }
     }
@@ -401,6 +456,106 @@ public sealed class AudioConverter : IAudioConverter
         var tags = _tagService.Read(sourcePath, includeCover: copyCover);
         _tagService.Write(outputPath, CreateTagCopy(tags, copyCover));
     }
+
+    private void CopyCueTags(ResolvedCueTrack cueTrack, string outputPath, bool copyCover)
+    {
+        byte[]? coverBytes = null;
+        string? coverMime = null;
+        if (copyCover)
+        {
+            (coverBytes, coverMime) = TryLoadCueCover(cueTrack);
+        }
+
+        var title = string.IsNullOrWhiteSpace(cueTrack.Title)
+            ? $"{Path.GetFileNameWithoutExtension(cueTrack.Sheet.Path)} ({cueTrack.Track.Number:00})"
+            : cueTrack.Title;
+        var tags = new AudioTagData(
+            Title: title,
+            Artist: cueTrack.Performer ?? string.Empty,
+            Album: cueTrack.Album ?? string.Empty,
+            AlbumArtist: cueTrack.AlbumArtist ?? string.Empty,
+            Composer: cueTrack.Track.Songwriter ?? string.Empty,
+            Genre: cueTrack.Genre ?? string.Empty,
+            Comment: cueTrack.Sheet.Comment ?? string.Empty,
+            Year: cueTrack.Year,
+            TrackNumber: cueTrack.Track.Number,
+            DiscNumber: 0,
+            DurationMs: cueTrack.DurationMs,
+            Bitrate: 0,
+            SampleRate: 0,
+            Channels: 0,
+            Codec: string.Empty,
+            CoverBytes: coverBytes,
+            CoverMime: coverMime)
+        {
+            YearText = cueTrack.Year is > 0 ? cueTrack.Year.Value.ToString(CultureInfo.InvariantCulture) : null,
+        };
+
+        _tagService.Write(outputPath, CreateTagCopy(tags, copyCover));
+    }
+
+    private (byte[]? Bytes, string? Mime) TryLoadCueCover(ResolvedCueTrack cueTrack)
+    {
+        try
+        {
+            var audioTags = _tagService.Read(cueTrack.AudioPath, includeCover: true);
+            if (audioTags.CoverBytes is { Length: > 0 })
+            {
+                return (audioTags.CoverBytes, audioTags.CoverMime);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug($"Reading embedded cover from CUE audio failed ({cueTrack.AudioPath}): {ex.Message}");
+        }
+
+        var directories = new[]
+        {
+            Path.GetDirectoryName(cueTrack.Sheet.Path),
+            Path.GetDirectoryName(cueTrack.AudioPath),
+        }.Where(d => !string.IsNullOrWhiteSpace(d))
+         .Distinct(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var directory in directories)
+        {
+            try
+            {
+                if (!Directory.Exists(directory))
+                {
+                    continue;
+                }
+
+                var coverPath = AlbumCoverMatcher.MatchCover(Directory.EnumerateFiles(directory!));
+                if (coverPath is null || !File.Exists(coverPath))
+                {
+                    continue;
+                }
+
+                var bytes = File.ReadAllBytes(coverPath);
+                if (bytes.Length > 0)
+                {
+                    return (bytes, InferCoverMime(coverPath));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.Debug($"Reading folder cover for CUE conversion failed ({directory}): {ex.Message}");
+            }
+        }
+
+        return (null, null);
+    }
+
+    private static string InferCoverMime(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".bmp" => "image/bmp",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".tif" or ".tiff" => "image/tiff",
+        _ => "image/jpeg",
+    };
 
     /// <summary>
     /// Builds the tag write model that copies the source file's tags onto a conversion output.

@@ -14,6 +14,7 @@ public sealed class BpmService : IBpmService
     private readonly ITagService _tagService;
     private readonly Func<BpmSettings> _settingsProvider;
     private readonly IAppLogger _logger;
+    private readonly IMediaResolver? _mediaResolver;
     private readonly SemaphoreSlim _analysisGate = new(1, 1);
 
     public BpmService(
@@ -21,13 +22,15 @@ public sealed class BpmService : IBpmService
         IBpmCache cache,
         ITagService tagService,
         Func<BpmSettings> settingsProvider,
-        IAppLogger logger)
+        IAppLogger logger,
+        IMediaResolver? mediaResolver = null)
     {
         _analyzer = analyzer ?? throw new ArgumentNullException(nameof(analyzer));
         _cache = cache ?? throw new ArgumentNullException(nameof(cache));
         _tagService = tagService ?? throw new ArgumentNullException(nameof(tagService));
         _settingsProvider = settingsProvider ?? throw new ArgumentNullException(nameof(settingsProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _mediaResolver = mediaResolver;
     }
 
     public async Task<BpmDisplayState> GetDisplayStateAsync(
@@ -37,16 +40,31 @@ public sealed class BpmService : IBpmService
         long knownDurationMs = 0,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return BpmDisplayState.Empty;
+        }
+
+        var exists = _mediaResolver is not null ? _mediaResolver.Exists(filePath) : File.Exists(filePath);
+        if (!exists)
         {
             return BpmDisplayState.Empty;
         }
 
         var normalized = PathUtil.Normalize(filePath);
-        var (fileSize, modifiedAtUtc) = ReadFileStamp(normalized, knownFileSize, knownModifiedAtUtc);
-        var (fileTagBpm, tagDurationMs) = await Task.Run(() => TryReadFileBpmAndDuration(normalized), cancellationToken)
-            .ConfigureAwait(false);
-        var durationMs = tagDurationMs > 0 ? tagDurationMs : knownDurationMs;
+        var isCue = MediaPath.IsCuePath(normalized);
+        var (fileSize, modifiedAtUtc, cueDurationMs) = ReadMediaStamp(
+            normalized, knownFileSize, knownModifiedAtUtc, knownDurationMs);
+
+        double? fileTagBpm = null;
+        long tagDurationMs = 0;
+        if (!isCue)
+        {
+            (fileTagBpm, tagDurationMs) = await Task.Run(() => TryReadFileBpmAndDuration(normalized), cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var durationMs = tagDurationMs > 0 ? tagDurationMs : (cueDurationMs > 0 ? cueDurationMs : knownDurationMs);
 
         var cacheEntry = await _cache.TryGetAsync(normalized, cancellationToken).ConfigureAwait(false);
         var resolution = BpmResolver.Resolve(fileTagBpm, cacheEntry, fileSize, modifiedAtUtc, durationMs);
@@ -73,6 +91,10 @@ public sealed class BpmService : IBpmService
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         var normalized = PathUtil.Normalize(filePath);
+        if (MediaPath.IsCuePath(normalized))
+        {
+            throw new NotSupportedException("CUE 单文件专辑的分轨暂不支持 BPM 测量。");
+        }
 
         await _analysisGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         BpmAnalysisResult result;
@@ -135,6 +157,11 @@ public sealed class BpmService : IBpmService
 
         if (writeToFile)
         {
+            if (MediaPath.IsCuePath(normalized))
+            {
+                throw new NotSupportedException("CUE 单文件专辑的分轨不支持写入音频文件标签。");
+            }
+
             await WriteBpmTagOnlyAsync(normalized, bpm, cancellationToken).ConfigureAwait(false);
             // 已落盘成为文件级标签真相：清除未落盘 ManualBpm，并刷新自动测量缓存戳记防止自失效。
             await _cache.ClearManualAsync(normalized, cancellationToken).ConfigureAwait(false);
@@ -146,9 +173,11 @@ public sealed class BpmService : IBpmService
         }
         else if (bpm is { } manualValue)
         {
-            var (fileSize, modifiedAtUtc) = ReadFileStamp(normalized, 0, null);
-            var (_, durationMs) = await Task.Run(() => TryReadFileBpmAndDuration(normalized), cancellationToken)
-                .ConfigureAwait(false);
+            var (fileSize, modifiedAtUtc, cueDurationMs) = ReadMediaStamp(normalized, 0, null, 0);
+            var durationMs = MediaPath.IsCuePath(normalized)
+                ? cueDurationMs
+                : (await Task.Run(() => TryReadFileBpmAndDuration(normalized), cancellationToken)
+                    .ConfigureAwait(false)).DurationMs;
             await _cache.SaveManualAsync(normalized, fileSize, modifiedAtUtc, durationMs, manualValue, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -226,6 +255,29 @@ public sealed class BpmService : IBpmService
             _logger.Debug($"Reading file BPM failed for {path}: {ex.Message}");
             return (null, 0);
         }
+    }
+
+    private (long FileSize, DateTime ModifiedAtUtc, long DurationMs) ReadMediaStamp(
+        string path,
+        long fallbackSize,
+        DateTime? fallbackModifiedAtUtc,
+        long fallbackDurationMs)
+    {
+        if (MediaPath.IsCuePath(path) &&
+            _mediaResolver is not null &&
+            _mediaResolver.TryGetContainerTrack(path, out var info))
+        {
+            var (audioSize, audioMtime) = ReadFileStamp(info.AudioPath, fallbackSize, fallbackModifiedAtUtc);
+            var (_, cueMtime) = ReadFileStamp(info.ContainerPath, 0, null);
+            var modifiedAtUtc = cueMtime > audioMtime ? cueMtime : audioMtime;
+            var durationMs = info.Duration > TimeSpan.Zero
+                ? (long)Math.Clamp(info.Duration.TotalMilliseconds, 1, long.MaxValue)
+                : fallbackDurationMs;
+            return (audioSize, modifiedAtUtc, durationMs);
+        }
+
+        var (fileSize, mtime) = ReadFileStamp(path, fallbackSize, fallbackModifiedAtUtc);
+        return (fileSize, mtime, fallbackDurationMs);
     }
 
     private static (long FileSize, DateTime ModifiedAtUtc) ReadFileStamp(

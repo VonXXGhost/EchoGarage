@@ -111,7 +111,7 @@ public sealed partial class MainViewModel
                 ScanProgress = p.Percent;
                 if (!string.IsNullOrEmpty(p.CurrentFile))
                 {
-                    SetStatus($"扫描中 {p.Processed}/{p.Total}：{System.IO.Path.GetFileName(p.CurrentFile)}");
+                    SetStatus($"扫描中 {p.Processed}/{p.Total}：{MediaPath.DisplayFileName(p.CurrentFile)}");
                 }
             });
 
@@ -328,6 +328,51 @@ public sealed partial class MainViewModel
                 }
             }
 
+            // CUE 变化会影响整张专辑：一个 .cue 文件对应多行，单文件重新索引不够，
+            // 直接重扫所在文件夹（增量扫描会跳过未变化的文件）并让缓存重新解析。
+            foreach (var cuePath in paths.Where(PathUtil.IsCueSheet).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                _host.CueSheets.Invalidate(cuePath);
+                // 分轨波形的缓存戳来自背后的音频文件，CUE 改动本身不会改变音频时间戳，
+                // 因此这里按轨迹编号主动失效，避免继续显示旧的起止区间。
+                for (var trackNumber = 1; trackNumber <= 99; trackNumber++)
+                {
+                    _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
+                }
+
+                var cueFolder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(cuePath, f.Path));
+                if (cueFolder is not null)
+                {
+                    foldersToScan[cueFolder.Id] = cueFolder;
+                }
+            }
+
+            // 被 CUE 引用的音频文件变化（重新编码 / 替换 / 删除）同样影响整张专辑。
+            // 监听器不能把它当作独立音频索引，否则会出现重复行；改为让对应 CUE 重新解析并重扫文件夹。
+            foreach (var path in paths.Where(p => !PathUtil.IsCueSheet(p)))
+            {
+                var referencedBy = _host.CueSheets.FindCueSheetsForAudio(path);
+                if (referencedBy.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (var cuePath in referencedBy)
+                {
+                    _host.CueSheets.Invalidate(cuePath);
+                    for (var trackNumber = 1; trackNumber <= 99; trackNumber++)
+                    {
+                        _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
+                    }
+
+                    var cueFolder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(cuePath, f.Path));
+                    if (cueFolder is not null)
+                    {
+                        foldersToScan[cueFolder.Id] = cueFolder;
+                    }
+                }
+            }
+
             var changed = false;
             var changeCount = 0;
             foreach (var folder in foldersToScan.Values)
@@ -339,6 +384,18 @@ public sealed partial class MainViewModel
 
             foreach (var path in paths)
             {
+                if (PathUtil.IsCueSheet(path))
+                {
+                    // 已在上面的文件夹重扫中处理。
+                    continue;
+                }
+
+                if (_host.CueSheets.IsAudioReferencedByCue(path))
+                {
+                    // 属于某张 CUE 专辑的音频：上面已经通过重扫处理，不能按独立文件索引。
+                    continue;
+                }
+
                 if (foldersToScan.Values.Any(f => PathUtil.IsUnderFolder(path, f.Path)))
                 {
                     continue;
@@ -349,7 +406,7 @@ public sealed partial class MainViewModel
                 _host.CoverImages.Invalidate(existing?.CoverKey);
                 _host.Waveforms.Invalidate(path);
 
-                if (File.Exists(path))
+                if (_host.Media.Exists(path))
                 {
                     var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(path, f.Path));
                     if (folder is null)
@@ -479,23 +536,71 @@ public sealed partial class MainViewModel
                 foreach (var row in rows)
                 {
                     var track = row.Track;
-                    FileInfo info;
-                    try
+                    long fileSize;
+                    DateTime modifiedAtUtc;
+                    var cueMetadataChanged = false;
+                    if (MediaPath.IsCuePath(track.Path))
                     {
-                        info = new FileInfo(track.Path);
+                        // CUE 分轨的缓存戳与扫描器保持一致：音频大小 + .cue / 音频两者较新的修改时间；
+                        // 同时比对解析出的分轨元数据/时长，防止旧时间戳的 .cue 覆盖后漏刷。
+                        if (!_host.Media.TryGetContainerTrack(track.Path, out var container) || container is null)
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            var audioInfo = new FileInfo(container.AudioPath);
+                            var cueInfo = new FileInfo(MediaPath.GetContainerPath(track.Path));
+                            if (!audioInfo.Exists || !cueInfo.Exists)
+                            {
+                                continue;
+                            }
+
+                            fileSize = audioInfo.Length;
+                            modifiedAtUtc = audioInfo.LastWriteTimeUtc > cueInfo.LastWriteTimeUtc
+                                ? audioInfo.LastWriteTimeUtc
+                                : cueInfo.LastWriteTimeUtc;
+                            cueMetadataChanged = HasCueMetadataChanged(track, container);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
                     }
-                    catch
+                    else
+                    {
+                        FileInfo info;
+                        try
+                        {
+                            info = new FileInfo(track.Path);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        if (!info.Exists)
+                        {
+                            continue;
+                        }
+
+                        fileSize = info.Length;
+                        modifiedAtUtc = info.LastWriteTimeUtc;
+                    }
+
+                    if (!cueMetadataChanged && !TrackRefresh.NeedsRefresh(track, fileSize, modifiedAtUtc))
                     {
                         continue;
                     }
 
-                    if (!info.Exists || !TrackRefresh.NeedsRefresh(track, info.Length, info.LastWriteTimeUtc))
-                    {
-                        continue;
-                    }
-
                     try
                     {
+                        if (MediaPath.IsCuePath(track.Path))
+                        {
+                            _host.Waveforms.Invalidate(track.Path);
+                        }
+
                         await _host.Scanner.IndexFileAsync(track.Path, track.IsInLibrary, track.FolderId);
                         count++;
                     }
@@ -519,6 +624,21 @@ public sealed partial class MainViewModel
         {
             _refreshingTracks = false;
         }
+    }
+
+    private static bool HasCueMetadataChanged(Track track, ContainerTrackInfo container)
+    {
+        var expectedDurationMs = (long)Math.Clamp(container.Duration.TotalMilliseconds, 1, int.MaxValue);
+        var expectedTitle = string.IsNullOrWhiteSpace(container.Title)
+            ? $"{System.IO.Path.GetFileNameWithoutExtension(container.ContainerPath)} ({container.TrackNumber:00})"
+            : container.Title;
+        return track.DurationMs != expectedDurationMs ||
+               track.Year != container.Year ||
+               !string.Equals(track.Title, expectedTitle, StringComparison.Ordinal) ||
+               !string.Equals(track.Artist, container.Performer ?? string.Empty, StringComparison.Ordinal) ||
+               !string.Equals(track.Album, container.Album ?? string.Empty, StringComparison.Ordinal) ||
+               !string.Equals(track.AlbumArtist, container.AlbumArtist ?? string.Empty, StringComparison.Ordinal) ||
+               !string.Equals(track.Genre, container.Genre ?? string.Empty, StringComparison.Ordinal);
     }
 
     // =====================================================================
@@ -792,6 +912,21 @@ public sealed partial class MainViewModel
     // Tag editing, normalization & web tags
     // =====================================================================
 
+    /// <summary>
+    /// CUE 单文件专辑的分轨标签来自 .cue 文本，写入会波及整张专辑，因此标签编辑 / Web 标签 /
+    /// 规范化暂不对这类条目开放；返回 true 表示已拒绝并给出提示。
+    /// </summary>
+    private bool RejectCueTagEditing(IReadOnlyList<TrackRowViewModel> rows, string action)
+    {
+        if (!rows.Any(row => MediaPath.IsCuePath(row.Track.Path)))
+        {
+            return false;
+        }
+
+        SetStatus($"CUE 单文件专辑的{action}属于整张专辑，暂不支持按分轨修改");
+        return true;
+    }
+
     [RelayCommand]
     private async Task EditTagsAsync(TrackRowViewModel? row)
     {
@@ -803,6 +938,11 @@ public sealed partial class MainViewModel
         }
 
         if (rows.Count == 0)
+        {
+            return;
+        }
+
+        if (RejectCueTagEditing(rows, "标签"))
         {
             return;
         }
@@ -837,6 +977,12 @@ public sealed partial class MainViewModel
         }
 
         var track = row.Track;
+        if (MediaPath.IsCuePath(track.Path))
+        {
+            SetStatus("CUE 单文件专辑的标签属于整张专辑，暂不支持按分轨修改");
+            return;
+        }
+
         try
         {
             var tags = await Task.Run(() => new List<AudioTagData> { _host.TagService.Read(track.Path) });
@@ -869,6 +1015,11 @@ public sealed partial class MainViewModel
         if (rows.Count == 0)
         {
             _dialogs.Info("请先选择要搜索标签的歌曲。");
+            return;
+        }
+
+        if (RejectCueTagEditing(rows, "标签"))
+        {
             return;
         }
 
@@ -931,6 +1082,11 @@ public sealed partial class MainViewModel
         if (rows.Count == 0)
         {
             SetStatus("请先选择要规范化的歌曲");
+            return;
+        }
+
+        if (RejectCueTagEditing(rows, "标签"))
+        {
             return;
         }
 
@@ -1051,6 +1207,11 @@ public sealed partial class MainViewModel
     {
         var saved = 0;
         var failures = new List<string>();
+        if (RejectCueTagEditing(rows, "标签"))
+        {
+            return 0;
+        }
+
         for (var i = 0; i < rows.Count; i++)
         {
             var target = rows[i];
@@ -1151,6 +1312,12 @@ public sealed partial class MainViewModel
             return;
         }
 
+        if (rows.Any(r => MediaPath.IsCuePath(r.Track.Path)))
+        {
+            _dialogs.Info("CUE 单文件专辑的文件操作针对整张专辑的 .cue 与音频文件，请在资源管理器中处理。", "删除文件");
+            return;
+        }
+
         var paths = rows
             .Select(r => r.Track.Path)
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -1247,6 +1414,12 @@ public sealed partial class MainViewModel
         if (rows.Count == 0)
         {
             SetStatus("请先在列表中选择歌曲");
+            return;
+        }
+
+        if (rows.Any(r => MediaPath.IsCuePath(r.Track.Path)))
+        {
+            _dialogs.Info("CUE 单文件专辑的文件操作针对整张专辑的 .cue 与音频文件，请在资源管理器中处理。", "文件操作");
             return;
         }
 
@@ -1377,7 +1550,18 @@ public sealed partial class MainViewModel
 
         try
         {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{row.Track.Path}\"") { UseShellExecute = true });
+            // CUE 分轨没有自己的文件，优先定位到它背后的音频文件；音频缺失时回退到 .cue 文件本身。
+            var physicalPath = _host.Media.ResolvePlayablePath(row.Track.Path);
+            if (MediaPath.IsCuePath(physicalPath) || !File.Exists(physicalPath))
+            {
+                var containerPath = MediaPath.GetContainerPath(row.Track.Path);
+                if (File.Exists(containerPath))
+                {
+                    physicalPath = containerPath;
+                }
+            }
+
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{physicalPath}\"") { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -1430,6 +1614,18 @@ public sealed partial class MainViewModel
             return;
         }
 
+        var skippedCue = tracks.Count(track => MediaPath.IsCuePath(track.Path));
+        if (skippedCue > 0)
+        {
+            // CUE 分轨没有独立文件路径，写进 M3U 后其他播放器无法解析。
+            tracks = tracks.Where(track => !MediaPath.IsCuePath(track.Path)).ToList();
+            if (tracks.Count == 0)
+            {
+                SetStatus("当前列表只有 CUE 分轨，暂不支持导出 M3U8");
+                return;
+            }
+        }
+
         var path = _dialogs.PickSaveFile(
             "M3U8 播放列表|*.m3u8|M3U 播放列表|*.m3u",
             $"{SanitizeFileName(PlaylistTitle)}.m3u8");
@@ -1441,7 +1637,9 @@ public sealed partial class MainViewModel
         try
         {
             await Task.Run(() => M3u8PlaylistSerializer.WriteFile(path, tracks));
-            SetStatus($"已导出 {tracks.Count} 首歌曲到：{path}");
+            SetStatus(skippedCue > 0
+                ? $"已导出 {tracks.Count} 首歌曲到：{path}（跳过 {skippedCue} 个 CUE 分轨）"
+                : $"已导出 {tracks.Count} 首歌曲到：{path}");
         }
         catch (Exception ex)
         {
@@ -1468,7 +1666,7 @@ public sealed partial class MainViewModel
                 return;
             }
 
-            var existing = parsedPaths.Where(File.Exists).ToList();
+            var existing = parsedPaths.Where(p => _host.Media.Exists(p)).ToList();
             var missingCount = parsedPaths.Count - existing.Count;
             if (existing.Count == 0)
             {
@@ -1489,9 +1687,50 @@ public sealed partial class MainViewModel
                 name = $"{baseName} ({suffix++})";
             }
 
-            SetStatus($"正在导入 M3U8“{name}”（{existing.Count} 首）…");
-            var existingByPath = await _host.LibraryRepository.GetTracksByPathsAsync(existing);
-            var missingFromDb = existing.Where(p => !existingByPath.ContainsKey(p)).ToList();
+            var coveredCueAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var cueTracksBySheet = new Dictionary<string, IReadOnlyList<EchoGarage.Infrastructure.Cue.ResolvedCueTrack>>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var cuePath in existing.Where(PathUtil.IsCueSheet))
+            {
+                if (cueTracksBySheet.ContainsKey(cuePath))
+                {
+                    continue;
+                }
+
+                var loaded = _host.CueSheets.LoadTracks(cuePath);
+                cueTracksBySheet[cuePath] = loaded;
+                foreach (var cueTrack in loaded)
+                {
+                    coveredCueAudio.Add(cueTrack.AudioPath);
+                }
+            }
+
+            var expandedPaths = new List<string>(existing.Count);
+            var seenExpanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var itemPath in existing)
+            {
+                if (PathUtil.IsCueSheet(itemPath))
+                {
+                    if (cueTracksBySheet.TryGetValue(itemPath, out var loaded))
+                    {
+                        foreach (var cueTrack in loaded)
+                        {
+                            if (seenExpanded.Add(cueTrack.StoragePath))
+                            {
+                                expandedPaths.Add(cueTrack.StoragePath);
+                            }
+                        }
+                    }
+                }
+                else if (!coveredCueAudio.Contains(itemPath) && seenExpanded.Add(itemPath))
+                {
+                    expandedPaths.Add(itemPath);
+                }
+            }
+
+            SetStatus($"正在导入 M3U8“{name}”（{expandedPaths.Count} 首）…");
+            var existingByPath = await _host.LibraryRepository.GetTracksByPathsAsync(expandedPaths);
+            var missingFromDb = expandedPaths.Where(p => !existingByPath.ContainsKey(p)).ToList();
             var indexed = missingFromDb.Count > 0 ? await IndexFilesAsync(missingFromDb) : [];
 
             var trackMap = new Dictionary<string, Track>(existingByPath, StringComparer.OrdinalIgnoreCase);
@@ -1500,7 +1739,7 @@ public sealed partial class MainViewModel
                 trackMap[track.Path] = track;
             }
 
-            var tracks = existing
+            var tracks = expandedPaths
                 .Select(p => trackMap.TryGetValue(p, out var track) ? track : null)
                 .Where(t => t is not null)
                 .Select(t => t!)

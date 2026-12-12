@@ -9,7 +9,7 @@ namespace EchoGarage.Infrastructure.Audio;
 /// 这样播放期间标签写入器可以把新内容写到临时文件后原子替换原文件，而不必中断播放。
 /// 支持 wav / aiff 原生解码，其余格式（mp3、m4a/aac、flac、wma 等）走 Media Foundation。
 /// </summary>
-public sealed class SharedAudioFileReader : ISampleProvider, IDisposable
+public sealed class SharedAudioFileReader : ISampleAudioReader
 {
     private readonly FileStream _stream;
     private readonly WaveStream _reader;
@@ -27,11 +27,7 @@ public sealed class SharedAudioFileReader : ISampleProvider, IDisposable
             {
                 ".wav" => new WaveFileReader(_stream),
                 ".aiff" or ".aif" => new AiffFileReader(_stream),
-                _ => new StreamMediaFoundationReader(_stream, new MediaFoundationReader.MediaFoundationReaderSettings
-                {
-                    RequestFloatOutput = false,
-                    RepositionInRead = true,
-                }),
+                _ => new AccurateMediaFoundationReader(_stream, requestFloatOutput: true),
             };
             // WAVE_FORMAT_EXTENSIBLE（母带 / DAW 导出的 24-bit WAV 常见）在 NAudio 里是 Extensible 编码，
             // SampleChannel 会以 “Unsupported source encoding” 拒绝；先归一化成标准 PCM / float。

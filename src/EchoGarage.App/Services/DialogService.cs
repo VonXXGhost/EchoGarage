@@ -111,7 +111,7 @@ public sealed class DialogService : IDialogService
         {
             Title = "添加音频文件",
             Multiselect = true,
-            Filter = "音频文件|*.mp3;*.flac;*.wav;*.m4a;*.aac;*.aiff;*.aif;*.wma;*.mp4|所有文件|*.*"
+            Filter = "音频与 CUE 文件|*.mp3;*.flac;*.wav;*.m4a;*.aac;*.aiff;*.aif;*.wma;*.mp4;*.cue|所有文件|*.*"
         };
         return dialog.ShowDialog(_owner) == true ? dialog.FileNames : [];
     }

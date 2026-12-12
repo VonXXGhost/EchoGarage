@@ -7,6 +7,7 @@ using EchoGarage.Infrastructure.Audio;
 using EchoGarage.Infrastructure.Caching;
 using EchoGarage.Infrastructure.Configuration;
 using EchoGarage.Infrastructure.Conversion;
+using EchoGarage.Infrastructure.Cue;
 using EchoGarage.Infrastructure.Data;
 using EchoGarage.Infrastructure.Files;
 using EchoGarage.Infrastructure.Library;
@@ -41,21 +42,23 @@ public sealed class AppHost : IAsyncDisposable
         Settings = new JsonSettingsService(Paths, Logger);
         Database = new SqliteDatabase(Paths, Logger);
         LibraryRepository = new SqliteLibraryRepository(Database, Logger);
+        CueSheets = new CueSheetRegistry(Logger);
+        Media = new MediaResolver(CueSheets);
         TagSuggestions = new TagSuggestionService(LibraryRepository, Logger);
-        PlaylistRepository = new SqlitePlaylistRepository(Database, Logger);
+        PlaylistRepository = new SqlitePlaylistRepository(Database, Logger, Media);
         TagService = new TagLibTagService(Logger);
-        Converter = new AudioConverter(TagService, Logger, Paths);
+        Converter = new AudioConverter(TagService, Logger, Paths, CueSheets);
         Loudness = new LoudnessAnalyzer(Logger);
         // ADR-034：BPM 缓存与 Beat This! ONNX/DirectML 服务；构造时不加载任何 ONNX/DirectML 原生库。
         BpmCache = new SqliteBpmCache(Database, Logger);
         var bpmModelLocator = new BpmModelLocator(Paths);
         var bpmAnalyzer = new OnnxBeatThisBpmAnalyzer(bpmModelLocator, () => Settings.Current.Bpm, Logger);
-        Bpm = new BpmService(bpmAnalyzer, BpmCache, TagService, () => Settings.Current.Bpm, Logger);
-        Scanner = new LibraryScanner(LibraryRepository, TagService, Logger);
+        Bpm = new BpmService(bpmAnalyzer, BpmCache, TagService, () => Settings.Current.Bpm, Logger, Media);
+        Scanner = new LibraryScanner(LibraryRepository, TagService, Logger, CueSheets);
         Watcher = new LibraryFileWatcher(Logger);
         // 播放可视化数据源（ADR-023）：播放器把解码后的样本喂给它，右栏控件按渲染帧拉取。
         _spectrumAnalyzer = new SpectrumAnalyzer(Logger);
-        Player = new WasapiAudioPlayer(Logger, _spectrumAnalyzer);
+        Player = new WasapiAudioPlayer(Logger, _spectrumAnalyzer, CueSheets);
         // 输出设备热插拔监视（WASAPI 端点通知 + 兜底轮询），供界面自动刷新设备列表。
         DeviceMonitor = new WasapiAudioDeviceMonitor(Logger);
         Files = new FileOperationService(Logger);
@@ -76,6 +79,10 @@ public sealed class AppHost : IAsyncDisposable
     public ISettingsService Settings { get; }
     public SqliteDatabase Database { get; }
     public ILibraryRepository LibraryRepository { get; }
+    /// <summary>CUE 单文件专辑的解析缓存（以文件戳失效）。</summary>
+    public CueSheetRegistry CueSheets { get; }
+    /// <summary>存储路径 → 物理音频文件 / CUE 段。</summary>
+    public IMediaResolver Media { get; }
     /// <summary>标签编辑候选项（艺术家/专辑艺术家/作曲家/流派）的缓存入口，媒体库变化后需 Invalidate。</summary>
     public ITagSuggestionService TagSuggestions { get; }
     public IPlaylistRepository PlaylistRepository { get; }
@@ -103,6 +110,43 @@ public sealed class AppHost : IAsyncDisposable
     /// <summary>「正在播放」页封面柔光取色（按封面缓存键记忆原始主/次色）。</summary>
     public NowPlayingGlowService NowPlayingGlow { get; }
     public IWaveformService Waveforms { get; private set; } = null!;
+
+    /// <summary>
+    /// 波形缓存校验戳：普通文件直接取磁盘 size + mtime；CUE 分轨同时纳入音频文件、.cue 文件与
+    /// 分轨起止区间，避免离线修改 .cue（未经过 FileSystemWatcher）后继续命中旧区间的波形缓存。
+    /// </summary>
+    private WaveformSourceStamp? ResolveWaveformSourceStamp(string path)
+    {
+        if (MediaPath.IsCuePath(path))
+        {
+            if (!CueSheets.TryResolve(path, out var resolved) || resolved is null)
+            {
+                return null;
+            }
+
+            var audioInfo = new FileInfo(resolved.AudioPath);
+            var cueInfo = new FileInfo(resolved.Sheet.Path);
+            if (!audioInfo.Exists || !cueInfo.Exists)
+            {
+                return null;
+            }
+
+            // 混入 CUE 缓存版本盐值，升级后自动淘汰旧版 StreamMediaFoundationReader 偏移错误产生的 CUE 波形缓存，
+            // 同时不影响普通单曲的波形缓存命中。
+            const long cueStampSalt = 0x43554532L;
+            var combinedLength = audioInfo.Length
+                ^ (cueInfo.Length * 31L)
+                ^ (resolved.Track.Start.Ticks * 397L)
+                ^ (resolved.Duration.Ticks * 17L)
+                ^ cueStampSalt;
+            var combinedTicks = audioInfo.LastWriteTimeUtc.Ticks
+                ^ (cueInfo.LastWriteTimeUtc.Ticks * 31L);
+            return new WaveformSourceStamp(combinedLength, combinedTicks);
+        }
+
+        var info = new FileInfo(path);
+        return info.Exists ? new WaveformSourceStamp(info.Length, info.LastWriteTimeUtc.Ticks) : null;
+    }
     public IWaveformCache WaveformCache { get; private set; } = null!;
     public FileAssociationService Associations { get; }
     public ISystemMediaControls SystemMediaControls { get; }
@@ -128,7 +172,8 @@ public sealed class AppHost : IAsyncDisposable
 
         var waveformCache = new FileWaveformCache(
             Path.Combine(Settings.Current.CacheDirectory, WaveformCacheFolderName),
-            Logger)
+            Logger,
+            sourceStampResolver: ResolveWaveformSourceStamp)
         {
             LimitMb = Math.Max(0, Settings.Current.WaveformCacheLimitMb),
         };
@@ -136,7 +181,7 @@ public sealed class AppHost : IAsyncDisposable
         WaveformCache = waveformCache;
         // 350 ms 启动延迟（ADR-015 §6.10 建议 300–500 ms）：切歌瞬间播放器正在解码 / 建缓冲。
         Waveforms = new WaveformService(
-            new WaveformAnalyzer(),
+            new WaveformAnalyzer(cueSheets: CueSheets),
             waveformCache,
             Logger,
             analysisStartDelay: TimeSpan.FromMilliseconds(350));

@@ -583,9 +583,10 @@ public partial class MainWindow
 
         BpmCandidatesRow.Visibility = chips.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        // 写回音频文件复选框：默认遵循设置；不支持容器标签的格式（如裸 .aac）禁用并提示
+        // 写回音频文件复选框：默认遵循设置；不支持容器标签的格式（如裸 .aac 与 CUE 分轨）禁用并提示
+        var isCue = MediaPath.IsCuePath(track.Path);
         var ext = System.IO.Path.GetExtension(track.Path);
-        var writableFormat = !ext.Equals(".aac", StringComparison.OrdinalIgnoreCase);
+        var writableFormat = !isCue && !ext.Equals(".aac", StringComparison.OrdinalIgnoreCase);
         BpmWriteToFileCheck.IsEnabled = writableFormat;
         BpmWriteToFileCheck.IsChecked = writableFormat && _vm.Settings.Bpm.WriteToFileByDefault;
         UpdateBpmFormatHint(track.Path, writableFormat);
@@ -730,7 +731,9 @@ public partial class MainWindow
     {
         if (!writableFormat)
         {
-            BpmFormatHintText.Text = "当前格式（.aac）不支持写入音频文件标签，仅保存到本地缓存。";
+            BpmFormatHintText.Text = MediaPath.IsCuePath(filePath)
+                ? "CUE 单文件专辑的分轨不支持写入音频文件标签，仅保存到本地缓存。"
+                : "当前格式（.aac）不支持写入音频文件标签，仅保存到本地缓存。";
             BpmFormatHintText.Visibility = Visibility.Visible;
             return;
         }
@@ -1627,7 +1630,7 @@ public partial class MainWindow
             {
                 try
                 {
-                    return _host.TagService.Read(track.Path, includeCover: false).BitsPerSample;
+                    return _host.TagService.Read(_host.Media.ResolvePlayablePath(track.Path), includeCover: false).BitsPerSample;
                 }
                 catch (Exception ex)
                 {

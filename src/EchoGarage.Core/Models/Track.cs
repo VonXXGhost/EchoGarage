@@ -41,14 +41,14 @@ public sealed class Track
     public string? CoverKey { get; set; }
 
     public TimeSpan Duration => TimeSpan.FromMilliseconds(DurationMs);
-    public string FileName => System.IO.Path.GetFileName(Path);
+    public string FileName => Services.MediaPath.DisplayFileName(Path);
     public string DisplayTitle => string.IsNullOrWhiteSpace(Title)
-        ? System.IO.Path.GetFileNameWithoutExtension(Path)
+        ? Services.MediaPath.DisplayFileName(Path)
         : Title;
     public string DisplayArtist => string.IsNullOrWhiteSpace(Artist) ? "未知艺术家" : Artist;
     public string DisplayAlbum => string.IsNullOrWhiteSpace(Album) ? "未知专辑" : Album;
     public string FormatDisplay => string.IsNullOrWhiteSpace(Codec)
-        ? System.IO.Path.GetExtension(Path).TrimStart('.').ToUpperInvariant()
+        ? Services.PathUtil.ExtensionDisplay(Path)
         : Codec;
 
     public Track Clone() => (Track)MemberwiseClone();

@@ -44,7 +44,7 @@ public static class ConversionNaming
         var segments = SplitAndSanitize(expanded);
         if (segments.Count == 0)
         {
-            var fallback = SanitizeSegment(Path.GetFileNameWithoutExtension(track.Path));
+            var fallback = SanitizeSegment(GetSourceFileNameStem(track.Path));
             segments.Add(string.IsNullOrWhiteSpace(fallback) ? "track" : fallback);
         }
 
@@ -57,7 +57,7 @@ public static class ConversionNaming
     {
         var baseDirectory = preset.OutputMode == ConversionOutputMode.CustomFolder
             ? preset.OutputFolder?.Trim()
-            : Path.GetDirectoryName(track.Path);
+            : Path.GetDirectoryName(MediaPath.GetContainerPath(track.Path));
 
         if (string.IsNullOrWhiteSpace(baseDirectory))
         {
@@ -262,7 +262,7 @@ public static class ConversionNaming
                 value = track.DiscNumber > 0 ? track.DiscNumber.ToString("D2") : string.Empty;
                 return true;
             case "filename":
-                value = Path.GetFileNameWithoutExtension(track.Path);
+                value = GetSourceFileNameStem(track.Path);
                 return true;
             case "codec":
                 value = track.FormatDisplay;
@@ -271,6 +271,19 @@ public static class ConversionNaming
                 value = string.Empty;
                 return false;
         }
+    }
+
+    private static string GetSourceFileNameStem(string path)
+    {
+        if (MediaPath.TryParseCuePath(path, out var cueSheetPath, out var trackNumber))
+        {
+            var stem = Path.GetFileNameWithoutExtension(cueSheetPath);
+            return string.IsNullOrWhiteSpace(stem)
+                ? trackNumber.ToString("D2")
+                : $"{stem} - {trackNumber:D2}";
+        }
+
+        return Path.GetFileNameWithoutExtension(path);
     }
 
     private static List<string> SplitAndSanitize(string expanded)

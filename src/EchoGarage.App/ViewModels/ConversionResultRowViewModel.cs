@@ -17,7 +17,7 @@ public partial class ConversionResultRowViewModel : ObservableObject
     {
         Item = item;
         SourcePath = item.Track.Path;
-        SourceName = Path.GetFileName(item.Track.Path);
+        SourceName = MediaPath.DisplayFileName(item.Track.Path);
         OutputPath = item.OutputPath;
 
         if (item.Skipped)

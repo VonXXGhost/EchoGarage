@@ -60,7 +60,7 @@ internal static class Diagnostics
             AudioTagData tags;
             try
             {
-                tags = host.TagService.Read(firstTrack.Path);
+                tags = host.TagService.Read(host.Media.ResolvePlayablePath(firstTrack.Path));
             }
             catch
             {
@@ -83,7 +83,7 @@ internal static class Diagnostics
                 {
                     try
                     {
-                        multiTags.Add(host.TagService.Read(track.Path));
+                        multiTags.Add(host.TagService.Read(host.Media.ResolvePlayablePath(track.Path)));
                     }
                     catch
                     {
@@ -129,13 +129,19 @@ internal static class Diagnostics
 
         // 响度计算 / 调整（ADR-028）：实例化窗口即可验证 XAML 解析与布局，
         // 调整窗口会自动开始分析，截图后会关闭（取消分析）。
-        var scanRows = vm.Tracks.Take(3).Select(row => new LoudnessScanRowViewModel(row.Track)).ToList();
+        var scanRows = vm.Tracks
+            .Where(row => !MediaPath.IsCuePath(row.Track.Path))
+            .Take(3)
+            .Select(row => new LoudnessScanRowViewModel(row.Track))
+            .ToList();
         if (scanRows.Count > 0)
         {
             await CaptureWindowAsync(new LoudnessScanWindow(scanRows), directory, "dialog-loudness-scan.png", main, host.Logger);
         }
 
-        var adjustmentTrack = vm.Tracks.Select(row => row.Track).FirstOrDefault(track => File.Exists(track.Path));
+        var adjustmentTrack = vm.Tracks
+            .Select(row => row.Track)
+            .FirstOrDefault(track => !MediaPath.IsCuePath(track.Path) && host.Media.Exists(track.Path));
         if (adjustmentTrack is not null)
         {
             var adjustWindow = new LoudnessAdjustWindow(host, dialogs, adjustmentTrack);

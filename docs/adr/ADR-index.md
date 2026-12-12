@@ -42,6 +42,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-033](ADR-033-output-volume-memory-and-ceiling.md) | 按输出设备与模式记忆音量，并按模式设置音量上限 | Accepted | 2026-11-22（2026-12-03 修订固定对数曲线） | `Volume` 保留全局回落；`DeviceVolumes` 按“实际端点 ID + 模式”记忆显示音量（无记忆回落全局）；`VolumeCeilings` 按模式设 5%–100% 上限，实际增益固定采用 48 dB 对数感知曲线（0%→0、100%→上限，无开关）；不升 schema，旧配置兼容 |
 | [ADR-034](ADR-034-bpm-measurement-and-caching.md) | 「正在播放」页 BPM 测量、ONNX/DirectML 推理、缓存持久化与 Tap 修正 | Accepted | 2026-11-25（2026-11-26 并入分段 BPM 与 schema v6；2026-11-30 增补 10 段上限与渐变段落聚合；2026-12-02 增补规则半速/倍速计入主 BPM 与 100–200 优选） | 「正在播放」页手动「BPM 测量」按钮；ONNX Runtime DirectML GPU 加速 + CPU 回退，内置 `beat_this_small0.onnx`（MIT）并在设置页提供 `final0` 下载安装指引；懒加载 + 60 s 空闲卸载保非 BPM 零影响；SQLite schema v5/v6 新增 `track_bpm_cache` 表（含速度段落明细、渐变起止速度与半速/倍速标记，清空缓存保护手动修正）；默认 1 位小数；标签卡片内联修正含进度条比例可视化 + 明细列表（>10 有效变速段自动隐藏提示；同向连续渐变聚合为一段，整段计一次变速；规则半速/倍速归入主 BPM 不计变速，时长未超一倍时优先取 100–200 BPM 为主速）+ `÷2`/`×2` + OLS Tap 轻点测速 + 可选 ADR-020 无中断写入文件标签（同步修复 M4A `tmpo`） |
 | [ADR-035](ADR-035-genre-dictionary.md) | 流派字典（设置项、优先候选与快速收录） | Accepted | 2026-12-09（2026-12-10 批准） | 流派字典存 `settings.json`（≤500 条，大小写原样）；标签页流派候选字典优先、按光标所在逗号分段匹配，只替换当前 token；流派栏 24×24 图标按钮快速收录（默认首字母大写、不强制）；多流派统一半角逗号 + 空格读写，TagLib 兼容旧分号值 |
+| [ADR-036](ADR-036-cue-single-file-album.md) | CUE 单文件专辑支持 | Accepted | 2026-12-12（2026-12-12 批准） | 虚拟路径 `<cue路径>\|cue:<两位分轨号>` 不改 schema、无新依赖；纯 Core 解析器 + 严格编码评分（UTF-8 / Shift-JIS / GBK）+ `CueSegmentReader` / `AccurateMediaFoundationReader` 精确寻址（修复 Windows MF FLAC 首次 seek 忽略与 SEEKTABLE 偏移）；支持分轨播放、波形（含离线 `.cue` 失效）、本地手动 BPM 与单轨/批量格式转换（防覆盖源整轨）；拦截直接改写整轨的标签/响度/文件操作/M3U8 导出 |
 
 ## 相关长期知识（KB）
 
@@ -91,3 +92,4 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - 2026-12-03：按 owner 指示修订 ADR-033：音量调整固定采用 48 dB 对数感知曲线，移除 `VolumeCurve` 设置项与线性曲线分支（旧配置文件中的 `"volumeCurve"` 字段静默忽略并在保存时清理）。
 - 2026-12-07：按 owner 指示修订 ADR-028：扫描窗口副标题精简为「EBU R128 / BS.1770 响度测量」，结束摘要去掉「平均 x 倍实时」（仅日志保留），界面不再单独提示「结果仅本次有效」；同一处补充文件级并行度 2–4 的实际口径。
 - 2026-12-10：批准 ADR-035（流派字典：`settings.json` 存储、字典优先候选与光标 token 匹配、图标快速收录、多流派统一半角逗号 + 空格读写）；同日将设置导航「文件与转换」「网络与标签」合并为「标签与转换」，并同步更新 ADR-025 / ADR-028 / KB-018 中的入口名称。
+- 2026-12-12：批准 ADR-036（CUE 单文件专辑支持：虚拟存储路径 `<cue路径>|cue:<两位分轨号>`、不改 SQLite schema、无新依赖；纯 Core 解析器与严格编码识别、扫描/批量导入去重、播放列表清理与监听适配、`AccurateMediaFoundationReader` 精确寻址修复 FLAC+CUE 播放与波形错位、`FileWaveformCache` 离线 `.cue` 失效，以及单轨/批量格式转换与防覆盖保护）。

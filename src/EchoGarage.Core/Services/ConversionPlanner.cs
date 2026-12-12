@@ -25,7 +25,11 @@ public sealed class ConversionPlan
 /// </summary>
 public static class ConversionPlanner
 {
-    public static ConversionPlan Plan(IReadOnlyList<Track> tracks, ConversionPreset preset, Func<string, bool> fileExists)
+    public static ConversionPlan Plan(
+        IReadOnlyList<Track> tracks,
+        ConversionPreset preset,
+        Func<string, bool> fileExists,
+        Func<string, string>? resolveSourcePath = null)
     {
         var plan = new ConversionPlan { Preset = preset };
         var plannedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -50,9 +54,11 @@ public static class ConversionPlanner
                 continue;
             }
 
+            var physicalSource = resolveSourcePath?.Invoke(track.Path);
+            var matchesSource = MatchesSource(outputPath, track.Path, physicalSource);
             item.OutputPath = outputPath;
             var conflict = fileExists(outputPath)
-                || ConversionNaming.PathsEqual(outputPath, track.Path)
+                || matchesSource
                 || plannedPaths.Contains(outputPath);
 
             switch (preset.ConflictPolicy)
@@ -63,13 +69,13 @@ public static class ConversionPlanner
                     break;
 
                 case ConversionConflictPolicy.Overwrite:
-                    if (ConversionNaming.PathsEqual(outputPath, track.Path) || plannedPaths.Contains(outputPath))
+                    if (matchesSource || plannedPaths.Contains(outputPath))
                     {
                         item.OutputPath = ConversionNaming.MakeUniquePath(
                             outputPath,
                             candidate => fileExists(candidate)
                                 || plannedPaths.Contains(candidate)
-                                || ConversionNaming.PathsEqual(candidate, track.Path));
+                                || MatchesSource(candidate, track.Path, physicalSource));
                     }
 
                     plannedPaths.Add(item.OutputPath);
@@ -78,7 +84,9 @@ public static class ConversionPlanner
                 case ConversionConflictPolicy.Rename:
                     item.OutputPath = ConversionNaming.MakeUniquePath(
                         outputPath,
-                        candidate => fileExists(candidate) || plannedPaths.Contains(candidate));
+                        candidate => fileExists(candidate)
+                            || plannedPaths.Contains(candidate)
+                            || MatchesSource(candidate, track.Path, physicalSource));
                     plannedPaths.Add(item.OutputPath);
                     break;
 
@@ -100,7 +108,11 @@ public static class ConversionPlanner
     /// Applies the policy chosen in the batch conflict dialog to every flagged item.
     /// Overwrite keeps existing files, but never overwrites the source itself.
     /// </summary>
-    public static void ApplyConflictPolicy(ConversionPlan plan, ConversionConflictPolicy policy, Func<string, bool> fileExists)
+    public static void ApplyConflictPolicy(
+        ConversionPlan plan,
+        ConversionConflictPolicy policy,
+        Func<string, bool> fileExists,
+        Func<string, string>? resolveSourcePath = null)
     {
         if (policy == ConversionConflictPolicy.Ask)
         {
@@ -116,6 +128,7 @@ public static class ConversionPlanner
         foreach (var item in plan.Items.Where(item => item.Conflict && !item.Skipped))
         {
             item.Conflict = false;
+            var physicalSource = resolveSourcePath?.Invoke(item.Track.Path);
 
             switch (policy)
             {
@@ -125,7 +138,7 @@ public static class ConversionPlanner
                     break;
 
                 case ConversionConflictPolicy.Overwrite:
-                    if (ConversionNaming.PathsEqual(item.OutputPath, item.Track.Path) || usedPaths.Contains(item.OutputPath))
+                    if (MatchesSource(item.OutputPath, item.Track.Path, physicalSource) || usedPaths.Contains(item.OutputPath))
                     {
                         item.OutputPath = ConversionNaming.MakeUniquePath(
                             item.OutputPath,
@@ -138,10 +151,16 @@ public static class ConversionPlanner
                 default:
                     item.OutputPath = ConversionNaming.MakeUniquePath(
                         item.OutputPath,
-                        candidate => fileExists(candidate) || usedPaths.Contains(candidate));
+                        candidate => fileExists(candidate)
+                            || usedPaths.Contains(candidate)
+                            || MatchesSource(candidate, item.Track.Path, physicalSource));
                     usedPaths.Add(item.OutputPath);
                     break;
             }
         }
     }
+
+    private static bool MatchesSource(string candidate, string trackPath, string? physicalSource) =>
+        ConversionNaming.PathsEqual(candidate, trackPath) ||
+        (!string.IsNullOrWhiteSpace(physicalSource) && ConversionNaming.PathsEqual(candidate, physicalSource));
 }

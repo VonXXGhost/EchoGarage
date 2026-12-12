@@ -47,11 +47,16 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
 
     private readonly SqliteDatabase _database;
     private readonly IAppLogger _logger;
+    private readonly Func<string, bool> _pathExists;
 
-    public SqlitePlaylistRepository(SqliteDatabase database, IAppLogger logger)
+    public SqlitePlaylistRepository(
+        SqliteDatabase database,
+        IAppLogger logger,
+        IMediaResolver? mediaResolver = null)
     {
         _database = database;
         _logger = logger;
+        _pathExists = mediaResolver is not null ? mediaResolver.Exists : File.Exists;
     }
 
     public async Task EnsureDefaultsAsync(CancellationToken cancellationToken = default)
@@ -396,7 +401,7 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
             }
 
             var checkPath = PathUtil.TryNormalize(trackPath, out var normalized) ? normalized : trackPath;
-            if (!File.Exists(checkPath))
+            if (!_pathExists(checkPath))
             {
                 missingIds.Add(id);
             }

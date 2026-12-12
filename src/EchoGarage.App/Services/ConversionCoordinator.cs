@@ -51,7 +51,7 @@ public sealed class ConversionCoordinator
             return;
         }
 
-        var plan = ConversionPlanner.Plan(tracks, preset, File.Exists);
+        var plan = ConversionPlanner.Plan(tracks, preset, File.Exists, _host.Media.ResolvePlayablePath);
         if (plan.ConflictCount > 0)
         {
             var choice = _dialogs.ShowConversionConflict(plan.ConflictCount);
@@ -60,13 +60,13 @@ public sealed class ConversionCoordinator
                 case ConversionConflictChoice.Cancel:
                     return;
                 case ConversionConflictChoice.OverwriteAll:
-                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Overwrite, File.Exists);
+                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Overwrite, File.Exists, _host.Media.ResolvePlayablePath);
                     break;
                 case ConversionConflictChoice.SkipConflicts:
-                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Skip, File.Exists);
+                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Skip, File.Exists, _host.Media.ResolvePlayablePath);
                     break;
                 case ConversionConflictChoice.RenameAll:
-                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Rename, File.Exists);
+                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Rename, File.Exists, _host.Media.ResolvePlayablePath);
                     break;
             }
         }
@@ -198,7 +198,7 @@ public sealed class ConversionCoordinator
             }, async (indexed, token) =>
             {
                 var ((item, itemPreset, row), currentIndex) = indexed;
-                var fileName = Path.GetFileName(item.Track.Path);
+                var fileName = MediaPath.DisplayFileName(item.Track.Path);
                 _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.MarkRunning()));
 
                 var progress = new Progress<ConversionProgress>(report =>
@@ -327,7 +327,7 @@ public sealed class ConversionCoordinator
         var targetRate = ConversionResamplePolicy.LossySampleRateLimit;
         var first = candidates[0];
         var firstChoice = _dialogs.ShowConversionResamplePrompt(new ConversionResamplePrompt(
-            Path.GetFileName(first.Item.Track.Path),
+            MediaPath.DisplayFileName(first.Item.Track.Path),
             preset.Format,
             first.SampleRate,
             targetRate));
@@ -348,7 +348,7 @@ public sealed class ConversionCoordinator
         {
             var scopeChoice = _dialogs.ShowConversionResampleScopePrompt(new ConversionResampleScopePrompt(
                 remaining.Count,
-                remaining.Take(3).Select(entry => Path.GetFileName(entry.Item.Track.Path)).ToList(),
+                remaining.Take(3).Select(entry => MediaPath.DisplayFileName(entry.Item.Track.Path)).ToList(),
                 preset.Format,
                 targetRate,
                 firstDownsampled));

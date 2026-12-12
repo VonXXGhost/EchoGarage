@@ -8,6 +8,9 @@ using EchoGarage.Infrastructure.Audio;
 
 namespace EchoGarage.Infrastructure.Caching;
 
+/// <summary>波形缓存用来校验源文件是否变动的轻量戳记。</summary>
+public readonly record struct WaveformSourceStamp(long Length, long ModifiedTicks);
+
 /// <summary>
 /// ADR-015 §7 的波形缓存：每首曲目一个 <c>wave_&lt;sha1(路径)&gt;.wfm</c>，EGWV v1 二进制格式，
 /// 载入时用源文件的 size + mtime 校验新鲜度，写入后按容量上限做 LRU 清理。
@@ -32,6 +35,7 @@ public sealed class FileWaveformCache : IWaveformCache
 
     private readonly IAppLogger _logger;
     private readonly int _analyzerVersion;
+    private readonly Func<string, WaveformSourceStamp?>? _sourceStampResolver;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private string _directory;
     private int _writesSinceTrim;
@@ -40,13 +44,19 @@ public sealed class FileWaveformCache : IWaveformCache
     /// <param name="directory">Waveforms 目录（本类会把它当作最终目录，不再拼子目录）。</param>
     /// <param name="logger">日志。</param>
     /// <param name="analyzerVersion">分析器版本；写入头部，版本不同视为失效。</param>
+    /// <param name="sourceStampResolver">
+    /// 把播放路径映射到用于缓存校验的源戳记；CUE 分轨把音频文件、.cue 文件与分轨起止区间
+    /// 一并纳入校验，避免离线修改 .cue 后继续命中旧区间波形。null 表示按路径直接读磁盘 FileInfo。
+    /// </param>
     public FileWaveformCache(
         string directory,
         IAppLogger logger,
-        int analyzerVersion = WaveformAnalyzer.AnalyzerVersion)
+        int analyzerVersion = WaveformAnalyzer.AnalyzerVersion,
+        Func<string, WaveformSourceStamp?>? sourceStampResolver = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _sourceStampResolver = sourceStampResolver;
         _analyzerVersion = analyzerVersion;
         _directory = directory;
         System.IO.Directory.CreateDirectory(_directory);
@@ -86,8 +96,8 @@ public sealed class FileWaveformCache : IWaveformCache
             return null;
         }
 
-        var source = new FileInfo(filePath);
-        if (!source.Exists)
+        var stamp = ResolveSourceStamp(filePath);
+        if (stamp is not { } source)
         {
             // 源文件不在了，缓存没有继续存在的意义。
             TryDelete(cachePath, "源文件不存在");
@@ -138,8 +148,8 @@ public sealed class FileWaveformCache : IWaveformCache
             throw new ArgumentException("WaveformPeaks 的列数组长度小于 ColumnCount。", nameof(peaks));
         }
 
-        var source = new FileInfo(filePath);
-        if (!source.Exists)
+        var stamp = ResolveSourceStamp(filePath);
+        if (stamp is not { } source)
         {
             _logger.Warn($"源文件不存在，跳过写入波形缓存 path={filePath}");
             return;
@@ -322,6 +332,33 @@ public sealed class FileWaveformCache : IWaveformCache
         }
     }
 
+    private WaveformSourceStamp? ResolveSourceStamp(string filePath)
+    {
+        if (_sourceStampResolver is not null)
+        {
+            try
+            {
+                return _sourceStampResolver(filePath);
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug($"波形缓存源戳解析失败 path={filePath} error={ex.Message}");
+                return null;
+            }
+        }
+
+        try
+        {
+            var info = new FileInfo(filePath);
+            return info.Exists ? new WaveformSourceStamp(info.Length, info.LastWriteTimeUtc.Ticks) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            _logger.Debug($"波形缓存源文件读取失败 path={filePath} error={ex.Message}");
+            return null;
+        }
+    }
+
     /// <summary>源文件路径 → 缓存文件路径（SHA-1 前 20 位十六进制，ADR-015 §7.1）。</summary>
     private string GetCachePath(string filePath)
     {
@@ -341,7 +378,7 @@ public sealed class FileWaveformCache : IWaveformCache
     }
 
     /// <summary>把快照编码成 EGWV v1 字节（72 字节头 + 每列 4 字节，ADR-015 §7.2）。</summary>
-    private byte[] BuildFile(WaveformPeaks peaks, FileInfo source)
+    private byte[] BuildFile(WaveformPeaks peaks, WaveformSourceStamp source)
     {
         var columnCount = peaks.ColumnCount;
         var data = new byte[HeaderSize + columnCount * BytesPerColumn];
@@ -359,7 +396,7 @@ public sealed class FileWaveformCache : IWaveformCache
         BinaryPrimitives.WriteInt32LittleEndian(span[24..], columnCount);
         BinaryPrimitives.WriteInt64LittleEndian(span[28..], peaks.Duration.Ticks);
         BinaryPrimitives.WriteInt64LittleEndian(span[36..], source.Length);
-        BinaryPrimitives.WriteInt64LittleEndian(span[44..], source.LastWriteTimeUtc.Ticks);
+        BinaryPrimitives.WriteInt64LittleEndian(span[44..], source.ModifiedTicks);
         BinaryPrimitives.WriteSingleLittleEndian(span[52..], (float)peaks.FloorDb);
         BinaryPrimitives.WriteSingleLittleEndian(span[56..], (float)peaks.CeilingDb);
         span.Slice(60, 12).Clear();
@@ -377,7 +414,7 @@ public sealed class FileWaveformCache : IWaveformCache
     }
 
     /// <summary>解析并校验缓存字节；任何一项不符都返回 null（调用方负责删除）。</summary>
-    private WaveformPeaks? Parse(byte[] data, FileInfo source)
+    private WaveformPeaks? Parse(byte[] data, WaveformSourceStamp source)
     {
         if (data.Length < HeaderSize)
         {
@@ -406,7 +443,7 @@ public sealed class FileWaveformCache : IWaveformCache
         var sourceLength = BinaryPrimitives.ReadInt64LittleEndian(span[36..]);
         var sourceModifiedTicks = BinaryPrimitives.ReadInt64LittleEndian(span[44..]);
         if (durationTicks < 0 || sourceLength != source.Length ||
-            sourceModifiedTicks != source.LastWriteTimeUtc.Ticks)
+            sourceModifiedTicks != source.ModifiedTicks)
         {
             return null;
         }

@@ -582,9 +582,15 @@ public sealed partial class MainViewModel
         }
 
         var path = row.Track.Path;
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path) || !_host.Media.Exists(path))
         {
             SetStatus("当前歌曲文件不存在，无法测量 BPM");
+            return;
+        }
+
+        if (MediaPath.IsCuePath(path))
+        {
+            SetStatus("CUE 单文件专辑的分轨暂不支持 BPM 测量");
             return;
         }
 
@@ -725,6 +731,12 @@ public sealed partial class MainViewModel
         }
 
         var path = row.Track.Path;
+        if (MediaPath.IsCuePath(path))
+        {
+            // CUE 分轨不写入整轨音频标签，只保存到本地缓存。
+            writeToFile = false;
+        }
+
         try
         {
             if (writeToFile)
@@ -1061,7 +1073,8 @@ public sealed partial class MainViewModel
         try
         {
             _host.Logger.Debug($"Now playing cover load start: {track.Path}");
-            var image = await _host.CoverImages.GetAsync(new CoverRequest(track.Path, track.CoverKey ?? string.Empty,
+            var image = await _host.CoverImages.GetAsync(new CoverRequest(
+                _host.Media.ResolvePlayablePath(track.Path), track.CoverKey ?? string.Empty,
                 track.ModifiedAtUtc, track.FileSize), 420);
             if (version != _nowPlayingCoverVersion ||
                 !string.Equals(CurrentRow?.Track.Path, track.Path, StringComparison.OrdinalIgnoreCase))
@@ -1213,7 +1226,8 @@ public sealed partial class MainViewModel
 
         try
         {
-            var image = await _host.CoverImages.GetAsync(new CoverRequest(track.Path, track.CoverKey,
+            var image = await _host.CoverImages.GetAsync(new CoverRequest(
+                _host.Media.ResolvePlayablePath(track.Path), track.CoverKey,
                 track.ModifiedAtUtc, track.FileSize), GroupCoverDecodeWidth);
             // force 时即使新结果是 null 也要写回，手动刷新后图片被删掉 / 变成缺失必须能清掉旧图。
             if (image is not null || force)
@@ -1332,7 +1346,8 @@ public sealed partial class MainViewModel
 
         try
         {
-            var image = await _host.CoverImages.GetAsync(new CoverRequest(track.Path, track.CoverKey,
+            var image = await _host.CoverImages.GetAsync(new CoverRequest(
+                _host.Media.ResolvePlayablePath(track.Path), track.CoverKey,
                 track.ModifiedAtUtc, track.FileSize), RowCoverDecodeWidth);
             // force 时即使新结果是 null 也要写回：标签里删掉封面、或外部封面文件被删除后，
             // 刷新必须让旧图消失，而不是继续显示已经不存在的封面。
@@ -1353,7 +1368,7 @@ public sealed partial class MainViewModel
     public void StartWaveformLoad(string? path)
     {
         CancelWaveformLoad();
-        if (!IsWaveformMode || string.IsNullOrEmpty(path) || !File.Exists(path))
+        if (!IsWaveformMode || string.IsNullOrEmpty(path) || !_host.Media.Exists(path))
         {
             return;
         }

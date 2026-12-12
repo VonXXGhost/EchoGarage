@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
+using EchoGarage.Core.Services;
 
 namespace EchoGarage.Infrastructure.Audio;
 
@@ -252,14 +253,13 @@ public sealed class WaveformService : IWaveformService
     /// <summary>统一路径形态，保证合并字典 / 缓存键 / 负缓存使用同一个字符串。</summary>
     private static string NormalizePath(string filePath)
     {
-        var trimmed = filePath.Trim();
         try
         {
-            return Path.GetFullPath(trimmed);
+            return PathUtil.Normalize(filePath);
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
-            return trimmed;
+            return filePath.Trim();
         }
     }
 }

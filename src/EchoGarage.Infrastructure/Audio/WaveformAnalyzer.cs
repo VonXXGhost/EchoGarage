@@ -1,6 +1,7 @@
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
+using EchoGarage.Infrastructure.Cue;
 using NAudio.Dsp;
 
 namespace EchoGarage.Infrastructure.Audio;
@@ -22,14 +23,17 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
     private const int ReadBlockFrames = 16384;
 
     private readonly int _publishChunkColumns;
+    private readonly CueSheetRegistry? _cueSheets;
 
     /// <param name="publishChunkColumns">
     /// 渐进发布步长（列）。默认 250 列 = 5 s 音频（ADR-015 §6.10）；测试可传更小的值以便观察分段行为，
     /// 它只影响发布节奏，不影响最终结果。
     /// </param>
-    public WaveformAnalyzer(int publishChunkColumns = WaveformMath.PublishColumns)
+    /// <param name="cueSheets">CUE 段解析缓存；为 null 时按普通文件分析。</param>
+    public WaveformAnalyzer(int publishChunkColumns = WaveformMath.PublishColumns, CueSheetRegistry? cueSheets = null)
     {
         _publishChunkColumns = Math.Max(1, publishChunkColumns);
+        _cueSheets = cueSheets;
     }
 
     public int Version => AnalyzerVersion;
@@ -41,12 +45,15 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!File.Exists(filePath))
+        var exists = _cueSheets is not null && MediaPath.IsCuePath(filePath)
+            ? _cueSheets.Exists(filePath)
+            : File.Exists(filePath);
+        if (!exists)
         {
             throw new FileNotFoundException($"音频文件不存在：{filePath}", filePath);
         }
 
-        using var reader = new SharedAudioFileReader(filePath);
+        using var reader = AudioReaderFactory.Create(filePath, _cueSheets);
         var sampleRate = reader.WaveFormat.SampleRate;
         var channels = Math.Max(1, reader.WaveFormat.Channels);
         var hop = WaveformMath.HopSize(sampleRate);

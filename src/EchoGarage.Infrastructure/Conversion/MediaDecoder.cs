@@ -10,9 +10,20 @@ namespace EchoGarage.Infrastructure.Conversion;
 /// </summary>
 internal static class MediaDecoder
 {
-    public static DecodedAudio Open(string path)
+    public static DecodedAudio Open(string path) => OpenCore(path, start: null, end: null);
+
+    /// <summary>
+    /// Opens a time-bounded segment of an audio file (used for CUE single-file album tracks).
+    /// <paramref name="end"/> == null reads until physical EOF. Preserves float32 output and
+    /// original container bit depth / channel mask.
+    /// </summary>
+    public static DecodedAudio OpenSegment(string path, TimeSpan start, TimeSpan? end) =>
+        OpenCore(path, start < TimeSpan.Zero ? TimeSpan.Zero : start, end);
+
+    private static DecodedAudio OpenCore(string path, TimeSpan? start, TimeSpan? end)
     {
-        if (string.Equals(Path.GetExtension(path), ".wav", StringComparison.OrdinalIgnoreCase))
+        var extension = Path.GetExtension(path);
+        if (string.Equals(extension, ".wav", StringComparison.OrdinalIgnoreCase))
         {
             var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             WaveFileReader? reader = null;
@@ -21,19 +32,13 @@ internal static class MediaDecoder
                 reader = new WaveFileReader(stream);
                 var waveFormat = reader.WaveFormat;
                 var bitsPerSample = waveFormat.BitsPerSample;
-                var duration = reader.TotalTime;
                 var containerChannelMask = TryGetChannelMask(waveFormat);
 
                 // NAudio 2.2.1 的 WaveFileReader 把 WAVE_FORMAT_EXTENSIBLE 读成 WaveFormatExtraData，
                 // 直接 ToSampleProvider() 会抛 "Unsupported source encoding"。这里按子格式还原成标准
                 // WaveFormat 再交给 NAudio 的转换器（ADR-028 §3.6.1 要求多声道 WAV 也可分析/转换）。
                 var normalized = ExtensibleFormatNormalizer.Normalize(reader);
-                return new DecodedAudio(
-                    normalized.ToSampleProvider(),
-                    new SharedStreamOwner(normalized, stream),
-                    bitsPerSample,
-                    duration,
-                    containerChannelMask);
+                return WrapWaveStream(normalized, stream, bitsPerSample, containerChannelMask, start, end);
             }
             catch
             {
@@ -43,20 +48,37 @@ internal static class MediaDecoder
             }
         }
 
-        NAudio.MediaFoundation.MediaFoundationApi.Startup();
+        if (string.Equals(extension, ".aiff", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(extension, ".aif", StringComparison.OrdinalIgnoreCase))
+        {
+            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            AiffFileReader? reader = null;
+            try
+            {
+                reader = new AiffFileReader(stream);
+                var bitsPerSample = reader.WaveFormat.BitsPerSample;
+                return WrapWaveStream(reader, stream, bitsPerSample, containerChannelMask: null, start, end);
+            }
+            catch
+            {
+                DisposeQuietly(reader);
+                DisposeQuietly(stream);
+                throw;
+            }
+        }
+
         var mfStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        StreamMediaFoundationReader? mediaFoundationReader = null;
+        AccurateMediaFoundationReader? mediaFoundationReader = null;
         try
         {
-            mediaFoundationReader = new StreamMediaFoundationReader(
+            mediaFoundationReader = new AccurateMediaFoundationReader(mfStream, requestFloatOutput: true);
+            return WrapWaveStream(
+                mediaFoundationReader,
                 mfStream,
-                new MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true });
-            return new DecodedAudio(
-                mediaFoundationReader.ToSampleProvider(),
-                new SharedStreamOwner(mediaFoundationReader, mfStream),
-                0,
-                mediaFoundationReader.TotalTime,
-                TryGetChannelMask(mediaFoundationReader.WaveFormat));
+                sourceBitsPerSample: 0,
+                TryGetChannelMask(mediaFoundationReader.WaveFormat),
+                start,
+                end);
         }
         catch
         {
@@ -64,6 +86,70 @@ internal static class MediaDecoder
             DisposeQuietly(mfStream);
             throw;
         }
+    }
+
+    private static DecodedAudio WrapWaveStream(
+        WaveStream waveStream,
+        FileStream fileStream,
+        int sourceBitsPerSample,
+        int? containerChannelMask,
+        TimeSpan? start,
+        TimeSpan? end)
+    {
+        var totalTime = waveStream.TotalTime;
+        var provider = waveStream.ToSampleProvider();
+
+        if (!start.HasValue && !end.HasValue)
+        {
+            return new DecodedAudio(
+                provider,
+                new SharedStreamOwner(waveStream, fileStream),
+                sourceBitsPerSample,
+                totalTime,
+                containerChannelMask);
+        }
+
+        var clampedStart = start ?? TimeSpan.Zero;
+        if (clampedStart < TimeSpan.Zero)
+        {
+            clampedStart = TimeSpan.Zero;
+        }
+
+        if (totalTime > TimeSpan.Zero && clampedStart > totalTime)
+        {
+            clampedStart = totalTime;
+        }
+
+        if (clampedStart > TimeSpan.Zero)
+        {
+            waveStream.CurrentTime = clampedStart;
+        }
+
+        TimeSpan? segmentDuration;
+        if (end is { } requestedEnd)
+        {
+            var clampedEnd = totalTime > TimeSpan.Zero && requestedEnd > totalTime
+                ? totalTime
+                : requestedEnd;
+            var duration = clampedEnd > clampedStart ? clampedEnd - clampedStart : TimeSpan.Zero;
+            segmentDuration = duration;
+            var frames = (long)Math.Round(
+                duration.TotalSeconds * provider.WaveFormat.SampleRate,
+                MidpointRounding.AwayFromZero);
+            var maxSamples = Math.Max(0L, frames) * Math.Max(1, provider.WaveFormat.Channels);
+            provider = new LimitedSampleProvider(provider, maxSamples);
+        }
+        else
+        {
+            segmentDuration = totalTime > clampedStart ? totalTime - clampedStart : TimeSpan.Zero;
+        }
+
+        return new DecodedAudio(
+            provider,
+            new SharedStreamOwner(waveStream, fileStream),
+            sourceBitsPerSample,
+            segmentDuration,
+            containerChannelMask);
     }
 
     /// <summary>
@@ -95,6 +181,48 @@ internal static class MediaDecoder
 
             default:
                 return null;
+        }
+    }
+
+    private sealed class LimitedSampleProvider : ISampleProvider
+    {
+        private readonly ISampleProvider _inner;
+        private long _remainingSamples;
+
+        public LimitedSampleProvider(ISampleProvider inner, long maxSamples)
+        {
+            _inner = inner;
+            _remainingSamples = Math.Max(0L, maxSamples);
+        }
+
+        public WaveFormat WaveFormat => _inner.WaveFormat;
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            if (_remainingSamples <= 0 || count <= 0)
+            {
+                return 0;
+            }
+
+            var channels = Math.Max(1, WaveFormat.Channels);
+            var allowed = (int)Math.Min(count, _remainingSamples);
+            if (allowed >= channels)
+            {
+                allowed -= allowed % channels;
+            }
+
+            if (allowed <= 0)
+            {
+                return 0;
+            }
+
+            var read = _inner.Read(buffer, offset, allowed);
+            if (read > 0)
+            {
+                _remainingSamples -= read;
+            }
+
+            return read;
         }
     }
 

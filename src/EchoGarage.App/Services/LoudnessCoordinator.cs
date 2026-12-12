@@ -63,6 +63,19 @@ public sealed class LoudnessCoordinator
             return;
         }
 
+        var selected = _vm.GetFileOperationTargets();
+        if (selected.Any(row => MediaPath.IsCuePath(row.Track.Path)))
+        {
+            const string message = "CUE 单文件专辑的响度属于整张音频文件，暂不支持按分轨计算或调整；已跳过相关条目。";
+            if (selected.All(row => MediaPath.IsCuePath(row.Track.Path)))
+            {
+                _dialogs.Info(message, "响度计算");
+                return;
+            }
+
+            _vm.SetStatus(message);
+        }
+
         var rows = BuildScanRows();
         if (rows.Count == 0)
         {
@@ -92,7 +105,13 @@ public sealed class LoudnessCoordinator
         _adjusting = true;
         try
         {
-            if (!File.Exists(track.Path))
+            if (MediaPath.IsCuePath(track.Path))
+            {
+                _dialogs.Info("CUE 单文件专辑的响度属于整张音频文件，暂不支持按分轨调整。", "响度调整");
+                return Task.CompletedTask;
+            }
+
+            if (!_host.Media.Exists(track.Path))
             {
                 _dialogs.Error($"文件不存在：{track.Path}", "响度调整");
                 return Task.CompletedTask;
@@ -336,7 +355,9 @@ public sealed class LoudnessCoordinator
         foreach (var row in selected)
         {
             var track = row.Track;
-            if (string.IsNullOrWhiteSpace(track.Path) || !seen.Add(track.Path))
+            if (string.IsNullOrWhiteSpace(track.Path) ||
+                MediaPath.IsCuePath(track.Path) ||
+                !seen.Add(track.Path))
             {
                 continue;
             }

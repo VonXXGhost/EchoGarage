@@ -225,7 +225,7 @@ public sealed partial class MainViewModel
         CancelWaveformLoad();
         // 波形模式下从切歌那一刻就显示占位动画，覆盖解码 + 分析开始前的空窗，
         // 而不是等 StartWaveformLoad 才亮起来（两者之间通常还有数百毫秒）。
-        if (IsWaveformMode && File.Exists(row.Track.Path))
+        if (IsWaveformMode && _host.Media.Exists(row.Track.Path))
         {
             IsWaveformLoading = true;
         }
@@ -318,7 +318,7 @@ public sealed partial class MainViewModel
                 var path = items[i];
                 var display = _queuedDisplayInfo.TryGetValue(path, out var info)
                     ? (string.IsNullOrWhiteSpace(info.Artist) ? info.Title : $"{info.Title} — {info.Artist}")
-                    : Path.GetFileNameWithoutExtension(path);
+                    : MediaPath.DisplayFileName(path);
                 lines.Add($"{i + 1}. {display}");
             }
 
@@ -424,18 +424,19 @@ public sealed partial class MainViewModel
             if (targetRow is null)
             {
                 var track = cachedTrack ?? await _host.LibraryRepository.GetTrackByPathAsync(queuedPath);
-                if (track is null && File.Exists(queuedPath))
+                if (track is null && _host.Media.Exists(queuedPath))
                 {
+                    var physicalPath = _host.Media.ResolvePlayablePath(queuedPath);
                     track = new Track
                     {
                         Path = queuedPath,
-                        Title = Path.GetFileNameWithoutExtension(queuedPath),
-                        ModifiedAtUtc = File.GetLastWriteTimeUtc(queuedPath),
-                        FileSize = new FileInfo(queuedPath).Length
+                        Title = MediaPath.DisplayFileName(queuedPath),
+                        ModifiedAtUtc = File.GetLastWriteTimeUtc(physicalPath),
+                        FileSize = new FileInfo(physicalPath).Length
                     };
                 }
 
-                if (track is null || !File.Exists(track.Path))
+                if (track is null || !_host.Media.Exists(track.Path))
                 {
                     continue;
                 }
