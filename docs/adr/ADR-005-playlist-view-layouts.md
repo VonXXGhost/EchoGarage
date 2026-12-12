@@ -1,7 +1,7 @@
 # ADR-005：每个播放列表独立的显示布局与预设
 
-- 状态：已批准（Accepted，2026-11-09，owner）
-- 日期：2026-11-09
+- 状态：已批准（Accepted，2026-11-09，owner；2026-12-12 修订内置预设与初始默认布局）
+- 日期：2026-11-09（2026-12-12 修订）
 
 ## 背景
 
@@ -16,7 +16,9 @@ foobar2000 的列表列可以自由配置；用户要求“不同播放列表可
 2. 存储位置：
    - 播放列表：`playlists.ViewLayoutJson`（每个播放列表独立）；
    - 媒体库视图：`settings.json` 的 `LibraryLayout`；
-   - 预设：`settings.json` 的 `ColumnPresets`（全局，内置“标准/简洁/文件管理”三种）。
+   - 预设：`settings.json` 的 `ColumnPresets`（全局，内置“默认分组/标准/简洁/文件管理”四种，均受内置保护不可删除；`ViewLayoutFactory.IsBuiltInPreset` 为单一来源）。
+   - 初始默认布局：`ColumnCatalog.CreateDefault()` / `ViewLayoutFactory.CreateDefault()` 返回「默认分组」（按 `AlbumArtist` 升序触发分组视图、`GroupCoverSize = 96`、`GroupSortByDiscTrack = true`、`ShowSecondaryInfo = true`；可见列为 `cover(48)`、`status(46)`、`index(56)`、`title(425, {genre})`、`artist(160, {composer})`、`duration(89, 右固定, {bitrate}/{sampleRate})`；其余列隐藏）。全新安装、新建播放列表（`ViewLayoutJson` 为空）与布局回落均使用该默认布局；已有配置的 `LibraryLayout` 升级时不覆盖，仅补齐缺失的内置预设。
+   - 「列与布局」对话框内应用预设时同步应用列的左右固定（`Pin`）与排序（`SortColumn` / `SortDescending`），与工具栏预设菜单一致。
 3. 列定义集中在 `ColumnCatalog`（Key、表头、默认宽度、最小宽度、是否可排序），UI 只负责把 Key 映射到单元格模板。
 4. 归一化规则（`ViewLayoutFactory.Normalize`）：
    - 丢弃未知列、去重、补齐缺失列（隐藏）；
@@ -41,3 +43,7 @@ foobar2000 的列表列可以自由配置；用户要求“不同播放列表可
 
 - 全局唯一布局：不满足需求。
 - 保存 DataGrid 的内置列对象：无法序列化，且与 UI 框架强绑定。
+
+## 修订记录
+
+- 2026-12-12（owner 批准）：新增内置预设「默认分组」并设为初始默认布局（内置清单扩充为「默认分组 / 标准 / 简洁 / 文件管理」，原「标准」拆为 `ColumnCatalog.CreateStandard()` 保留扁平形态）；新增 `ViewLayoutFactory.IsBuiltInPreset` 统一保护内置预设；「列与布局」对话框内应用预设同步应用列固定与排序。

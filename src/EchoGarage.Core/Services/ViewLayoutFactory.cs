@@ -5,11 +5,25 @@ namespace EchoGarage.Core.Services;
 
 public static class ViewLayoutFactory
 {
+    public const string DefaultGroupedPresetName = "默认分组";
+
+    private static readonly HashSet<string> BuiltInPresetNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        DefaultGroupedPresetName,
+        "标准",
+        "简洁",
+        "文件管理"
+    };
+
     public static PlaylistViewLayout CreateDefault() => ColumnCatalog.CreateDefault();
+
+    public static bool IsBuiltInPreset(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && BuiltInPresetNames.Contains(name.Trim());
 
     public static List<ColumnPreset> CreateBuiltInPresets() =>
     [
-        ColumnPreset.FromLayout("标准", ColumnCatalog.CreateDefault()),
+        ColumnPreset.FromLayout(DefaultGroupedPresetName, ColumnCatalog.CreateDefaultGrouped()),
+        ColumnPreset.FromLayout("标准", ColumnCatalog.CreateStandard()),
         ColumnPreset.FromLayout("简洁", ColumnCatalog.CreateLayout("简洁",
             ["cover", "title", "artist", "album", "duration"])),
         ColumnPreset.FromLayout("文件管理", ColumnCatalog.CreateLayout("文件管理",

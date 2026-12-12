@@ -88,7 +88,7 @@ public sealed class ViewLayoutTests
     [Fact]
     public void SerializeRoundTrip_PreservesColumnPin()
     {
-        var layout = ViewLayoutFactory.CreateDefault();
+        var layout = ColumnCatalog.CreateStandard();
         layout.Columns.Single(c => c.Key == "album").Pin = ColumnPin.Right;
 
         var restored = ViewLayoutFactory.Deserialize(ViewLayoutFactory.Serialize(layout));
@@ -307,32 +307,34 @@ public sealed class ViewLayoutTests
     [Fact]
     public void ApplyPreset_EnablesSecondaryInfoWhenPresetHasVisibleFormats()
     {
-        var current = ViewLayoutFactory.CreateDefault();
+        var current = ColumnCatalog.CreateStandard();
         current.GroupCoverSize = 220;
         current.GroupSortByDiscTrack = false;
 
-        var source = ViewLayoutFactory.CreateDefault();
-        source.Columns.Single(c => c.Key == "title").SecondaryFormat = "{genre}";
-        source.SortColumn = "AlbumArtist";
-        var preset = ColumnPreset.FromLayout("简洁分组", source);
+        var preset = ViewLayoutFactory.CreateBuiltInPresets()
+            .Single(p => p.Name == ViewLayoutFactory.DefaultGroupedPresetName);
 
         var applied = ViewLayoutFactory.ApplyPreset(current, preset);
 
         Assert.True(applied.ShowSecondaryInfo);
         Assert.Equal("{genre}", applied.Columns.Single(c => c.Key == "title").SecondaryFormat);
+        Assert.Equal("{composer}", applied.Columns.Single(c => c.Key == "artist").SecondaryFormat);
+        Assert.Equal("{bitrate}/{sampleRate}", applied.Columns.Single(c => c.Key == "duration").SecondaryFormat);
+        Assert.Equal(ColumnPin.Right, applied.Columns.Single(c => c.Key == "duration").Pin);
         Assert.Equal(220, applied.GroupCoverSize, 3);
         Assert.False(applied.GroupSortByDiscTrack);
-        Assert.Equal("AlbumArtist", applied.SortColumn);
+        Assert.Equal(PlaylistSortPolicy.AlbumArtist, applied.SortColumn);
+        Assert.False(applied.SortDescending);
     }
 
     [Fact]
     public void ApplyPreset_DoesNotEnableSecondaryInfoForFormatlessOrHiddenFormats()
     {
-        var current = ViewLayoutFactory.CreateDefault();
-        var formatless = ColumnPreset.FromLayout("标准", ViewLayoutFactory.CreateDefault());
+        var current = ColumnCatalog.CreateStandard();
+        var formatless = ColumnPreset.FromLayout("标准", ColumnCatalog.CreateStandard());
         Assert.False(ViewLayoutFactory.ApplyPreset(current, formatless).ShowSecondaryInfo);
 
-        var source = ViewLayoutFactory.CreateDefault();
+        var source = ColumnCatalog.CreateStandard();
         var hidden = source.Columns.Single(c => c.Key == "genre");
         hidden.Visible = false;
         hidden.SecondaryFormat = "{composer}";
@@ -343,20 +345,62 @@ public sealed class ViewLayoutTests
     [Fact]
     public void ApplyPreset_KeepsSecondaryInfoWhenCurrentLayoutAlreadyShowsIt()
     {
-        var current = ViewLayoutFactory.CreateDefault();
+        var current = ColumnCatalog.CreateStandard();
         current.ShowSecondaryInfo = true;
-        var preset = ColumnPreset.FromLayout("标准", ViewLayoutFactory.CreateDefault());
+        var preset = ColumnPreset.FromLayout("标准", ColumnCatalog.CreateStandard());
 
         Assert.True(ViewLayoutFactory.ApplyPreset(current, preset).ShowSecondaryInfo);
     }
 
     [Fact]
-    public void DefaultLayout_HasSecondaryInfoDisabled()
+    public void DefaultLayout_MatchesDefaultGroupedPreset()
     {
         var layout = ViewLayoutFactory.CreateDefault();
 
-        Assert.False(layout.ShowSecondaryInfo);
-        Assert.All(layout.Columns, c => Assert.Null(c.SecondaryFormat));
+        Assert.Equal(ViewLayoutFactory.DefaultGroupedPresetName, layout.PresetName);
+        Assert.Equal(PlaylistSortPolicy.AlbumArtist, layout.SortColumn);
+        Assert.False(layout.SortDescending);
+        Assert.Equal(PlaylistViewLayout.DefaultGroupCoverSize, layout.GroupCoverSize);
+        Assert.True(layout.GroupSortByDiscTrack);
+        Assert.True(layout.ShowSecondaryInfo);
+
+        var visibleKeys = layout.Columns.Where(c => c.Visible).Select(c => c.Key).ToArray();
+        Assert.Equal(["cover", "status", "index", "title", "artist", "duration"], visibleKeys);
+
+        var title = layout.Columns.Single(c => c.Key == "title");
+        Assert.Equal(425, title.Width, 3);
+        Assert.Equal(ColumnPin.Left, title.Pin);
+        Assert.Equal("{genre}", title.SecondaryFormat);
+
+        var artist = layout.Columns.Single(c => c.Key == "artist");
+        Assert.Equal(160, artist.Width, 3);
+        Assert.Equal(ColumnPin.Left, artist.Pin);
+        Assert.Equal("{composer}", artist.SecondaryFormat);
+
+        var duration = layout.Columns.Single(c => c.Key == "duration");
+        Assert.Equal(89, duration.Width, 3);
+        Assert.Equal(ColumnPin.Right, duration.Pin);
+        Assert.Equal("{bitrate}/{sampleRate}", duration.SecondaryFormat);
+
+        Assert.False(layout.Columns.Single(c => c.Key == "album").Visible);
+        Assert.False(layout.Columns.Single(c => c.Key == "albumArtist").Visible);
+        Assert.False(layout.Columns.Single(c => c.Key == "codec").Visible);
+    }
+
+    [Fact]
+    public void BuiltInPresets_IncludeDefaultGroupedFirstAndProtectBuiltIns()
+    {
+        var presets = ViewLayoutFactory.CreateBuiltInPresets();
+
+        Assert.Equal(["默认分组", "标准", "简洁", "文件管理"], presets.Select(p => p.Name).ToArray());
+        Assert.All(presets, p => Assert.True(ViewLayoutFactory.IsBuiltInPreset(p.Name)));
+        Assert.False(ViewLayoutFactory.IsBuiltInPreset("自定义布局"));
+        Assert.False(ViewLayoutFactory.IsBuiltInPreset("   "));
+
+        var standard = ColumnCatalog.CreateStandard();
+        Assert.False(standard.ShowSecondaryInfo);
+        Assert.Null(standard.SortColumn);
+        Assert.All(standard.Columns, c => Assert.Null(c.SecondaryFormat));
     }
 
     [Fact]

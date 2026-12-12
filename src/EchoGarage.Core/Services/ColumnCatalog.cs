@@ -100,7 +100,49 @@ public static class ColumnCatalog
             .Select(c => new SortOption(c.Header, c.SortProperty))
     ];
 
-    public static PlaylistViewLayout CreateDefault() => CreateLayout("标准",
+    public static PlaylistViewLayout CreateDefault() => CreateDefaultGrouped();
+
+    /// <summary>
+    /// Built-in default grouped layout ("默认分组"): groups by album artist, hides the album column
+    /// (already shown in the group header), pins duration to the right edge, and shows secondary
+    /// metadata under title / artist / duration.
+    /// </summary>
+    public static PlaylistViewLayout CreateDefaultGrouped()
+    {
+        var layout = CreateLayout(ViewLayoutFactory.DefaultGroupedPresetName,
+        [
+            "cover", "status", "index", "title", "artist", "duration"
+        ]);
+        layout.SortColumn = PlaylistSortPolicy.AlbumArtist;
+        layout.SortDescending = false;
+        layout.GroupCoverSize = PlaylistViewLayout.DefaultGroupCoverSize;
+        layout.GroupSortByDiscTrack = true;
+        layout.ShowSecondaryInfo = true;
+
+        foreach (var column in layout.Columns)
+        {
+            switch (column.Key)
+            {
+                case "title":
+                    column.Width = 425;
+                    column.SecondaryFormat = "{genre}";
+                    break;
+                case "artist":
+                    column.Width = 160;
+                    column.SecondaryFormat = "{composer}";
+                    break;
+                case "duration":
+                    column.Width = 89;
+                    column.Pin = ColumnPin.Right;
+                    column.SecondaryFormat = "{bitrate}/{sampleRate}";
+                    break;
+            }
+        }
+
+        return layout;
+    }
+
+    public static PlaylistViewLayout CreateStandard() => CreateLayout("标准",
     [
         "cover", "status", "index", "title", "artist", "album", "duration"
     ]);

@@ -72,9 +72,34 @@ public sealed class SettingsTests : IDisposable
         Assert.Equal(0.75, _settings.Current.Volume, 3);
         Assert.Equal(OutputMode.Shared, _settings.Current.OutputMode);
         Assert.True(_settings.Current.ShowAlbumPanel);
-        Assert.Contains(_settings.Current.ColumnPresets, p => p.Name == "标准");
+        Assert.Equal(
+            ["默认分组", "标准", "简洁", "文件管理"],
+            _settings.Current.ColumnPresets.Select(p => p.Name).ToArray());
+        Assert.Equal(ViewLayoutFactory.DefaultGroupedPresetName, _settings.Current.LibraryLayout.PresetName);
+        Assert.Equal(PlaylistSortPolicy.AlbumArtist, _settings.Current.LibraryLayout.SortColumn);
+        Assert.True(_settings.Current.LibraryLayout.ShowSecondaryInfo);
+        Assert.Equal(
+            ColumnPin.Right,
+            _settings.Current.LibraryLayout.Columns.Single(c => c.Key == "duration").Pin);
         Assert.False(string.IsNullOrWhiteSpace(_settings.Current.CacheDirectory));
         Assert.True(Directory.Exists(_settings.Current.CacheDirectory));
+    }
+
+    [Fact]
+    public async Task Load_ExistingSettingsWithoutDefaultGroupedPreset_AddsBuiltInWithoutOverwritingLibraryLayout()
+    {
+        await _settings.LoadAsync();
+        _settings.Current.LibraryLayout = ColumnCatalog.CreateStandard();
+        _settings.Current.ColumnPresets.RemoveAll(p => p.Name == ViewLayoutFactory.DefaultGroupedPresetName);
+        await _settings.SaveAsync();
+
+        var reloaded = new JsonSettingsService(_paths, new FileLogger(_paths));
+        await reloaded.LoadAsync();
+
+        Assert.Equal("标准", reloaded.Current.LibraryLayout.PresetName);
+        Assert.Null(reloaded.Current.LibraryLayout.SortColumn);
+        Assert.False(reloaded.Current.LibraryLayout.ShowSecondaryInfo);
+        Assert.Single(reloaded.Current.ColumnPresets, p => p.Name == ViewLayoutFactory.DefaultGroupedPresetName);
     }
 
     [Fact]

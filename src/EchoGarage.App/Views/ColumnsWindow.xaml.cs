@@ -34,8 +34,8 @@ public sealed class ColumnEditRow : CommunityToolkit.Mvvm.ComponentModel.Observa
     public string Key { get; }
     public string Header { get; }
 
-    /// <summary>Header pin side; preserved through the dialog so column pinning survives editing.</summary>
-    public ColumnPin Pin { get; }
+    /// <summary>Header pin side; preserved through the dialog and updated when applying a preset.</summary>
+    public ColumnPin Pin { get; set; }
 
     public bool IsVisible
     {
@@ -158,6 +158,7 @@ public partial class ColumnsWindow : ThemedWindow
             {
                 row.IsVisible = column.Visible;
                 row.Width = column.Width.ToString("0");
+                row.Pin = column.Visible ? column.Pin : ColumnPin.Left;
                 row.SecondaryFormat = column.SecondaryFormat ?? string.Empty;
                 ordered.Add(row);
             }
@@ -173,6 +174,12 @@ public partial class ColumnsWindow : ThemedWindow
         {
             _rows.Add(row);
         }
+
+        var sortOption = _sortOptions.FirstOrDefault(option =>
+            option.Property is not null &&
+            string.Equals(option.Property, preset.SortColumn, StringComparison.OrdinalIgnoreCase));
+        SortColumnBox.SelectedItem = sortOption ?? _sortOptions[0];
+        DescendingBox.IsChecked = sortOption is not null && preset.SortDescending;
     }
 
     private void OnSavePreset(object sender, RoutedEventArgs e)
@@ -203,7 +210,7 @@ public partial class ColumnsWindow : ThemedWindow
 
     private void OnDeletePreset(object sender, RoutedEventArgs e)
     {
-        if (PresetList.SelectedItem is ColumnPreset preset && preset.Name is not ("标准" or "简洁" or "文件管理"))
+        if (PresetList.SelectedItem is ColumnPreset preset && !ViewLayoutFactory.IsBuiltInPreset(preset.Name))
         {
             _presets.Remove(preset);
         }

@@ -13,6 +13,9 @@
 
 - 当前没有待批准的提案。
 
+2026-12-12 批准的 ADR-005 / ADR-013 修订（内置「默认分组」预设并设为初始默认布局）已并入
+`docs/adr/ADR-005-playlist-view-layouts.md` 与 `docs/adr/ADR-013-secondary-row-info-and-composer.md`，
+同步更新 `docs/adr/ADR-index.md`，提案文件已删除。
 2026-12-12 批准的 ADR-036（CUE 单文件专辑支持）已移入 `docs/adr/ADR-036-cue-single-file-album.md`（状态 Accepted）
 并更新 `docs/adr/ADR-index.md`，提案文件已删除。
 2026-12-10 批准的 ADR-035（流派字典）已移入 `docs/adr/ADR-035-genre-dictionary.md`（状态 Accepted）

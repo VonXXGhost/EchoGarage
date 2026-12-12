@@ -15,14 +15,14 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-002](ADR-002-layered-architecture.md) | 分层架构与组合根 | Accepted | 2026-11-09 | Core / Infrastructure / App 单向依赖，能力经接口暴露，AppHost 统一装配 |
 | [ADR-003](ADR-003-files-are-truth.md) | 文件即真相——标签、封面与元数据缓存 | Accepted | 2026-11-09（2026-11-21 补充容量上限；2026-11-25 增补手动 BPM 状态） | 标签 / 时长 / 封面从文件读取，数据库只做缓存；播放计数 / 评分及未落盘手动修正 BPM（ADR-034）等软件状态除外；封面缓存键由 `CoverKeyFactory` 生成；封面缓存内存上限 1 GB（字节 LRU）+ 磁盘上限默认 2 GB，解码尺寸随 DPI |
 | [ADR-004](ADR-004-playlist-model.md) | 播放列表模型（普通 / 智能 / 默认） | Accepted | 2026-11-09（2026-12-02 增补 schema v7 索引） | 普通列表存显式条目，智能列表存条件；默认列表由外部打开覆盖；媒体库外条目由 ADR-018 刷新；schema v7 新增 `IX_playlist_items_TrackPath` |
-| [ADR-005](ADR-005-playlist-view-layouts.md) | 每个播放列表独立的显示布局与预设 | Accepted | 2026-11-09 | 每个播放列表独立记忆列显示 / 宽度 / 顺序 / 排序，全局预设可复用；排序列只需能映射到 `ColumnCatalog`，允许隐藏列排序 |
+| [ADR-005](ADR-005-playlist-view-layouts.md) | 每个播放列表独立的显示布局与预设 | Accepted | 2026-11-09（2026-12-12 修订内置「默认分组」） | 每个播放列表独立记忆列显示 / 宽度 / 顺序 / 排序，全局预设内置「默认分组 / 标准 / 简洁 / 文件管理」且以「默认分组」为初始默认布局；排序列只需能映射到 `ColumnCatalog`，允许隐藏列排序 |
 | [ADR-006](ADR-006-settings-vs-library.md) | 配置与媒体库分离、缓存目录可配置 | Accepted | 2026-11-09 | `settings.json` 与 `library.db` 分离；默认便携到 exe 旁 `EchoGarageData`；导出配置不含媒体库内容 |
 | [ADR-007](ADR-007-file-watching.md) | 文件监听与缓存失效 | Accepted | 2026-11-09 | FileSystemWatcher + 去抖，增量比对大小与修改时间；封面失效规则见 ADR-003 |
 | [ADR-008](ADR-008-single-instance-default-player.md) | 单实例与默认播放器行为 | Accepted | 2026-11-09 | 命名互斥体 + 管道转发；文件关联是可选、手动、按格式勾选的操作，只写打开方式候选，不覆盖默认处理程序 |
 | [ADR-009](ADR-009-wasapi-audio-pipeline.md) | WASAPI 音频管线 | Accepted | 2026-11-09（2026-11-22 修订 §8；2026-12-02 修订 §4 独占回退共享） | 共享模式走混音格式；独占模式按设备格式阶梯重采样，失败临时回退共享（不改写设置并状态栏提示）；解码器为共享句柄的 `SharedAudioFileReader`（ADR-020） |
 | [ADR-010](ADR-010-metadata-cache-invalidation.md) | 媒体库缓存的“可用性”失效条件 | Accepted | 2026-11-11 | 缓存行缺少时长（`DurationMs <= 0`）视为失效并在扫描时重建；启动时自动修复旧缓存 |
 | [ADR-012](ADR-012-test-playback-volume.md) | 测试运行时的输出音量 | Accepted | 2026-11-12 | 实际运行并播放音频的测试必须先静音 / 调到最低音量（音量相关测试除外），并使用独立数据目录副本 |
-| [ADR-013](ADR-013-secondary-row-info-and-composer.md) | 列表行次要信息与作曲家标签 | Accepted | 2026-11-14 | 每列可选次行复合格式（20 个占位符，默认关闭、填格式自动启用）；Composer 标签贯通文件 / 缓存 / 编辑；SQLite schema v2（v3 / v4 见 ADR-014）；两行渲染 |
+| [ADR-013](ADR-013-secondary-row-info-and-composer.md) | 列表行次要信息与作曲家标签 | Accepted | 2026-11-14（2026-12-12 修订默认布局初始态） | 每列可选次行复合格式（20 个占位符，属性默认关闭、初始「默认分组」预设启用、填格式自动启用）；Composer 标签贯通文件 / 缓存 / 编辑；SQLite schema v2（v3 / v4 见 ADR-014）；两行渲染 |
 | [ADR-014](ADR-014-cache-repair-migrations.md) | 缓存修复迁移：schema v3 回填作曲家 / schema v4 Apple 音轨号自愈 | Accepted | 2026-11-14（2026-11-18 并入 schema v4，原 ADR-029） | 统一以 `DurationMs <= 0` = 缓存失效：schema v3 把 `FolderId IS NOT NULL` 的旧行清零回填 Composer；schema v4 把 `.m4a/.mp4/.m4b` 且 `TrackNumber = 0` 的行清零，重读旧式 Apple 音轨号 |
 | [ADR-015](ADR-015-waveform-seekbar.md) | 播放进度条的波形视图（Waveform Seek Bar） | Accepted | 2026-11-14（2026-11-16 并入原 ADR-015-A1 / A2；2026-11-21 修订几何与已播放区绘制） | 进度条可切整曲三频段波形：三层堆叠、动态范围窗口只向下放宽（`MinimumStretchDb` 30 dB）、已播放区 26% 观感（单遍绘制 + 轨道底色覆盖）、每频段一条阶梯折线 `StreamGeometry`、50 列/秒 EGWV 缓存 + LRU、点击 / 拖动跳转 |
 | [ADR-016](ADR-016-search-hotkeys-playback-mode.md) | 列表搜索、可配置与全局快捷键、播放模式、年份原文显示、媒体键、播放列表管理与单曲循环 | Accepted | 2026-11-14（2026-11-19 并入原 ADR-026；2026-11-24 批准修订 A1；2026-12-02 增补 SMTC） | 列宽拖拽即时落盘；内联搜索 + Ctrl+F 高级搜索；快捷键可配置且可选全局注册；播放模式三态（顺序 / 随机 / 单曲循环）；年份保留原文 `YearText`（不落库）；媒体键默认控制播放；媒体库 / 播放列表导航右键管理；标点键与小键盘运算符可绑定；音量 ±5% 快捷键与滚轮共用步进；纯 WinRT COM 互操作集成 Windows SMTC |
@@ -93,3 +93,4 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - 2026-12-07：按 owner 指示修订 ADR-028：扫描窗口副标题精简为「EBU R128 / BS.1770 响度测量」，结束摘要去掉「平均 x 倍实时」（仅日志保留），界面不再单独提示「结果仅本次有效」；同一处补充文件级并行度 2–4 的实际口径。
 - 2026-12-10：批准 ADR-035（流派字典：`settings.json` 存储、字典优先候选与光标 token 匹配、图标快速收录、多流派统一半角逗号 + 空格读写）；同日将设置导航「文件与转换」「网络与标签」合并为「标签与转换」，并同步更新 ADR-025 / ADR-028 / KB-018 中的入口名称。
 - 2026-12-12：批准 ADR-036（CUE 单文件专辑支持：虚拟存储路径 `<cue路径>|cue:<两位分轨号>`、不改 SQLite schema、无新依赖；纯 Core 解析器与严格编码识别、扫描/批量导入去重、播放列表清理与监听适配、`AccurateMediaFoundationReader` 精确寻址修复 FLAC+CUE 播放与波形错位、`FileWaveformCache` 离线 `.cue` 失效，以及单轨/批量格式转换与防覆盖保护）。
+- 2026-12-12：批准 ADR-005 / ADR-013 修订（内置「默认分组」预设并设为初始默认布局：按 `AlbumArtist` 升序分组、时间列右固定、标题/艺术家/时间启用次要信息 `{genre}` / `{composer}` / `{bitrate}/{sampleRate}`；内置预设扩充为「默认分组 / 标准 / 简洁 / 文件管理」且受 `ViewLayoutFactory.IsBuiltInPreset` 统一保护；「列与布局」对话框内应用预设同步应用列固定与排序；兼容旧配置不覆盖既有 `LibraryLayout`）。
