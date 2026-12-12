@@ -26,13 +26,16 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
     private const int MfSourceReaderAllStreams = unchecked((int)0xFFFFFFFE);
     private const int MfSourceReaderMediaSource = unchecked((int)0xFFFFFFFF);
     private const int MaxStagnantPrerollReads = 16;
+    private const int MaxConsecutiveNonAudioReads = 64;
 
     private readonly Stream _stream;
     private readonly bool _requestFloatOutput;
     private readonly WaveFormat _waveFormat;
     private readonly long _length;
     private readonly object _seekGate = new();
+    private readonly object _streamIoGate = new();
 
+    private ManagedReadOnlyIStream? _comStream;
     private IMFByteStream? _byteStream;
     private IMFSourceReader? _reader;
     private bool _hasReadAnySample;
@@ -41,7 +44,7 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
     private int _decoderCount;
     private long _position;
     private long _pendingSeekPosition = -1;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public AccurateMediaFoundationReader(Stream stream, bool requestFloatOutput = true)
     {
@@ -51,7 +54,7 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
 
         // Probe format and duration with a temporary reader, then reset stream position so the
         // decode reader is created on whichever thread performs Read() (COM apartment safe).
-        var (byteStream, reader) = CreateReader();
+        var (comStream, byteStream, reader) = CreateReader();
         try
         {
             _waveFormat = ReadCurrentWaveFormat(reader);
@@ -62,12 +65,8 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
         }
         finally
         {
-            ReleaseComObject(reader);
-            ReleaseComObject(byteStream);
-            if (_stream.CanSeek)
-            {
-                _stream.Position = 0;
-            }
+            ReleaseReaderResources(comStream, byteStream, reader);
+            ResetUnderlyingStreamPosition();
         }
     }
 
@@ -110,45 +109,64 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
 
         EnsureReader();
 
-        long seekTarget;
-        lock (_seekGate)
+        while (!_disposed)
         {
-            seekTarget = _pendingSeekPosition;
-            _pendingSeekPosition = -1;
-        }
-
-        if (seekTarget >= 0)
-        {
-            RepositionAccurately(seekTarget);
-        }
-
-        var bytesWritten = 0;
-        if (_decoderCount > 0)
-        {
-            bytesWritten += ReadFromDecoderBuffer(buffer, offset, count);
-        }
-
-        while (bytesWritten < count)
-        {
-            if (!ReadNextPacket(out var packetLength, out _))
+            long seekTarget;
+            lock (_seekGate)
             {
-                break;
+                seekTarget = _pendingSeekPosition;
+                _pendingSeekPosition = -1;
             }
 
-            if (packetLength <= 0)
+            if (seekTarget >= 0)
+            {
+                RepositionAccurately(seekTarget);
+                if (_disposed)
+                {
+                    return 0;
+                }
+
+                if (HasPendingSeek())
+                {
+                    continue;
+                }
+            }
+
+            var bytesWritten = 0;
+            if (_decoderCount > 0)
+            {
+                bytesWritten += ReadFromDecoderBuffer(buffer, offset, count);
+            }
+
+            while (bytesWritten < count && !_disposed && !HasPendingSeek())
+            {
+                if (!ReadNextPacket(out var packetLength, out _))
+                {
+                    break;
+                }
+
+                if (packetLength <= 0)
+                {
+                    continue;
+                }
+
+                bytesWritten += ReadFromDecoderBuffer(buffer, offset + bytesWritten, count - bytesWritten);
+            }
+
+            if (bytesWritten == 0 && !_disposed && HasPendingSeek())
             {
                 continue;
             }
 
-            bytesWritten += ReadFromDecoderBuffer(buffer, offset + bytesWritten, count - bytesWritten);
+            lock (_seekGate)
+            {
+                _position += bytesWritten;
+            }
+
+            return bytesWritten;
         }
 
-        lock (_seekGate)
-        {
-            _position += bytesWritten;
-        }
-
-        return bytesWritten;
+        return 0;
     }
 
     protected override void Dispose(bool disposing)
@@ -156,13 +174,24 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
         if (!_disposed)
         {
             _disposed = true;
-            ReleaseComObject(_reader);
+            var reader = _reader;
+            var byteStream = _byteStream;
+            var comStream = _comStream;
             _reader = null;
-            ReleaseComObject(_byteStream);
             _byteStream = null;
+            _comStream = null;
+            ReleaseReaderResources(comStream, byteStream, reader);
         }
 
         base.Dispose(disposing);
+    }
+
+    private bool HasPendingSeek()
+    {
+        lock (_seekGate)
+        {
+            return _pendingSeekPosition >= 0;
+        }
     }
 
     private void EnsureReader()
@@ -172,18 +201,40 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
             return;
         }
 
-        if (_stream.CanSeek)
-        {
-            _stream.Position = 0;
-        }
-
-        (_byteStream, _reader) = CreateReader();
+        ResetUnderlyingStreamPosition();
+        (_comStream, _byteStream, _reader) = CreateReader();
         _hasReadAnySample = false;
     }
 
-    private (IMFByteStream ByteStream, IMFSourceReader Reader) CreateReader()
+    private void RecreateReader()
     {
-        var comStream = new ManagedReadOnlyIStream(_stream);
+        var reader = _reader;
+        var byteStream = _byteStream;
+        var comStream = _comStream;
+        _reader = null;
+        _byteStream = null;
+        _comStream = null;
+        ReleaseReaderResources(comStream, byteStream, reader);
+
+        ResetUnderlyingStreamPosition();
+        (_comStream, _byteStream, _reader) = CreateReader();
+        _hasReadAnySample = false;
+    }
+
+    private void ResetUnderlyingStreamPosition()
+    {
+        lock (_streamIoGate)
+        {
+            if (_stream.CanSeek)
+            {
+                _stream.Position = 0;
+            }
+        }
+    }
+
+    private (ManagedReadOnlyIStream ComStream, IMFByteStream ByteStream, IMFSourceReader Reader) CreateReader()
+    {
+        var comStream = new ManagedReadOnlyIStream(_stream, _streamIoGate);
         MediaFoundationInterop.MFCreateMFByteStreamOnStream(comStream, out var byteStream);
         IMFSourceReader? reader = null;
         try
@@ -201,12 +252,11 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
             };
             reader.SetCurrentMediaType(MfSourceReaderFirstAudioStream, IntPtr.Zero, partial.MediaFoundationObject);
             ReleaseComObject(partial.MediaFoundationObject);
-            return (byteStream, reader);
+            return (comStream, byteStream, reader);
         }
         catch
         {
-            ReleaseComObject(reader);
-            ReleaseComObject(byteStream);
+            ReleaseReaderResources(comStream, byteStream, reader);
             throw;
         }
     }
@@ -216,34 +266,47 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
         _decoderOffset = 0;
         _decoderCount = 0;
 
+        // Windows 10 Media Foundation's FLAC source (mfflac.dll) can deadlock inside
+        // SetCurrentPosition / ReadSample when seeking repeatedly on an already-active
+        // IMFSourceReader backed by MFCreateMFByteStreamOnStream. Recreating the reader on
+        // subsequent seeks guarantees every IMFSourceReader instance performs at most one
+        // SetCurrentPosition (and zero for seeks back to 00:00) while keeping the open
+        // FileStream handle intact (ADR-020).
+        if (_hasReadAnySample)
+        {
+            RecreateReader();
+        }
+
         var reader = _reader!;
         var targetTicks = _waveFormat.AverageBytesPerSecond > 0
             ? (long)Math.Round((double)targetBytes / _waveFormat.AverageBytesPerSecond * 10_000_000.0)
             : 0L;
 
-        // Windows MF FLAC source ignores SetCurrentPosition if ReadSample has never been called
-        // yet on this IMFSourceReader instance. Prime with one discarded ReadSample first.
-        if (!_hasReadAnySample && targetTicks > 0)
-        {
-            reader.ReadSample(
-                MfSourceReaderFirstAudioStream,
-                0,
-                out _,
-                out _,
-                out _,
-                out var primeSample);
-            ReleaseComObject(primeSample);
-            _hasReadAnySample = true;
-        }
-
-        SetSourceReaderPosition(reader, targetTicks);
-
-        // Trim any preroll frames decoded before targetTicks (e.g. FLAC SEEKTABLE keyframe snap).
         if (targetTicks > 0)
         {
+            // Windows MF FLAC source ignores SetCurrentPosition if ReadSample has never been called
+            // yet on this IMFSourceReader instance. Prime with one discarded ReadSample first.
+            if (!_hasReadAnySample)
+            {
+                reader.ReadSample(
+                    MfSourceReaderFirstAudioStream,
+                    0,
+                    out _,
+                    out _,
+                    out _,
+                    out var primeSample);
+                ReleaseComObject(primeSample);
+                _hasReadAnySample = true;
+            }
+
+            TryFlush(reader, MfSourceReaderFirstAudioStream);
+            SetSourceReaderPosition(reader, targetTicks);
+
+            // Trim any preroll frames decoded before targetTicks (e.g. FLAC SEEKTABLE keyframe snap).
             var lastTimestamp = long.MinValue;
             var stagnantReads = 0;
-            while (ReadNextPacket(out var packetLength, out var packetTimestampTicks))
+            while (!_disposed && !HasPendingSeek() &&
+                   ReadNextPacket(out var packetLength, out var packetTimestampTicks))
             {
                 if (packetLength <= 0)
                 {
@@ -301,12 +364,12 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
         length = 0;
         timestampTicks = 0;
         var reader = _reader;
-        if (reader is null)
+        if (reader is null || _disposed)
         {
             return false;
         }
 
-        while (true)
+        for (var nonAudioReads = 0; nonAudioReads < MaxConsecutiveNonAudioReads && !_disposed; nonAudioReads++)
         {
             reader.ReadSample(
                 MfSourceReaderFirstAudioStream,
@@ -317,15 +380,18 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
                 out var sample);
             _hasReadAnySample = true;
 
-            if ((flags & MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_ENDOFSTREAM) != 0)
+            if ((flags & (MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_ERROR |
+                          MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_ENDOFSTREAM)) != 0)
             {
                 ReleaseComObject(sample);
                 return false;
             }
 
-            if ((flags & MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0)
+            if ((flags & (MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED |
+                          MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED |
+                          MF_SOURCE_READER_FLAG.MF_SOURCE_READERF_STREAMTICK)) != 0)
             {
-                // Format renegotiated (common on stream start); keep reading if no sample attached.
+                // Format renegotiated or stream tick gap; keep reading if no sample attached.
                 if (sample is null)
                 {
                     continue;
@@ -370,6 +436,8 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
                 ReleaseComObject(sample);
             }
         }
+
+        return false;
     }
 
     private int ReadFromDecoderBuffer(byte[] buffer, int offset, int count)
@@ -466,6 +534,34 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
         }
     }
 
+    private static void TryFlush(IMFSourceReader? reader, int streamIndex)
+    {
+        if (reader is null)
+        {
+            return;
+        }
+
+        try
+        {
+            reader.Flush(streamIndex);
+        }
+        catch
+        {
+            // Ignore flush errors on streams that do not support explicit flushing.
+        }
+    }
+
+    private static void ReleaseReaderResources(
+        ManagedReadOnlyIStream? comStream,
+        IMFByteStream? byteStream,
+        IMFSourceReader? reader)
+    {
+        TryFlush(reader, MfSourceReaderAllStreams);
+        ReleaseComObject(reader);
+        ReleaseComObject(byteStream);
+        comStream?.Detach();
+    }
+
     private static void ReleaseComObject(object? comObject)
     {
         if (comObject is not null && Marshal.IsComObject(comObject))
@@ -481,26 +577,77 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
         }
     }
 
-    /// <summary>Minimal read-only COM <see cref="IStream"/> wrapper over a .NET <see cref="Stream"/>.</summary>
+    /// <summary>
+    /// Thread-safe read-only COM <see cref="IStream"/> wrapper over a .NET <see cref="Stream"/>.
+    /// Media Foundation invokes <see cref="Read"/> / <see cref="Seek"/> / <see cref="Stat"/> from
+    /// multiple internal work-queue threads, so all access to the underlying <see cref="Stream"/>
+    /// must be serialized and detached cleanly once the owning <see cref="IMFByteStream"/> is released.
+    /// </summary>
     private sealed class ManagedReadOnlyIStream : IStream
     {
         private readonly Stream _source;
+        private readonly object _ioGate;
+        private bool _detached;
 
-        public ManagedReadOnlyIStream(Stream source) => _source = source;
+        public ManagedReadOnlyIStream(Stream source, object ioGate)
+        {
+            _source = source;
+            _ioGate = ioGate;
+        }
+
+        public void Detach()
+        {
+            lock (_ioGate)
+            {
+                _detached = true;
+            }
+        }
 
         public void Read(byte[] pv, int cb, IntPtr pcbRead)
         {
-            var read = _source.Read(pv, 0, cb);
+            var totalRead = 0;
+            lock (_ioGate)
+            {
+                if (!_detached && cb > 0 && pv is not null)
+                {
+                    var limit = Math.Min(cb, pv.Length);
+                    while (totalRead < limit)
+                    {
+                        var read = _source.Read(pv, totalRead, limit - totalRead);
+                        if (read <= 0)
+                        {
+                            break;
+                        }
+
+                        totalRead += read;
+                    }
+                }
+            }
+
             if (pcbRead != IntPtr.Zero)
             {
-                Marshal.WriteInt32(pcbRead, read);
+                Marshal.WriteInt32(pcbRead, totalRead);
             }
         }
 
         public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition)
         {
-            var origin = (SeekOrigin)dwOrigin;
-            var pos = _source.Seek(dlibMove, origin);
+            long pos = 0;
+            lock (_ioGate)
+            {
+                if (!_detached)
+                {
+                    var origin = dwOrigin switch
+                    {
+                        0 => SeekOrigin.Begin,
+                        1 => SeekOrigin.Current,
+                        2 => SeekOrigin.End,
+                        _ => throw new ArgumentOutOfRangeException(nameof(dwOrigin)),
+                    };
+                    pos = _source.Seek(dlibMove, origin);
+                }
+            }
+
             if (plibNewPosition != IntPtr.Zero)
             {
                 Marshal.WriteInt64(plibNewPosition, pos);
@@ -509,10 +656,19 @@ internal sealed class AccurateMediaFoundationReader : WaveStream
 
         public void Stat(out STATSTG pstatstg, int grfStatFlag)
         {
+            long length = 0;
+            lock (_ioGate)
+            {
+                if (!_detached)
+                {
+                    length = _source.Length;
+                }
+            }
+
             pstatstg = new STATSTG
             {
                 type = 2, // STGTY_STREAM
-                cbSize = _source.Length,
+                cbSize = length,
                 grfMode = 0, // STGM_READ
             };
         }

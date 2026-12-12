@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using EchoGarage.Core.Abstractions;
 using NAudio.Wave;
@@ -14,6 +15,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     private const int ModePlaying = 0;
     private const int ModePaused = 1;
     private const int ModeSeeking = 2;
+    private const double SeekStallWarningSeconds = 3.0;
+    private static readonly TimeSpan DefaultDisposeJoinTimeout = TimeSpan.FromMilliseconds(1500);
 
     private readonly object _bufferGate = new();
     private readonly Func<ISampleProvider> _sourceFactory;
@@ -43,6 +46,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
     private int _seekGeneration;
     private TimeSpan _pendingSeekTarget;
+    private long _seekRequestedTimestamp;
+    private int _seekStallLoggedGeneration;
     private bool _resumeAfterSeek = true;
     private TimeSpan _anchorTime;
     private long _playedFrames;
@@ -51,7 +56,9 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     private int _mmcssInitialized;
     private IntPtr _mmcssHandle;
     private int _mmcssThreadId;
+    private volatile bool _decodeThreadExited;
     private volatile bool _disposed;
+    private int _waitHandlesDisposed;
 
     public BufferedAudioSampleProvider(
         Func<ISampleProvider> sourceFactory,
@@ -118,9 +125,28 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     /// <summary>累计发生的欠载次数（仅测试或诊断观测）。</summary>
     public long UnderrunCount => Interlocked.Read(ref _underrunCount);
 
+    /// <summary>后台解码线程是否已安全退出。</summary>
+    public bool IsDecodeThreadStopped => _decodeThreadExited || !_decodeThread.IsAlive;
+
     /// <summary>等待开播前的首批预缓冲解码就绪，避免刚启动就遇到首帧欠载。</summary>
     public bool WaitForInitialPrebuffer(int timeoutMilliseconds = 200) =>
         _initialReadyEvent.Wait(Math.Max(0, timeoutMilliseconds));
+
+    /// <summary>等待后台解码线程退出（用于异常卡死后的延迟清理）。</summary>
+    public bool WaitForDecodeThreadExit(TimeSpan timeout)
+    {
+        if (IsDecodeThreadStopped)
+        {
+            return true;
+        }
+
+        if (ReferenceEquals(Thread.CurrentThread, _decodeThread))
+        {
+            return false;
+        }
+
+        return _decodeThread.Join(timeout) || IsDecodeThreadStopped;
+    }
 
     public void SetPaused(bool paused)
     {
@@ -152,6 +178,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             _mode = ModeSeeking;
             _seekGeneration++;
             _pendingSeekTarget = clamped;
+            _seekRequestedTimestamp = Stopwatch.GetTimestamp();
             _resumeAfterSeek = resumeAfterSeek;
             _readPos = 0;
             _writePos = 0;
@@ -177,6 +204,9 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         int toCopy;
         bool eofAfterCopy;
         bool shouldWake;
+        TimeSpan? stalledSeekTarget = null;
+        double stalledSeekSeconds = 0;
+        int stalledSeekGen = 0;
         lock (_bufferGate)
         {
             if (_disposed)
@@ -187,7 +217,33 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
             if (_mode != ModePlaying)
             {
+                if (_mode == ModeSeeking &&
+                    _seekRequestedTimestamp > 0 &&
+                    _seekStallLoggedGeneration != _seekGeneration)
+                {
+                    var elapsedSeconds = Stopwatch.GetElapsedTime(_seekRequestedTimestamp).TotalSeconds;
+                    if (elapsedSeconds >= SeekStallWarningSeconds)
+                    {
+                        _seekStallLoggedGeneration = _seekGeneration;
+                        stalledSeekTarget = _pendingSeekTarget;
+                        stalledSeekSeconds = elapsedSeconds;
+                        stalledSeekGen = _seekGeneration;
+                    }
+                }
+
                 ClearSamples(buffer, offset, count);
+                if (stalledSeekTarget is not null && _logger is not null)
+                {
+                    var targetText = stalledSeekTarget.Value;
+                    var seconds = stalledSeekSeconds;
+                    var gen = stalledSeekGen;
+                    ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                        _logger.Warn(
+                            $"Audio seek stalled for {seconds:F1}s (target={targetText:mm\\:ss\\.fff}, gen={gen}); " +
+                            "decode thread has not returned from decoder Read()."),
+                        state: null);
+                }
+
                 return count;
             }
 
@@ -245,24 +301,55 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         return toCopy;
     }
 
-    public void Dispose()
+    public void Dispose() => _ = DisposeAndWait(DefaultDisposeJoinTimeout);
+
+    /// <summary>
+    /// 停止后台解码线程并等待其退出。返回 <c>true</c> 表示解码线程已安全退出，调用方可立即
+    /// 释放底层解码器；返回 <c>false</c> 表示解码线程卡在原生解码 / COM 调用中未能按时返回，
+    /// 此时保留同步句柄以免唤醒后抛异常，并由调用方避免同步释放底层解码器引发死锁。
+    /// </summary>
+    public bool DisposeAndWait(TimeSpan joinTimeout)
     {
-        if (_disposed)
+        if (!_disposed)
         {
-            return;
+            _disposed = true;
+            try
+            {
+                _initialReadyEvent.Set();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if already disposed.
+            }
+
+            try
+            {
+                _decodeWakeEvent.Set();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if already disposed.
+            }
         }
 
-        _disposed = true;
-        _initialReadyEvent.Set();
-        _decodeWakeEvent.Set();
-
-        if (_decodeThread.IsAlive && !ReferenceEquals(Thread.CurrentThread, _decodeThread))
+        var timeout = joinTimeout < TimeSpan.Zero ? TimeSpan.Zero : joinTimeout;
+        var exited = WaitForDecodeThreadExit(timeout);
+        if (exited)
         {
-            _decodeThread.Join(TimeSpan.FromSeconds(2));
+            if (Interlocked.Exchange(ref _waitHandlesDisposed, 1) == 0)
+            {
+                _decodeWakeEvent.Dispose();
+                _initialReadyEvent.Dispose();
+            }
+        }
+        else
+        {
+            _logger?.Warn(
+                $"Audio decode thread did not exit within {timeout.TotalMilliseconds:F0}ms during dispose; " +
+                "deferring reader teardown to avoid deadlock.");
         }
 
-        _decodeWakeEvent.Dispose();
-        _initialReadyEvent.Dispose();
+        return exited;
     }
 
     private void DecodeLoop()
@@ -291,6 +378,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                         target = _pendingSeekTarget;
                     }
 
+                    var seekStarted = Stopwatch.GetTimestamp();
                     _seekSource(target);
                     source = _sourceFactory();
 
@@ -320,6 +408,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                         staged += read;
                     }
 
+                    var committed = false;
                     lock (_bufferGate)
                     {
                         if (_disposed || _seekGeneration != gen)
@@ -333,6 +422,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                         WriteToRingLocked(stagingBuffer, 0, staged);
                         _sourceEof = hitEof;
                         handledGeneration = gen;
+                        _seekRequestedTimestamp = 0;
+                        committed = true;
 
                         if (_resumeAfterSeek)
                         {
@@ -345,7 +436,28 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                         }
                     }
 
-                    _initialReadyEvent.Set();
+                    if (committed)
+                    {
+                        var elapsedMs = Stopwatch.GetElapsedTime(seekStarted).TotalMilliseconds;
+                        if (elapsedMs >= 500)
+                        {
+                            _logger?.Warn(
+                                $"Audio seek decoded slowly: target={target:mm\\:ss\\.fff}, " +
+                                $"staged={staged / _channels} frames, elapsed={elapsedMs:F0}ms.");
+                        }
+                        else
+                        {
+                            _logger?.Debug(
+                                $"Audio seek ready: target={target:mm\\:ss\\.fff}, " +
+                                $"staged={staged / _channels} frames, elapsed={elapsedMs:F1}ms.");
+                        }
+                    }
+
+                    if (!_disposed)
+                    {
+                        _initialReadyEvent.Set();
+                    }
+
                     continue;
                 }
 
@@ -415,6 +527,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             lock (_bufferGate)
             {
                 _sourceEof = true;
+                _seekRequestedTimestamp = 0;
                 if (_mode == ModeSeeking)
                 {
                     if (_resumeAfterSeek)
@@ -429,7 +542,21 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                 }
             }
 
-            _initialReadyEvent.Set();
+            if (!_disposed)
+            {
+                try
+                {
+                    _initialReadyEvent.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Ignore if already disposed.
+                }
+            }
+        }
+        finally
+        {
+            _decodeThreadExited = true;
         }
     }
 

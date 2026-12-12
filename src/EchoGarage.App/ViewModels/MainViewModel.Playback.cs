@@ -784,16 +784,32 @@ public sealed partial class MainViewModel
     public void BeginSeek()
     {
         _isSeeking = true;
-        _host.Logger.Debug(
-            $"Seek begin: playerPosition={_host.Player.Position.TotalSeconds:F3}s playerDuration={_host.Player.Duration.TotalSeconds:F3}s " +
-            $"uiDuration={DurationSeconds:F3}s state={_host.Player.State}");
+        if (_host.Player.TryReadPlaybackSnapshot(out var state, out var position, out var duration))
+        {
+            _host.Logger.Debug(
+                $"Seek begin: playerPosition={position.TotalSeconds:F3}s playerDuration={duration.TotalSeconds:F3}s " +
+                $"uiDuration={DurationSeconds:F3}s state={state}");
+        }
+        else
+        {
+            _host.Logger.Debug(
+                $"Seek begin: playerPosition=(busy) playerDuration=(busy) " +
+                $"uiDuration={DurationSeconds:F3}s state={_host.Player.State}");
+        }
     }
 
     public void CancelSeek()
     {
         _isSeeking = false;
-        _host.Logger.Debug(
-            $"Seek cancelled: playerPosition={_host.Player.Position.TotalSeconds:F3}s state={_host.Player.State}");
+        if (_host.Player.TryReadPlaybackSnapshot(out var state, out var position, out _))
+        {
+            _host.Logger.Debug($"Seek cancelled: playerPosition={position.TotalSeconds:F3}s state={state}");
+        }
+        else
+        {
+            _host.Logger.Debug($"Seek cancelled: playerPosition=(busy) state={_host.Player.State}");
+        }
+
         // Repaint the thumb from the real player position instead of the abandoned target.
         OnPositionTick(null, EventArgs.Empty);
     }
@@ -803,15 +819,30 @@ public sealed partial class MainViewModel
         _isSeeking = false;
         var duration = DurationSeconds;
         var target = Math.Clamp(seconds, 0, Math.Max(duration, 0));
-        _host.Logger.Debug(
-            $"Seek commit: requested={seconds:F3}s target={target:F3}s duration={duration:F3}s " +
-            $"playerPosition={_host.Player.Position.TotalSeconds:F3}s state={_host.Player.State}");
+        if (_host.Player.TryReadPlaybackSnapshot(out var beforeState, out var beforePos, out _))
+        {
+            _host.Logger.Debug(
+                $"Seek commit: requested={seconds:F3}s target={target:F3}s duration={duration:F3}s " +
+                $"playerPosition={beforePos.TotalSeconds:F3}s state={beforeState}");
+        }
+        else
+        {
+            _host.Logger.Debug(
+                $"Seek commit: requested={seconds:F3}s target={target:F3}s duration={duration:F3}s " +
+                $"playerPosition=(busy) state={_host.Player.State}");
+        }
 
         _host.Player.Seek(TimeSpan.FromSeconds(target));
         PositionSeconds = target;
         PositionText = DisplayFormatter.Duration(TimeSpan.FromSeconds(target));
 
-        _host.Logger.Debug(
-            $"Seek applied: playerPosition={_host.Player.Position.TotalSeconds:F3}s state={_host.Player.State}");
+        if (_host.Player.TryReadPlaybackSnapshot(out var afterState, out var afterPos, out _))
+        {
+            _host.Logger.Debug($"Seek applied: playerPosition={afterPos.TotalSeconds:F3}s state={afterState}");
+        }
+        else
+        {
+            _host.Logger.Debug($"Seek applied: playerPosition=(busy) state={_host.Player.State}");
+        }
     }
 }

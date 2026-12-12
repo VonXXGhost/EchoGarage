@@ -21,7 +21,7 @@ public sealed class CueSegmentReader : ISampleAudioReader
         _inner = inner;
         _start = start < TimeSpan.Zero ? TimeSpan.Zero : start;
         var end = _start + (duration < TimeSpan.Zero ? TimeSpan.Zero : duration);
-        _end = end > inner.TotalTime ? inner.TotalTime : end;
+        _end = inner.TotalTime > TimeSpan.Zero && end > inner.TotalTime ? inner.TotalTime : end;
         if (_end < _start)
         {
             _end = _start;

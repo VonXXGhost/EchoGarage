@@ -1,5 +1,6 @@
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
+using EchoGarage.Core.Services;
 using EchoGarage.Infrastructure.Cue;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -62,6 +63,15 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     private bool _reconfigureRequested;
 
     private bool _reconfigureWorkerActive;
+
+    /// <summary>停止输出时等待后台解码线程退出的上限；超时后剥离卡死的解码器，避免阻塞切歌或退出。</summary>
+    internal TimeSpan DecodeStopTimeout { get; set; } = TimeSpan.FromMilliseconds(1500);
+
+    /// <summary>UI 线程调用 <see cref="Seek"/> 时等待 <c>_gate</c> 的上限，避免切歌/加载期间卡死界面。</summary>
+    internal int SeekLockTimeoutMilliseconds { get; set; } = 150;
+
+    /// <summary>仅测试注入：替换默认 <see cref="AudioReaderFactory.Create"/> 以验证卡死解码器恢复。</summary>
+    internal Func<string, ISampleAudioReader>? ReaderFactoryOverride { get; set; }
 
     public WasapiAudioPlayer(
         IAppLogger logger,
@@ -335,7 +345,13 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         var shouldResume = (wasPlaying || wasPaused || resumeAfterDeviceLoss || resumeRequested) && !_userStopRequested;
         _resumeRequested = false;
         _lastKnownPosition = position;
-        TeardownOutput();
+        var (decodeStopped, stuckProvider) = TeardownOutput();
+        if (!decodeStopped)
+        {
+            DisposeReader(decodeThreadExited: false, stuckProvider);
+            return TransitionState(AudioPlaybackState.Stopped, path, "音频解码未响应，已重置当前播放。");
+        }
+
         if (!shouldResume)
         {
             return null;
@@ -400,12 +416,14 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     _reconfigureRequested = false;
                     _lastKnownPosition = TimeSpan.Zero;
                     toreDownPrevious = true;
-                    TeardownOutput();
-                    DisposeReader();
+                    var (decodeStopped, stuckProvider) = TeardownOutput();
+                    DisposeReader(decodeStopped, stuckProvider);
                     DisposeDevice();
                     CurrentTrackPath = path;
 
-                    var reader = AudioReaderFactory.Create(path, _cueSheets);
+                    var reader = ReaderFactoryOverride is not null
+                        ? ReaderFactoryOverride(path)
+                        : AudioReaderFactory.Create(path, _cueSheets);
                     _reader = reader;
 
                     if (playWhenReady)
@@ -426,8 +444,8 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                 {
                     if (toreDownPrevious)
                     {
-                        TeardownOutput();
-                        DisposeReader();
+                        var (decodeStopped, stuckProvider) = TeardownOutput();
+                        DisposeReader(decodeStopped, stuckProvider);
                     }
 
                     if (_state == AudioPlaybackState.Loading)
@@ -440,7 +458,12 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                 catch (Exception ex)
                 {
                     _logger.Error($"Failed to load {path}", ex);
-                    TeardownOutput();
+                    var (decodeStopped, stuckProvider) = TeardownOutput();
+                    if (!decodeStopped)
+                    {
+                        DisposeReader(decodeThreadExited: false, stuckProvider);
+                    }
+
                     completionArgs = TransitionState(AudioPlaybackState.Stopped, path, ex.Message);
                     failure = ex;
                 }
@@ -546,8 +569,12 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
             _resumeRequested = false;
             _reconfigureRequested = false;
             _lastKnownPosition = TimeSpan.Zero;
-            TeardownOutput();
-            if (_reader is not null)
+            var (decodeStopped, stuckProvider) = TeardownOutput();
+            if (!decodeStopped)
+            {
+                DisposeReader(decodeThreadExited: false, stuckProvider);
+            }
+            else if (_reader is not null)
             {
                 try
                 {
@@ -568,7 +595,14 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     public void Seek(TimeSpan position)
     {
         AudioPlaybackStateChangedEventArgs? stateArgs = null;
-        lock (_gate)
+        var lockEntered = Monitor.TryEnter(_gate, Math.Max(0, SeekLockTimeoutMilliseconds));
+        if (!lockEntered)
+        {
+            _logger.Warn($"Seek to {position:mm\\:ss\\.fff} skipped because audio player is busy (state={_state}).");
+            return;
+        }
+
+        try
         {
             if (_reader is null)
             {
@@ -614,20 +648,30 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                 {
                     if (wasPlaying)
                     {
-                        TeardownOutput();
+                        var (decodeStopped, stuckProvider) = TeardownOutput();
+                        if (!decodeStopped)
+                        {
+                            DisposeReader(decodeThreadExited: false, stuckProvider);
+                            stateArgs = TransitionState(AudioPlaybackState.Stopped, CurrentTrackPath, "音频解码未响应，无法跳转。");
+                        }
+                        else
+                        {
+                            _reader.CurrentTime = target;
+                            _lastKnownPosition = target;
+                            _sampleSink?.Reset();
+
+                            StartOutput(_reader, target, keepReaderPosition: true);
+                            stateArgs = TransitionState(
+                                AudioPlaybackState.Playing,
+                                CurrentTrackPath,
+                                notice: _outputFallbackNotice);
+                        }
                     }
-
-                    _reader.CurrentTime = target;
-                    _lastKnownPosition = target;
-                    _sampleSink?.Reset();
-
-                    if (wasPlaying)
+                    else
                     {
-                        StartOutput(_reader, target, keepReaderPosition: true);
-                        stateArgs = TransitionState(
-                            AudioPlaybackState.Playing,
-                            CurrentTrackPath,
-                            notice: _outputFallbackNotice);
+                        _reader.CurrentTime = target;
+                        _lastKnownPosition = target;
+                        _sampleSink?.Reset();
                     }
                 }
 
@@ -638,6 +682,10 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                 _logger.Error($"Seek to {target} failed", ex);
                 stateArgs = TransitionState(AudioPlaybackState.Stopped, CurrentTrackPath, ex.Message);
             }
+        }
+        finally
+        {
+            Monitor.Exit(_gate);
         }
 
         RaiseStateChanged(stateArgs);
@@ -655,8 +703,8 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
             _disposed = true;
             _resumeRequested = false;
             _reconfigureRequested = false;
-            TeardownOutput();
-            DisposeReader();
+            var (decodeStopped, stuckProvider) = TeardownOutput();
+            DisposeReader(decodeStopped, stuckProvider);
             DisposeDevice();
         }
     }
@@ -821,8 +869,9 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                         endpointFormat,
                         extend ? "AUTO_CONVERT_PCM · SRC_DEFAULT_QUALITY" : null);
                     _pipeline = pipeline;
+                    var sourceExt = ResolveSourceExtension(CurrentTrackPath);
                     _logger.Debug(
-                        $"Audio pipeline: decoder={pipeline.DecoderName}, decoded={pipeline.DecodedFormat}, " +
+                        $"Audio pipeline: decoder={pipeline.DecoderName}, sourceExt={sourceExt}, decoded={pipeline.DecodedFormat}, " +
                         $"latency={latencyMilliseconds}ms, client={DescribeClientFormat(clientFormat)}, " +
                         $"mix={mixDescription ?? "—"}, endpoint={endpointFormat ?? "—"}, " +
                         $"conversions={pipeline.Conversions.Count}");
@@ -848,15 +897,16 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                         }
                     }
 
+                    var decodeStopped = true;
                     if (bufferedProvider is not null)
                     {
                         try
                         {
-                            bufferedProvider.Dispose();
+                            decodeStopped = bufferedProvider.DisposeAndWait(DecodeStopTimeout);
                         }
                         catch
                         {
-                            // Ignore cleanup errors.
+                            decodeStopped = bufferedProvider.IsDecodeThreadStopped;
                         }
                     }
 
@@ -864,6 +914,11 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     _volumeProvider = null;
                     _logger.Debug(
                         $"Output format {description} @ {latencyMilliseconds}ms rejected: {ex.Message}");
+                    if (!decodeStopped)
+                    {
+                        DisposeReader(decodeThreadExited: false, bufferedProvider);
+                        return false;
+                    }
                 }
             }
         }
@@ -1186,7 +1241,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         return _reader?.CurrentTime ?? TimeSpan.Zero;
     }
 
-    private void TeardownOutput()
+    private (bool DecodeStopped, BufferedAudioSampleProvider? StuckProvider) TeardownOutput()
     {
         _sampleSink?.Reset();
         var output = _output;
@@ -1223,38 +1278,104 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
         // 必须等 WasapiOut.PlayThread 完全退出后，再释放后台解码缓冲器，
         // 确保缓冲与 MMCSS 注销时没有任何回调线程并发访问。
+        var decodeStopped = true;
         if (bufferedProvider is not null)
         {
             try
             {
-                bufferedProvider.Dispose();
+                decodeStopped = bufferedProvider.DisposeAndWait(DecodeStopTimeout);
             }
             catch
             {
-                // Ignore dispose errors during teardown.
+                decodeStopped = bufferedProvider.IsDecodeThreadStopped;
             }
         }
 
         // NAudio's WasapiOut takes ownership of the MMDevice and releases it on Dispose;
         // a cached device would throw E_NOINTERFACE on the next AudioClient access.
         DisposeDevice();
+        return (decodeStopped, decodeStopped ? null : bufferedProvider);
     }
 
-    private void DisposeReader()
+    private void DisposeReader(bool decodeThreadExited = true, BufferedAudioSampleProvider? stuckProvider = null)
     {
         var reader = _reader;
         _reader = null;
-        if (reader is not null)
+        if (reader is null)
         {
-            try
-            {
-                reader.Dispose();
-            }
-            catch
-            {
-                // Ignore dispose errors.
-            }
+            return;
         }
+
+        if (!decodeThreadExited)
+        {
+            // 后台解码线程仍卡在原生 COM / Media Foundation 调用里：此时同步调用 reader.Dispose()
+            // 会在 IMFSourceReader::Release 上永久死锁并长期占住 _gate，导致切歌和退出全面卡死。
+            // 先立即剥离引用让播放器和 UI 恢复响应，并在后台等解码线程真正退出后再尝试补释放。
+            _logger.Warn(
+                $"Audio decode thread remained blocked while closing {CurrentTrackPath ?? "(unknown)"}; " +
+                "detached hung reader off-lock to prevent playback/shutdown deadlock.");
+            if (stuckProvider is not null)
+            {
+                var detachedReader = reader;
+                var detachedProvider = stuckProvider;
+                _ = Task.Run(() =>
+                {
+                    if (!detachedProvider.WaitForDecodeThreadExit(TimeSpan.FromSeconds(30)))
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        detachedProvider.DisposeAndWait(TimeSpan.Zero);
+                    }
+                    catch
+                    {
+                        // Ignore deferred wait-handle cleanup errors.
+                    }
+
+                    try
+                    {
+                        detachedReader.Dispose();
+                    }
+                    catch
+                    {
+                        // Ignore deferred reader dispose errors.
+                    }
+                });
+            }
+
+            return;
+        }
+
+        try
+        {
+            reader.Dispose();
+        }
+        catch
+        {
+            // Ignore dispose errors.
+        }
+    }
+
+    private string ResolveSourceExtension(string? storagePath)
+    {
+        if (string.IsNullOrWhiteSpace(storagePath))
+        {
+            return "—";
+        }
+
+        var physicalPath = storagePath;
+        if (MediaPath.IsCuePath(storagePath) &&
+            _cueSheets is not null &&
+            _cueSheets.TryResolve(storagePath, out var resolved) &&
+            resolved is not null)
+        {
+            physicalPath = resolved.AudioPath;
+        }
+
+        var ext = Path.GetExtension(physicalPath);
+        return string.IsNullOrWhiteSpace(ext) ? "—" : ext.ToLowerInvariant();
     }
 
     private void DisposeDevice()

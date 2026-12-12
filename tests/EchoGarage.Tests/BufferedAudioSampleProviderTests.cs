@@ -1,4 +1,5 @@
 using EchoGarage.Core.Abstractions;
+using EchoGarage.Core.Models;
 using EchoGarage.Infrastructure.Audio;
 using NAudio.Wave;
 
@@ -464,5 +465,228 @@ public sealed class BufferedAudioSampleProviderTests
         read = waveProvider.Read(bytes, 0, bytes.Length);
         Assert.Equal(bytes.Length, read);
         Assert.All(bytes, b => Assert.Equal((byte)0, b));
+    }
+
+    [Fact]
+    public void DisposeAndWait_WhenDecodeThreadStallsInSeek_ReturnsFalseQuicklyAndCleansUpAfterUnblock()
+    {
+        const int sampleRate = 10000;
+        const int channels = 2;
+        const long totalFrames = 50000;
+        var seekReadEntered = new ManualResetEventSlim(false);
+        var releaseStuckRead = new ManualResetEventSlim(false);
+        var blockNextRead = 0;
+
+        var source = new FrameIndexedSource(
+            sampleRate,
+            channels,
+            totalFrames,
+            onBeforeRead: (_, _) =>
+            {
+                if (Volatile.Read(ref blockNextRead) != 0)
+                {
+                    seekReadEntered.Set();
+                    releaseStuckRead.Wait(5000);
+                }
+
+                return true;
+            });
+
+        var buffered = new BufferedAudioSampleProvider(
+            sourceFactory: () => source,
+            seekSource: pos =>
+            {
+                Volatile.Write(ref blockNextRead, 1);
+                source.FrameCursor = (long)Math.Round(pos.TotalSeconds * sampleRate);
+            },
+            waveFormat: source.WaveFormat,
+            initialPosition: TimeSpan.Zero,
+            totalDuration: TimeSpan.FromSeconds(5),
+            bufferMilliseconds: 200,
+            prebufferMilliseconds: 40);
+
+        Assert.True(buffered.WaitForInitialPrebuffer(2000));
+
+        buffered.RequestSeek(TimeSpan.FromSeconds(2), resumeAfterSeek: true);
+        Assert.True(seekReadEntered.Wait(2000));
+
+        // Decode thread is blocked inside Read(): DisposeAndWait must time out cleanly and return false.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var exited = buffered.DisposeAndWait(TimeSpan.FromMilliseconds(150));
+        sw.Stop();
+        Assert.False(exited);
+        Assert.False(buffered.IsDecodeThreadStopped);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1));
+
+        // Once the stalled read finally returns, the decode thread exits cleanly without ObjectDisposedException
+        // and deferred cleanup is idempotent.
+        releaseStuckRead.Set();
+        Assert.True(buffered.WaitForDecodeThreadExit(TimeSpan.FromSeconds(2)));
+        Assert.True(buffered.DisposeAndWait(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task WasapiAudioPlayer_WhenDecodeThreadHangsOnSeek_SwitchTrackAndDisposeDoNotDeadlock()
+    {
+        var logger = new NullTestLogger();
+        using var probe = new WasapiAudioPlayer(logger);
+        if (probe.GetOutputDevices().Count == 0)
+        {
+            Assert.Skip("No active WASAPI audio output device available.");
+        }
+
+        var hangEntered = new ManualResetEventSlim(false);
+        var releaseHang = new ManualResetEventSlim(false);
+        var disposedWhileBlocked = 0;
+
+        using var player = new WasapiAudioPlayer(logger)
+        {
+            Volume = 0, // ADR-012: muted during playback tests
+            DecodeStopTimeout = TimeSpan.FromMilliseconds(150),
+            SeekLockTimeoutMilliseconds = 100,
+            ReaderFactoryOverride = path => path == "hung-track"
+                ? new HangingSeekReader(hangEntered, releaseHang, () => Interlocked.Increment(ref disposedWhileBlocked))
+                : new SimpleToneReader(TimeSpan.FromSeconds(10)),
+        };
+
+        try
+        {
+            player.ConfigureOutput(null, OutputMode.Shared);
+            await player.LoadAsync("hung-track", playWhenReady: true);
+            Assert.Equal(AudioPlaybackState.Playing, player.State);
+
+            // Trigger a seek that permanently blocks the decode thread inside Read().
+            player.Seek(TimeSpan.FromSeconds(3));
+            Assert.True(hangEntered.Wait(2000), "Expected decode thread to block inside simulated hung seek.");
+
+            // Switching to another track must NOT deadlock on DisposeReader() or hold _gate forever.
+            var switchTask = player.LoadAsync("healthy-track", playWhenReady: true);
+            var completed = await Task.WhenAny(switchTask, Task.Delay(5000)) == switchTask;
+            Assert.True(completed, "Switching tracks deadlocked while previous decode thread was hung.");
+            await switchTask;
+            Assert.Equal(AudioPlaybackState.Playing, player.State);
+            Assert.Equal("healthy-track", player.CurrentTrackPath);
+            Assert.Equal(0, Volatile.Read(ref disposedWhileBlocked));
+        }
+        finally
+        {
+            releaseHang.Set();
+        }
+    }
+
+    private sealed class NullTestLogger : IAppLogger
+    {
+        public string LogDirectory => ".";
+        public void Debug(string message) { }
+        public void Info(string message) { }
+        public void Warn(string message) { }
+        public void Error(string message, Exception? exception = null) { }
+    }
+
+    private sealed class SimpleToneReader : ISampleAudioReader
+    {
+        private readonly long _totalFrames;
+        private long _cursor;
+
+        public SimpleToneReader(TimeSpan duration)
+        {
+            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(44100, 2);
+            TotalTime = duration;
+            _totalFrames = (long)(duration.TotalSeconds * 44100);
+        }
+
+        public string DecoderName => "TestReader";
+        public WaveFormat WaveFormat { get; }
+        public TimeSpan TotalTime { get; }
+
+        public TimeSpan CurrentTime
+        {
+            get => TimeSpan.FromSeconds((double)Volatile.Read(ref _cursor) / 44100.0);
+            set => Volatile.Write(ref _cursor, Math.Clamp((long)(value.TotalSeconds * 44100), 0, _totalFrames));
+        }
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            var cur = Volatile.Read(ref _cursor);
+            var frames = Math.Min(count / 2, (int)Math.Max(0, _totalFrames - cur));
+            if (frames <= 0)
+            {
+                return 0;
+            }
+
+            Array.Clear(buffer, offset, frames * 2);
+            Volatile.Write(ref _cursor, cur + frames);
+            return frames * 2;
+        }
+
+        public void Dispose() { }
+    }
+
+    private sealed class HangingSeekReader : ISampleAudioReader
+    {
+        private readonly ManualResetEventSlim _hangEntered;
+        private readonly ManualResetEventSlim _releaseHang;
+        private readonly Action _onDisposedWhileBlocked;
+        private long _cursor;
+        private int _hangOnNextRead;
+        private int _insideBlockedRead;
+
+        public HangingSeekReader(
+            ManualResetEventSlim hangEntered,
+            ManualResetEventSlim releaseHang,
+            Action onDisposedWhileBlocked)
+        {
+            _hangEntered = hangEntered;
+            _releaseHang = releaseHang;
+            _onDisposedWhileBlocked = onDisposedWhileBlocked;
+            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(44100, 2);
+            TotalTime = TimeSpan.FromSeconds(10);
+        }
+
+        public string DecoderName => "HangingTestReader";
+        public WaveFormat WaveFormat { get; }
+        public TimeSpan TotalTime { get; }
+
+        public TimeSpan CurrentTime
+        {
+            get => TimeSpan.FromSeconds((double)Volatile.Read(ref _cursor) / 44100.0);
+            set
+            {
+                Volatile.Write(ref _cursor, (long)(value.TotalSeconds * 44100));
+                if (value > TimeSpan.Zero)
+                {
+                    Volatile.Write(ref _hangOnNextRead, 1);
+                }
+            }
+        }
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            if (Volatile.Read(ref _hangOnNextRead) != 0)
+            {
+                Interlocked.Exchange(ref _insideBlockedRead, 1);
+                try
+                {
+                    _hangEntered.Set();
+                    _releaseHang.Wait(10000);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _insideBlockedRead, 0);
+                }
+            }
+
+            Array.Clear(buffer, offset, count);
+            Volatile.Write(ref _cursor, Volatile.Read(ref _cursor) + count / 2);
+            return count;
+        }
+
+        public void Dispose()
+        {
+            if (Volatile.Read(ref _insideBlockedRead) != 0)
+            {
+                _onDisposedWhileBlocked();
+            }
+        }
     }
 }

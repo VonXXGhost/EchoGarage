@@ -892,6 +892,114 @@ public sealed class CueSheetTests : IDisposable
         Assert.InRange(ReadInitialPeak(outTrack2, registry), 0.30f, 0.50f);
     }
 
+    [Fact]
+    public async Task FlacCue_RepeatedSeeksForwardBackwardAndToZero_RemainSampleAccurate()
+    {
+        var flacPath = TestTools.ResolveTool("flac.exe");
+        if (flacPath is null)
+        {
+            Assert.Skip("tools\\flac.exe is not available.");
+        }
+
+        // Build a 45 s FLAC with unmistakable amplitude steps inside Track 3 (25..45 s):
+        //   00..15 s (Track 1): 0.08
+        //   15..25 s (Track 2): 0.35
+        //   25..30 s (Track 3, 00..05 s): 0.15
+        //   30..35 s (Track 3, 05..10 s): 0.55
+        //   35..40 s (Track 3, 10..15 s): 0.85
+        //   40..45 s (Track 3, 15..20 s): 0.25
+        var folder = _workspace.CreateFolder("flac-cue-reseek");
+        var sourceWav = Path.Combine(folder, "source.wav");
+        var flacFile = Path.Combine(folder, "album.flac");
+        CreateSegmentedSineWav(sourceWav, sampleRate: 44100, [
+            (15.0, 330.0, 0.08f),
+            (10.0, 440.0, 0.35f),
+            (5.0, 550.0, 0.15f),
+            (5.0, 660.0, 0.55f),
+            (5.0, 770.0, 0.85f),
+            (5.0, 880.0, 0.25f),
+        ]);
+
+        var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = flacPath,
+            Arguments = $"-f -s \"{sourceWav}\" -o \"{flacFile}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        });
+        Assert.NotNull(process);
+        await process!.WaitForExitAsync();
+        Assert.Equal(0, process.ExitCode);
+        File.Delete(sourceWav);
+
+        var cue = Path.Combine(folder, "album.cue");
+        await File.WriteAllTextAsync(cue, """
+            PERFORMER "Demo Artist"
+            TITLE "Demo FLAC CUE Reseek Album"
+            FILE "album.flac" WAVE
+              TRACK 01 AUDIO
+                TITLE "Demo Track 01"
+                INDEX 01 00:00:00
+              TRACK 02 AUDIO
+                TITLE "Demo Track 02"
+                INDEX 01 00:15:00
+              TRACK 03 AUDIO
+                TITLE "Demo Track 03"
+                INDEX 01 00:25:00
+            """);
+
+        var registry = new CueSheetRegistry(new FileLogger(CreatePaths()));
+        var track3Path = MediaPath.ComposeCuePath(cue, 3);
+        using var reader = AudioReaderFactory.Create(track3Path, registry);
+
+        var buffer = new float[8820]; // 0.1 s stereo @ 44.1 kHz
+        float MeasurePeakAfterSeek(double? seekSeconds)
+        {
+            if (seekSeconds.HasValue)
+            {
+                reader.CurrentTime = TimeSpan.FromSeconds(seekSeconds.Value);
+            }
+
+            var read = reader.Read(buffer, 0, buffer.Length);
+            Assert.True(read > 0, $"Expected samples after seek={seekSeconds?.ToString("F2") ?? "initial"}.");
+            var peak = 0f;
+            for (var i = 0; i < read; i++)
+            {
+                var abs = Math.Abs(buffer[i]);
+                if (abs > peak)
+                {
+                    peak = abs;
+                }
+            }
+
+            return peak;
+        }
+
+        // Initial read at Track 3 start (00..05 s -> 0.15)
+        Assert.InRange(MeasurePeakAfterSeek(null), 0.10f, 0.22f);
+
+        // Repeated forward, backward, cross-seektable, and seek-to-zero jumps
+        (double TargetSeconds, float MinPeak, float MaxPeak)[] plan =
+        [
+            (6.5, 0.45f, 0.65f),
+            (12.2, 0.72f, 0.95f),
+            (17.1, 0.18f, 0.34f),
+            (1.5, 0.10f, 0.22f),
+            (11.0, 0.72f, 0.95f),
+            (0.0, 0.10f, 0.22f),
+            (7.8, 0.45f, 0.65f),
+            (16.4, 0.18f, 0.34f),
+            (13.5, 0.72f, 0.95f),
+            (0.0, 0.10f, 0.22f),
+        ];
+
+        foreach (var (target, minPeak, maxPeak) in plan)
+        {
+            var peak = MeasurePeakAfterSeek(target);
+            Assert.InRange(peak, minPeak, maxPeak);
+        }
+    }
+
     private static float ReadInitialPeak(string storagePath, CueSheetRegistry registry)
     {
         using var reader = AudioReaderFactory.Create(storagePath, registry);
