@@ -33,6 +33,9 @@ public sealed class SharedAudioFileReader : ISampleProvider, IDisposable
                     RepositionInRead = true,
                 }),
             };
+            // WAVE_FORMAT_EXTENSIBLE（母带 / DAW 导出的 24-bit WAV 常见）在 NAudio 里是 Extensible 编码，
+            // SampleChannel 会以 “Unsupported source encoding” 拒绝；先归一化成标准 PCM / float。
+            reader = ExtensibleFormatNormalizer.Normalize(reader);
             DecoderName = extension switch
             {
                 ".wav" => "WAV 原生解码（WaveFileReader）",

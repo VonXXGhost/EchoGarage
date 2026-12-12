@@ -70,6 +70,39 @@ public sealed class LoudnessAnalyzerTests
     }
 
     [Fact]
+    public async Task Analyze_Extensible24BitWav_UsesSameLoudnessAsPlainPcm()
+    {
+        // 响度走 MediaDecoder → ExtensibleFormatNormalizer（与播放共用同一套归一化），
+        // 子格式为 PCM 的 WAVE_FORMAT_EXTENSIBLE 必须得到与普通 24-bit WAV 一致的响度。
+        using var workspace = new TempWorkspace();
+        var analyzer = CreateAnalyzer(workspace);
+        var extensiblePath = TestPcmAudio.WriteSineWav(
+            workspace.Combine("extensible24.wav"),
+            channels: 2,
+            sampleRate: 48000,
+            bitDepth: 24,
+            seconds: 2,
+            amplitudes: [0.5, 0.5],
+            channelMask: 3);
+        var plainPath = TestPcmAudio.WriteSineWav(
+            workspace.Combine("plain24.wav"),
+            channels: 2,
+            sampleRate: 48000,
+            bitDepth: 24,
+            seconds: 2,
+            amplitudes: [0.5, 0.5]);
+
+        var extensible = await analyzer.AnalyzeAsync(extensiblePath);
+        var plain = await analyzer.AnalyzeAsync(plainPath);
+
+        Assert.Null(extensible.Note);
+        Assert.Equal(48000, extensible.SampleRate);
+        Assert.Equal(2, extensible.Channels);
+        Assert.InRange(extensible.IntegratedLufs!.Value, plain.IntegratedLufs!.Value - 0.1, plain.IntegratedLufs.Value + 0.1);
+        Assert.InRange(extensible.TruePeakDb, plain.TruePeakDb - 0.1, plain.TruePeakDb + 0.1);
+    }
+
+    [Fact]
     public async Task Analyze_96kHzWav_DesignsKWeightingForSampleRate()
     {
         using var workspace = new TempWorkspace();

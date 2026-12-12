@@ -1,3 +1,4 @@
+using EchoGarage.Infrastructure.Audio;
 using NAudio.Wave;
 using System.Buffers.Binary;
 
@@ -9,12 +10,6 @@ namespace EchoGarage.Infrastructure.Conversion;
 /// </summary>
 internal static class MediaDecoder
 {
-    /// <summary>KSDATAFORMAT_SUBTYPE_PCM（WAVE_FORMAT_EXTENSIBLE 的整数 PCM 子格式）。</summary>
-    private static readonly Guid SubFormatPcm = new("00000001-0000-0010-8000-00aa00389b71");
-
-    /// <summary>KSDATAFORMAT_SUBTYPE_IEEE_FLOAT（WAVE_FORMAT_EXTENSIBLE 的 float32 子格式）。</summary>
-    private static readonly Guid SubFormatIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
-
     public static DecodedAudio Open(string path)
     {
         if (string.Equals(Path.GetExtension(path), ".wav", StringComparison.OrdinalIgnoreCase))
@@ -32,25 +27,10 @@ internal static class MediaDecoder
                 // NAudio 2.2.1 的 WaveFileReader 把 WAVE_FORMAT_EXTENSIBLE 读成 WaveFormatExtraData，
                 // 直接 ToSampleProvider() 会抛 "Unsupported source encoding"。这里按子格式还原成标准
                 // WaveFormat 再交给 NAudio 的转换器（ADR-028 §3.6.1 要求多声道 WAV 也可分析/转换）。
-                if (waveFormat.Encoding == WaveFormatEncoding.Extensible)
-                {
-                    var standardFormat = TryCreateStandardWaveFormat(waveFormat);
-                    if (standardFormat is null)
-                    {
-                        throw new NotSupportedException($"不支持的 WAV 子格式：{waveFormat}");
-                    }
-
-                    return new DecodedAudio(
-                        new BlockAlignedWaveProvider(reader, standardFormat).ToSampleProvider(),
-                        new SharedStreamOwner(reader, stream),
-                        bitsPerSample,
-                        duration,
-                        containerChannelMask);
-                }
-
+                var normalized = ExtensibleFormatNormalizer.Normalize(reader);
                 return new DecodedAudio(
-                    reader.ToSampleProvider(),
-                    new SharedStreamOwner(reader, stream),
+                    normalized.ToSampleProvider(),
+                    new SharedStreamOwner(normalized, stream),
                     bitsPerSample,
                     duration,
                     containerChannelMask);
@@ -115,62 +95,6 @@ internal static class MediaDecoder
 
             default:
                 return null;
-        }
-    }
-
-    private static WaveFormat? TryCreateStandardWaveFormat(WaveFormat waveFormat)
-    {
-        var subFormat = TryGetSubFormat(waveFormat);
-        var bits = waveFormat.BitsPerSample;
-        if (subFormat == SubFormatIeeeFloat && bits == 32)
-        {
-            return WaveFormat.CreateIeeeFloatWaveFormat(waveFormat.SampleRate, waveFormat.Channels);
-        }
-
-        if (subFormat == SubFormatPcm && bits is 8 or 16 or 24 or 32)
-        {
-            return new WaveFormat(waveFormat.SampleRate, bits, waveFormat.Channels);
-        }
-
-        return null;
-    }
-
-    private static Guid? TryGetSubFormat(WaveFormat waveFormat)
-    {
-        if (waveFormat is WaveFormatExtensible extensible)
-        {
-            return extensible.SubFormat;
-        }
-
-        if (waveFormat is WaveFormatExtraData extras && extras.ExtraData is { Length: >= 22 } data)
-        {
-            return new Guid(data.AsSpan(6, 16));
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// Presents a WAVE_FORMAT_EXTENSIBLE WAV as a standard PCM/float stream. The raw data layout is
-    /// unchanged (same block align), only the format reported to NAudio's sample converters is
-    /// normalized; reads are rounded down to complete frames because WaveFileReader rejects partial blocks.
-    /// </summary>
-    private sealed class BlockAlignedWaveProvider : IWaveProvider
-    {
-        private readonly WaveFileReader _reader;
-
-        public BlockAlignedWaveProvider(WaveFileReader reader, WaveFormat waveFormat)
-        {
-            _reader = reader;
-            WaveFormat = waveFormat;
-        }
-
-        public WaveFormat WaveFormat { get; }
-
-        public int Read(byte[] buffer, int offset, int count)
-        {
-            var complete = count - (count % WaveFormat.BlockAlign);
-            return complete <= 0 ? 0 : _reader.Read(buffer, offset, complete);
         }
     }
 
