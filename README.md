@@ -45,13 +45,13 @@ EchoGarage 是一个面向个人使用的 Windows 本地音乐播放器，目标
 - 视图菜单内置“显示字段说明…”：可选中、可复制的字段文档（次要信息占位符、列名、排序与分组规则）。
 
 ### 播放与输出
-- 支持 WAV、FLAC、MP3、AAC/M4A（以及系统 Media Foundation 能解码的 WMA、AIFF、MP4 音频）。
-- 支持 **CUE 单文件专辑**（`.cue` + WAV / FLAC / MP3 等单一音频文件）：扫描时按 CUE 展开为独立分轨，
+- 支持 WAV、AIFF、FLAC、MP3、AAC/M4A、**ALAC**、**Opus**、**OGG Vorbis**、**APE（Monkey's Audio）** 与 WMA / MP4 音频；内置精简版 Audio-Only LGPL FFmpeg 解码引擎，不依赖 Windows Media Foundation 系统编解码器。
+- 支持 **CUE 单文件专辑**（`.cue` + WAV / FLAC / APE / MP3 / ALAC 等单一音频文件）：扫描时按 CUE 展开为独立分轨，
   标题 / 艺术家 / 专辑 / 年代等取自 CUE，播放、跳转、波形与进度按分轨区间计算。
 - 输出设备选择与热插拔监视（监听系统默认/音频端点变更，保留手动选择优先并自动回退可用设备）；共享模式与 WASAPI 独占模式切换（独占模式会独占声卡，其他程序无法同时出声），
   独占不可用时自动回退共享并记录日志。
 - 按“实际端点 + 输出模式”独立记忆音量，并支持为共享/独占模式分别设置安全音量上限与线性/对数音量曲线（低音量段更细腻）。
-- 进度条支持两种形态：滑块（默认）与**整曲波形**（在设置中切换）。波形按低 / 中 / 高三频段着色，
+- 进度条支持两种形态：**整曲波形**（默认）与滑块（点击进度条左侧按钮切换）。波形按低 / 中 / 高三频段着色，
   边播边渐进加载；波形缓存上限可配置，也可在设置中一键清空。
 - 进度条点击 / 拖动跳转，上一首 / 下一首 / 停止；波形形态下拖动只预览时间、松手才真正跳转。
 - 音量区域保留百分比与音量条：点击百分比切换静音（静音时标红并加删除线，数字不变），
@@ -160,12 +160,12 @@ EchoGarage 是一个面向个人使用的 Windows 本地音乐播放器，目标
 | --- | --- |
 | 运行时 | .NET 10（WPF，x64） |
 | UI | WPF，自绘五套主题（主题令牌字典），无第三方 UI 框架 |
-| 播放 | NAudio 2.2（`WasapiOut` / `SharedAudioFileReader` / `WdlResamplingSampleProvider`） |
+| 播放 | NAudio 2.2（`WasapiOut` / `WdlResamplingSampleProvider`）+ 内置 Audio-Only LGPL FFmpeg 7.1.6 解码 |
 | 波形 / 可视化 | 自研 STFT 波形分析与分段频谱（EGWV 波形缓存、播放样本抽头） |
 | BPM 测量 | Beat This! ONNX Runtime（DirectML GPU 加速 / CPU 回退）与实时 Tap 测速 |
-| 标签 | TagLib# 2.3（`TagLibSharp`） |
+| 标签 | TagLib# 2.3（`TagLibSharp`，支持 ID3v2 / Xiph / Apple / ASF / APEv2） |
 | 响度 | 自研 ITU-R BS.1770-5 / EBU R128 流式测量（LUFS / LRA / True Peak） |
-| 转换 | NAudio Media Foundation 解码 + 外部编码器（flac / LAME / SSRC，随包附带）+ Nero AAC（用户自备） |
+| 转换 | 内置 FFmpeg / 原生 PCM 解码 + 外部编码器（flac / LAME / SSRC，随包附带）+ Nero AAC（用户自备） |
 | 数据 | SQLite（`Microsoft.Data.Sqlite` + Dapper，WAL 模式，`PRAGMA user_version` 迁移） |
 | 日志 | 自研文件日志，按天分文件，保留 30 天 |
 | 测试 | xUnit v3（进程内测试运行器） |
@@ -179,7 +179,7 @@ EchoGarage.sln
 │  ├─ EchoGarage.Infrastructure/ SQLite 仓储、扫描、文件监听、TagLib、封面/波形缓存、音频、转换、Web 标签
 │  └─ EchoGarage.App/            WPF：窗口、视图模型、对话框、控件、单实例、文件关联、诊断
 ├─ tests/EchoGarage.Tests/       单元与集成测试
-├─ tools/                        转换用外部工具（flac / LAME / SSRC + 许可文件）
+├─ tools/                        内置 FFmpeg 音频解码库与转换外部工具（ffmpeg / flac / LAME / SSRC + 许可文件）
 ├─ docs/                         ADR、KB、提案与界面截图
 └─ scripts/                      构建、测试、发布脚本
 ```

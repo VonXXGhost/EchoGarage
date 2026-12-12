@@ -27,7 +27,7 @@ public enum PlaybackMode
     RepeatOne
 }
 
-/// <summary>进度条形态：滑块（默认，兼容旧配置）或波形（ADR-015）。</summary>
+/// <summary>进度条形态：滑块或波形（默认波形，ADR-015）。</summary>
 public enum SeekBarMode
 {
     Slider,
@@ -55,7 +55,7 @@ public sealed class AppSettings
     public OutputVolumeCeilings VolumeCeilings { get; set; } = new();
 
     public PlaybackMode PlaybackMode { get; set; } = PlaybackMode.Sequential;
-    public SeekBarMode SeekBarMode { get; set; } = SeekBarMode.Slider;
+    public SeekBarMode SeekBarMode { get; set; } = SeekBarMode.Waveform;
 
     /// <summary>波形缓存上限（MB）；0 表示不限。ADR-015 §7.5。</summary>
     public int WaveformCacheLimitMb { get; set; } = 256;

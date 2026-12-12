@@ -3,6 +3,7 @@ using System.Text;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
+using EchoGarage.Infrastructure.Audio;
 
 namespace EchoGarage.Infrastructure.Cue;
 
@@ -290,12 +291,20 @@ public sealed class CueSheetRegistry
             var cacheable = true;
             try
             {
-                using var file = TagLib.File.Create(normalized, TagLib.ReadStyle.Average);
-                probe = new AudioProbe(
-                    file.Properties.Duration,
-                    file.Properties.AudioBitrate,
-                    file.Properties.AudioSampleRate,
-                    file.Properties.AudioChannels);
+                using var file = TagLib.File.Create(normalized, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
+                var duration = file.Properties.Duration;
+                var bitrate = file.Properties.AudioBitrate;
+                var sampleRate = file.Properties.AudioSampleRate;
+                var channels = file.Properties.AudioChannels;
+                if (duration > TimeSpan.Zero && sampleRate > 0 && channels > 0)
+                {
+                    if (bitrate <= 0 && info.Length > 0)
+                    {
+                        bitrate = Math.Max(1, (int)Math.Round(info.Length * 8.0 / duration.TotalMilliseconds));
+                    }
+
+                    probe = new AudioProbe(duration, bitrate, sampleRate, channels);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -304,7 +313,15 @@ public sealed class CueSheetRegistry
             }
             catch (Exception ex)
             {
-                _logger.Debug($"CUE audio probe failed for {normalized}: {ex.Message}");
+                _logger.Debug($"CUE audio probe via TagLib failed for {normalized}: {ex.Message}");
+            }
+
+            if (probe is null && cacheable && FfmpegAudioReader.TryProbe(normalized, out var ffProbe))
+            {
+                var bitrate = ffProbe.Duration > TimeSpan.Zero && info.Length > 0
+                    ? Math.Max(1, (int)Math.Round(info.Length * 8.0 / ffProbe.Duration.TotalMilliseconds))
+                    : 0;
+                probe = new AudioProbe(ffProbe.Duration, bitrate, ffProbe.SampleRate, ffProbe.Channels);
             }
 
             if (cacheable)

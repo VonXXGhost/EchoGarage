@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>EchoGarage.Infrastructure</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Do not copy DirectML debug layer / PDBs into bin or publish outputs. -->
     <Microsoft_AI_DirectML_SkipDebugLayerCopy>true</Microsoft_AI_DirectML_SkipDebugLayerCopy>
   </PropertyGroup>
@@ -30,6 +31,18 @@
     <Content Include="$(Microsoft_AI_DirectML_Bin_Dir_Windows_x64)\DirectML.dll"
              Link="DirectML.dll"
              CopyToOutputDirectory="PreserveNewest"
+             Visible="false" />
+  </ItemGroup>
+
+  <!--
+    内置 Audio-Only LGPL v2.1 FFmpeg 音频解码运行库（tools\ffmpeg\*.dll）：
+    开发运行与单元测试输出目录自动复制；发布版由 scripts\publish.ps1 整体复制 tools\。
+  -->
+  <ItemGroup Condition="Exists('..\..\tools\ffmpeg')">
+    <Content Include="..\..\tools\ffmpeg\*.*"
+             Link="tools\ffmpeg\%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="Never"
              Visible="false" />
   </ItemGroup>
 

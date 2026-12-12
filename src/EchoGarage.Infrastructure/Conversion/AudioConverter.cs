@@ -324,7 +324,7 @@ public sealed class AudioConverter : IAudioConverter
         }
         catch (Exception exception)
         {
-            _logger.Debug($"Media Foundation sample rate probe failed for {physicalPath}: {exception.Message}");
+            _logger.Debug($"FFmpeg sample rate probe failed for {physicalPath}: {exception.Message}");
             return null;
         }
     }

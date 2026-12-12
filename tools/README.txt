@@ -35,5 +35,13 @@ ssrc.exe 2.4.0（Shibatch Sample Rate Converter）
   其他说明：NOTICE.txt；ssrc-licenses\LICENSE-dr_libs.txt（依赖的 dr_libs 许可）
   源码获取：https://github.com/shibatch/SSRC
 
+ffmpeg\（FFmpeg 7.1.6 Audio-Only LGPL v2.1 + echogarage_ffmpeg.dll）
+  用途：内置进程内音频解码（FLAC / MP3 / AAC / ALAC / M4A / Opus / Ogg Vorbis / APE / WMA 等），
+        取代对 Windows Media Foundation 的依赖，避免不同 Windows 版本的编解码器兼容差异。
+  来源：https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz
+  许可：GNU LGPL v2.1（未启用 GPL / nonfree / 外部库；动态链接可替换）。
+  许可全文：ffmpeg\LICENSE.LGPLv2.1.txt
+  详细说明与复现构建：ffmpeg\README.txt；仓库 scripts\build-ffmpeg.ps1 与 native\ffmpeg-bridge\
+
 ----------------------------------------------------------------
 所有工具均为原样分发，未做修改。若替换版本，请同步更新本文件中的版本号与许可说明。

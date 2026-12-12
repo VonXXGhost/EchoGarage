@@ -13,6 +13,11 @@
 
 - 当前没有待批准的提案。
 
+2026-12-12 批准的 ADR-037（内置 Audio-Only LGPL FFmpeg 7.1.6 解码器并新增 ALAC / Opus / OGG / APE 支持）已移入
+`docs/adr/ADR-037-ffmpeg-audio-decoder-and-formats.md`（同步修订 ADR-001 / ADR-009 / ADR-017 / ADR-020 / ADR-036 与 KB-001），
+同日批准的 ADR-015 修订（首次启动默认进度条改为波形视图）已并入 `docs/adr/ADR-015-waveform-seekbar.md`，
+同步更新 `docs/adr/ADR-index.md`，提案文件已删除。
+
 2026-12-12 批准的 ADR-005 / ADR-013 修订（内置「默认分组」预设并设为初始默认布局）已并入
 `docs/adr/ADR-005-playlist-view-layouts.md` 与 `docs/adr/ADR-013-secondary-row-info-and-composer.md`，
 同步更新 `docs/adr/ADR-index.md`，提案文件已删除。

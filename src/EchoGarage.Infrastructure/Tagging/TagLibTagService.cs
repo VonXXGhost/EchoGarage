@@ -3,6 +3,7 @@ using System.Text;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
+using EchoGarage.Infrastructure.Audio;
 
 namespace EchoGarage.Infrastructure.Tagging;
 
@@ -30,13 +31,22 @@ public sealed class TagLibTagService : ITagService
         var properties = file.Properties;
         var core = ReadCore(file, path, includeCover, trackConsumedFreeformKeys: true, out var consumedFreeformKeys);
 
+        int? bitsPerSample = properties is { BitsPerSample: > 0 } audioProperties
+            ? audioProperties.BitsPerSample
+            : null;
+        if (bitsPerSample is null &&
+            IsLosslessCodec(core.Codec) &&
+            FfmpegAudioReader.TryProbe(path, out var ffProbe) &&
+            ffProbe.BitsPerSample > 0)
+        {
+            bitsPerSample = ffProbe.BitsPerSample;
+        }
+
         return core with
         {
             AdditionalTags = ReadAdditionalTags(file, consumedFreeformKeys!),
             YearText = ReadYearText(file),
-            BitsPerSample = properties is { BitsPerSample: > 0 } audioProperties
-                ? audioProperties.BitsPerSample
-                : null,
+            BitsPerSample = bitsPerSample,
             Bpm = ReadBpm(file)
         };
     }
@@ -101,6 +111,58 @@ public sealed class TagLibTagService : ITagService
             }
         }
 
+        var durationMs = properties is null ? 0 : (long)Math.Round(properties.Duration.TotalMilliseconds);
+        var bitrate = properties?.AudioBitrate ?? 0;
+        var sampleRate = properties?.AudioSampleRate ?? 0;
+        var channels = properties?.AudioChannels ?? 0;
+        var codec = DetectCodec(file, path);
+
+        // 部分容器（如某些 APE 变体或无时长头的流）TagLib 无法解析完整音频属性时，回退由 FFmpeg 探测。
+        if ((durationMs <= 0 || sampleRate <= 0 || channels <= 0) &&
+            FfmpegAudioReader.TryProbe(path, out var ffProbe))
+        {
+            if (durationMs <= 0 && ffProbe.Duration > TimeSpan.Zero)
+            {
+                durationMs = (long)Math.Round(ffProbe.Duration.TotalMilliseconds);
+            }
+
+            if (sampleRate <= 0 && ffProbe.SampleRate > 0)
+            {
+                sampleRate = ffProbe.SampleRate;
+            }
+
+            if (channels <= 0 && ffProbe.Channels > 0)
+            {
+                channels = ffProbe.Channels;
+            }
+
+            if (string.Equals(codec, "M4A", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(codec, "AAC", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.Equals(ffProbe.CodecName, "alac", StringComparison.OrdinalIgnoreCase))
+                {
+                    codec = "ALAC";
+                }
+            }
+        }
+
+        // TagLib# 2.3 对 ALAC (.m4a) 与 Opus (.opus) 的 AudioBitrate 常返回 0；按文件体积与时长估算平均码率。
+        if (bitrate <= 0 && durationMs > 0)
+        {
+            try
+            {
+                var length = new FileInfo(path).Length;
+                if (length > 0)
+                {
+                    bitrate = Math.Max(1, (int)Math.Round(length * 8.0 / durationMs));
+                }
+            }
+            catch
+            {
+                // Ignore IO failures when estimating bitrate.
+            }
+        }
+
         return new AudioTagData(
             title,
             artist,
@@ -112,11 +174,11 @@ public sealed class TagLibTagService : ITagService
             tag?.Year is { } year && year != 0 ? (int)year : null,
             trackNumber,
             discNumber,
-            properties is null ? 0 : (long)Math.Round(properties.Duration.TotalMilliseconds),
-            properties?.AudioBitrate ?? 0,
-            properties?.AudioSampleRate ?? 0,
-            properties?.AudioChannels ?? 0,
-            DetectCodec(file.MimeType, path),
+            durationMs,
+            bitrate,
+            sampleRate,
+            channels,
+            codec,
             picture?.Data.Data,
             picture?.MimeType);
     }
@@ -412,6 +474,17 @@ public sealed class TagLibTagService : ITagService
                     return year;
                 }
             }
+
+            if (file.GetTag(TagLib.TagTypes.Ape) is TagLib.Ape.Tag ape)
+            {
+                var year = FirstNonEmpty(
+                    ape.GetItem("Year")?.ToString(),
+                    ape.GetItem("Date")?.ToString());
+                if (year.Length > 0)
+                {
+                    return year;
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -482,6 +555,18 @@ public sealed class TagLibTagService : ITagService
                 }
             }
 
+            if (file.GetTag(TagLib.TagTypes.Ape) is TagLib.Ape.Tag ape)
+            {
+                var text = FirstNonEmpty(
+                    ape.GetItem("BPM")?.ToString(),
+                    ape.GetItem("TBPM")?.ToString(),
+                    ape.GetItem("TEMPO")?.ToString());
+                if (BpmFormatter.TryParse(text, out var parsed))
+                {
+                    return parsed;
+                }
+            }
+
             if (file.Tag?.BeatsPerMinute is > 0 and var genericBpm && BpmFormatter.IsValid(genericBpm))
             {
                 return genericBpm;
@@ -544,6 +629,18 @@ public sealed class TagLibTagService : ITagService
                 else
                 {
                     asf.RemoveDescriptors("WM/BeatsPerMinute");
+                }
+
+                break;
+
+            case TagLib.Ape.Tag ape:
+                if (hasValue)
+                {
+                    ape.SetValue("BPM", BpmFormatter.FormatTagText(validValue, roundToInteger: false));
+                }
+                else
+                {
+                    ape.RemoveItem("BPM");
                 }
 
                 break;
@@ -669,6 +766,20 @@ public sealed class TagLibTagService : ITagService
                 }
 
                 break;
+
+            case TagLib.Ape.Tag ape:
+                if (hasText)
+                {
+                    ape.RemoveItem("Date");
+                    ape.SetValue("Year", text!);
+                }
+                else
+                {
+                    ape.RemoveItem("Year");
+                    ape.RemoveItem("Date");
+                }
+
+                break;
         }
     }
 
@@ -723,6 +834,18 @@ public sealed class TagLibTagService : ITagService
                     else
                     {
                         asf.SetDescriptorString(value, [change.Key]);
+                    }
+
+                    break;
+
+                case AdditionalTagKinds.Ape when file.GetTag(TagLib.TagTypes.Ape, false) is TagLib.Ape.Tag ape:
+                    if (value is null)
+                    {
+                        ape.RemoveItem(change.Key);
+                    }
+                    else
+                    {
+                        ape.SetValue(change.Key, value);
                     }
 
                     break;
@@ -810,6 +933,11 @@ public sealed class TagLibTagService : ITagService
             if (file.GetTag(TagLib.TagTypes.Asf) is TagLib.Asf.Tag asf)
             {
                 CollectAsfDescriptors(asf, entries, seen);
+            }
+
+            if (file.GetTag(TagLib.TagTypes.Ape) is TagLib.Ape.Tag ape)
+            {
+                CollectApeItems(ape, entries, seen);
             }
         }
         catch (Exception ex)
@@ -1023,6 +1151,33 @@ public sealed class TagLibTagService : ITagService
         }
     }
 
+    private static void CollectApeItems(TagLib.Ape.Tag tag, List<AudioTagEntry> entries, HashSet<string> seen)
+    {
+        foreach (var key in tag)
+        {
+            if (string.IsNullOrWhiteSpace(key) || KnownApeKeys.Contains(key))
+            {
+                continue;
+            }
+
+            var item = tag.GetItem(key);
+            if (item is null || item.IsEmpty || item.Type == TagLib.Ape.ItemType.Binary)
+            {
+                continue;
+            }
+
+            var values = item.ToStringArray();
+            var joined = values is { Length: > 0 } ? string.Join("; ", values) : item.ToString();
+            AddEntry(
+                entries,
+                seen,
+                XiphLabels.GetValueOrDefault(key.ToUpperInvariant(), key),
+                joined,
+                AdditionalTagKinds.Ape,
+                key);
+        }
+    }
+
     private static void AddEntry(
         List<AudioTagEntry> entries,
         HashSet<string> seen,
@@ -1180,15 +1335,23 @@ public sealed class TagLibTagService : ITagService
         "WM/Genre", "WM/Year", "WM/TrackNumber", "WM/PartOfSet", "WM/Picture", "WM/BeatsPerMinute"
     };
 
+    private static readonly HashSet<string> KnownApeKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Title", "Artist", "Album", "Album Artist", "AlbumArtist", "Composer", "Genre",
+        "Comment", "Year", "Date", "Track", "Disc", "BPM",
+        "Cover Art (Front)", "Cover Art (Back)", "Cover Art (Other)"
+    };
+
     private static TagLib.TagTypes DefaultTagTypeFor(string path) =>
         System.IO.Path.GetExtension(path).ToLowerInvariant() switch
         {
             ".mp3" => TagLib.TagTypes.Id3v2,
-            ".flac" => TagLib.TagTypes.Xiph,
+            ".flac" or ".ogg" or ".opus" => TagLib.TagTypes.Xiph,
             ".m4a" or ".mp4" or ".m4b" => TagLib.TagTypes.Apple,
             ".wav" => TagLib.TagTypes.Id3v2,
             ".aiff" or ".aif" => TagLib.TagTypes.Id3v2,
             ".wma" => TagLib.TagTypes.Asf,
+            ".ape" => TagLib.TagTypes.Ape,
             _ => throw new NotSupportedException($"暂不支持为该格式写入标签：{System.IO.Path.GetExtension(path)}")
         };
 
@@ -1210,9 +1373,69 @@ public sealed class TagLibTagService : ITagService
     private static string FirstNonEmpty(params string?[] values) =>
         values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim() ?? string.Empty;
 
-    private static string DetectCodec(string? mimeType, string path)
+    private static bool IsLosslessCodec(string codec) =>
+        codec is "FLAC" or "ALAC" or "APE" or "WAV" or "AIFF" or "WMA";
+
+    private static string DetectCodec(TagLib.File file, string path)
     {
-        var mime = mimeType?.ToLowerInvariant() ?? string.Empty;
+        if (file.Properties?.Codecs is { } codecs)
+        {
+            foreach (var codec in codecs)
+            {
+                if (codec is null)
+                {
+                    continue;
+                }
+
+                if (codec is TagLib.Ogg.Codecs.Opus)
+                {
+                    return "OPUS";
+                }
+
+                if (codec is TagLib.Ogg.Codecs.Vorbis)
+                {
+                    return "OGG";
+                }
+
+                if (codec is TagLib.Ape.StreamHeader)
+                {
+                    return "APE";
+                }
+
+                var description = codec.Description;
+                if (string.IsNullOrWhiteSpace(description))
+                {
+                    continue;
+                }
+
+                if (description.Contains("alac", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "ALAC";
+                }
+
+                if (description.Contains("opus", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "OPUS";
+                }
+
+                if (description.Contains("vorbis", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "OGG";
+                }
+
+                if (description.Contains("monkey", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "APE";
+                }
+
+                if (description.Contains("flac", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "FLAC";
+                }
+            }
+        }
+
+        var mime = file.MimeType?.ToLowerInvariant() ?? string.Empty;
         if (mime.Contains("mpeg") || mime.Contains("mp3"))
         {
             return "MP3";
@@ -1221,6 +1444,21 @@ public sealed class TagLibTagService : ITagService
         if (mime.Contains("flac"))
         {
             return "FLAC";
+        }
+
+        if (mime.Contains("opus"))
+        {
+            return "OPUS";
+        }
+
+        if (mime.Contains("ogg"))
+        {
+            return "OGG";
+        }
+
+        if (mime.Contains("ape"))
+        {
+            return "APE";
         }
 
         if (mime.Contains("mp4") || mime.Contains("m4a") || mime.Contains("aac"))

@@ -146,6 +146,9 @@ public static class AdditionalTagKinds
 
     /// <summary>ASF (WMA) 描述符，Key 为描述符名称。</summary>
     public const string Asf = "asf";
+
+    /// <summary>APEv2 (Monkey's Audio) 标签项，Key 为项名称。</summary>
+    public const string Ape = "ape";
 }
 
 /// <summary>额外标签的稳定 key 组合规则。</summary>

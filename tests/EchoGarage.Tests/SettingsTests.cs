@@ -64,6 +64,21 @@ public sealed class SettingsTests : IDisposable
     }
 
     [Fact]
+    public async Task Save_RoundTripsSliderSeekBarMode_WithoutResettingToWaveform()
+    {
+        await _settings.LoadAsync();
+        Assert.Equal(SeekBarMode.Waveform, _settings.Current.SeekBarMode);
+
+        _settings.Current.SeekBarMode = SeekBarMode.Slider;
+        await _settings.SaveAsync();
+
+        var reloaded = new JsonSettingsService(_paths, new FileLogger(_paths));
+        await reloaded.LoadAsync();
+
+        Assert.Equal(SeekBarMode.Slider, reloaded.Current.SeekBarMode);
+    }
+
+    [Fact]
     public async Task Load_CreatesDefaultSettingsFile()
     {
         await _settings.LoadAsync();
@@ -71,6 +86,7 @@ public sealed class SettingsTests : IDisposable
         Assert.True(File.Exists(_paths.SettingsFile));
         Assert.Equal(0.75, _settings.Current.Volume, 3);
         Assert.Equal(OutputMode.Shared, _settings.Current.OutputMode);
+        Assert.Equal(SeekBarMode.Waveform, _settings.Current.SeekBarMode);
         Assert.True(_settings.Current.ShowAlbumPanel);
         Assert.Equal(
             ["默认分组", "标准", "简洁", "文件管理"],

@@ -202,13 +202,24 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
     public void Warmup()
     {
+        string? ffmpegVersion = null;
         try
         {
-            NAudio.MediaFoundation.MediaFoundationApi.Startup();
+            ffmpegVersion = FfmpegNative.GetVersionInfo();
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"FFmpeg decoder warmup failed: {ex.Message}");
+        }
+
+        try
+        {
             using var enumerator = new MMDeviceEnumerator();
             using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             _ = device.AudioClient.MixFormat;
-            _logger.Info($"Audio warmup completed ({device.FriendlyName}).");
+            _logger.Info(ffmpegVersion is null
+                ? $"Audio warmup completed ({device.FriendlyName})."
+                : $"Audio warmup completed ({device.FriendlyName}; {ffmpegVersion}).");
         }
         catch (Exception ex)
         {

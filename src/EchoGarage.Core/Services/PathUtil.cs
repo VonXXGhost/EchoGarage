@@ -5,7 +5,8 @@ public static class PathUtil
     public static readonly IReadOnlySet<string> SupportedExtensions =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".wav", ".flac", ".mp3", ".m4a", ".aac", ".mp4", ".wma", ".aiff", ".aif"
+            ".wav", ".flac", ".mp3", ".m4a", ".aac", ".mp4", ".wma", ".aiff", ".aif",
+            ".ogg", ".opus", ".ape"
         };
 
     /// <summary>CUE sheets are containers: the scanned media is the sheet, the audio is referenced by it.</summary>

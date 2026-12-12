@@ -9,6 +9,10 @@ public sealed class PathUtilTests
     [InlineData(@"C:\Music\a.FLAC", true)]
     [InlineData(@"C:\Music\a.m4a", true)]
     [InlineData(@"C:\Music\a.wav", true)]
+    [InlineData(@"C:\Music\a.ogg", true)]
+    [InlineData(@"C:\Music\a.OPUS", true)]
+    [InlineData(@"C:\Music\a.ape", true)]
+    [InlineData(@"C:\Music\a.cue", true)]
     [InlineData(@"C:\Music\a.txt", false)]
     [InlineData(null, false)]
     public void IsSupportedAudio_ChecksExtension(string? path, bool expected)

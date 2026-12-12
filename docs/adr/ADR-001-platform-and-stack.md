@@ -1,6 +1,6 @@
 # ADR-001：平台与技术栈
 
-- 状态：已批准（Accepted，2026-11-09，owner；2026-11-16 修订主题条目；2026-11-25 增补 BPM 离线分析依赖）
+- 状态：已批准（Accepted，2026-11-09，owner；2026-11-16 修订主题条目；2026-11-25 增补 BPM 离线分析依赖；2026-12-12 按 ADR-037 改用内置 Audio-Only LGPL FFmpeg 解码）
 - 日期：2026-11-09
 - 决策者：owner
 - 记录者：agent
@@ -19,7 +19,7 @@
    - v0.1 提供五套（ADR-024）：纯净极简白（Pure Studio，默认浅色）、温润纸感白、极简冰青白、
      午夜黑胶、深海蓝灰；后两套为深色主题。
    - 后续新增主题只需增加一个主题字典并在设置/视图菜单中暴露，不改控件代码。
-4. 音频：NAudio 2.2（`WasapiOut` + `AudioFileReader` + `WdlResamplingSampleProvider`）。
+4. 音频：输出管线采用 NAudio 2.2（`WasapiOut` / `WdlResamplingSampleProvider`）+ WAV/AIFF 原生读取器；其余所有格式（FLAC / MP3 / AAC / ALAC / M4A / Opus / Ogg Vorbis / APE / WMA 等）统一采用内置精简版 **Audio-Only LGPL v2.1 FFmpeg 7.1.6**（`tools\ffmpeg\` + `echogarage_ffmpeg.dll`，约 3.18 MB，零 MinGW 运行库依赖，见 ADR-037），彻底脱离 Windows Media Foundation。
 5. 标签：TagLib#（NuGet 包 `TagLibSharp` 2.3）。
 6. 数据：SQLite（`Microsoft.Data.Sqlite`）+ Dapper，WAL 模式。
 7. 测试：xUnit v3（进程内 runner）。
@@ -39,8 +39,7 @@
 ## 后果
 
 - 只能在 Windows 运行；跨平台需要重写 UI 与音频层。
-- Media Foundation 依赖系统编解码器：FLAC/AAC/M4A 在 Windows 10/11 上可用，但极端精简系统可能缺失。
-- NAudio 2 的 MP3 解码走 ACM/DMO，首次使用有约 1 秒初始化；启动后用后台预热缓解（见 ADR-009）。
+- 2026-12-12（ADR-037）起解码不再依赖系统 Media Foundation，精简版 Windows / Windows N / 跨版本 Win10/11 行为一致；发布包随 `tools\ffmpeg\` 附带约 3.18 MB 的纯 LGPL v2.1 FFmpeg 共享库与许可文本（延迟加载，零启动开销）。
 - 多主题意味着每套主题都要维护完整的颜色令牌；新增主题时必须同时检查浅色 / 深色下的文本对比度、边框与图标可见性。
 
 ## 备选方案

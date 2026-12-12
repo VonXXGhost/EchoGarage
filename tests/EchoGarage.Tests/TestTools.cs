@@ -93,6 +93,52 @@ internal static class TestTools
     }
 
     /// <summary>
+    /// 用系统 PATH 中的 ffmpeg（可选开发依赖）将 WAV 编码成 ALAC / Opus / OGG / WMA 等测试样本。
+    /// 若本机未安装 ffmpeg 返回 false，由调用方按需跳过。
+    /// </summary>
+    public static string? ResolveSystemFfmpeg()
+    {
+        var pathVar = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(pathVar))
+        {
+            return null;
+        }
+
+        foreach (var entry in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            try
+            {
+                var candidate = Path.Combine(entry.Trim('"'), "ffmpeg.exe");
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+            catch
+            {
+                // Ignore malformed PATH entries.
+            }
+        }
+
+        return null;
+    }
+
+    public static async Task<bool> TryCreateWithFfmpegAsync(string wavPath, string outputPath, params string[] codecArgs)
+    {
+        var ffmpeg = ResolveSystemFfmpeg();
+        if (ffmpeg is null)
+        {
+            return false;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var args = new List<string> { "-y", "-loglevel", "error", "-i", wavPath };
+        args.AddRange(codecArgs);
+        args.Add(outputPath);
+        return await RunAsync(ffmpeg, args) && File.Exists(outputPath) && new FileInfo(outputPath).Length > 0;
+    }
+
+    /// <summary>
     /// 用 Media Foundation 把 PCM WAV 编码成真实的 AAC-in-M4A 容器（供 Apple 标签路径测试）。
     /// 部分环境（Windows N 版、服务会话等）没有 AAC 编码器，此时返回 false，由调用方跳过测试。
     /// </summary>

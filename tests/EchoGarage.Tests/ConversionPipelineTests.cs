@@ -193,7 +193,7 @@ public sealed class ConversionPipelineTests
     }
 
     [Fact]
-    public async Task Convert_FlacToWav_DecodesMediaFoundationSource()
+    public async Task Convert_FlacToWav_DecodesViaFfmpeg()
     {
         var flacPath = TestTools.ResolveTool("flac.exe");
         if (flacPath is null)

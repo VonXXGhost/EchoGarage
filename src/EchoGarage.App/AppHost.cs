@@ -131,9 +131,9 @@ public sealed class AppHost : IAsyncDisposable
                 return null;
             }
 
-            // 混入 CUE 缓存版本盐值，升级后自动淘汰旧版 StreamMediaFoundationReader 偏移错误产生的 CUE 波形缓存，
+            // 混入 CUE 缓存版本盐值，升级后自动淘汰旧版解码器偏移错误产生的 CUE 波形缓存，
             // 同时不影响普通单曲的波形缓存命中。
-            const long cueStampSalt = 0x43554532L;
+            const long cueStampSalt = 0x43554533L;
             var combinedLength = audioInfo.Length
                 ^ (cueInfo.Length * 31L)
                 ^ (resolved.Track.Start.Ticks * 397L)
@@ -203,7 +203,7 @@ public sealed class AppHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// Warms Media Foundation, WASAPI and the SQLite connection pool on a background
+    /// Warms FFmpeg, WASAPI and the SQLite connection pool on a background
     /// thread so the first user action (play, seek, playlist switch) feels instant.
     /// </summary>
     public void StartWarmup()

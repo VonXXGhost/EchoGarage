@@ -32,7 +32,8 @@ TagLib 写入同一文件时无法获得写访问，于是标签保存失败。�
 - 用 `FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)`
   打开文件，允许其他代码/进程同时读取，并允许替换或删除该文件；
 - `.wav` 用 `WaveFileReader(stream)`，`.aiff/.aif` 用 `AiffFileReader(stream)`，
-  其余格式（mp3 / m4a / aac / flac / wma 等）用 `StreamMediaFoundationReader(stream, settings)`；
+  其余格式（mp3 / m4a / aac / alac / flac / opus / ogg / ape / wma 等）自 2026-12-12（ADR-037）起由
+  `FfmpegAudioReader` 经自定义 `AVIOContext` 回调读取上述共享 `FileStream`（此前曾使用 `StreamMediaFoundationReader`）；
 - 外层用 `SampleChannel(reader, forceStereo: true)` 统一转成 32-bit float 立体声，
   对外提供 `WaveFormat` / `TotalTime` / `CurrentTime` / `Read(float[])`。
 
@@ -107,5 +108,7 @@ TagLib 写入同一文件时无法获得写访问，于是标签保存失败。�
 - 同目录临时文件在进程崩溃时可能残留（文件名含 `.echogarage-` 前缀），需手动删除；
   正常路径与异常路径都会在 `finally` 中清理。
 - `File.Replace` 失败回退 `File.Move` 仍失败时，会抛出原始写入错误并计入失败汇总。
-- Media Foundation 流式读取需要 Windows 10+（与现有播放器要求一致）。
+- 2026-12-12（ADR-037）：非 WAV/AIFF 解码器由 Media Foundation 迁移为内置 Audio-Only LGPL FFmpeg 7.1.6，
+  仍通过自定义 `AVIOContext` 绑定 `FileShare.ReadWrite | FileShare.Delete` 的共享 `FileStream`，
+  不依赖系统 Media Foundation，且同样支持 FLAC / ALAC / APE / Opus / OGG / MP3 播放中无中断写入标签。
 - 共享句柄方案要求所有播放路径都使用 `SharedAudioFileReader`；未来新增播放后端时需保持该约束。

@@ -9,7 +9,7 @@
 
 ## 决策
 
-1. 解码：`SharedAudioFileReader`（ADR-020；WAV/AIFF 原生解码，其余格式走 Media Foundation），
+1. 解码：`SharedAudioFileReader`（ADR-020 / ADR-037；WAV/AIFF 原生解码，其余全部格式走内置 Audio-Only LGPL FFmpeg 7.1.6 `FfmpegAudioReader`），
    统一得到 `ISampleProvider`（float）。
 2. 输出链路：
    `SharedAudioFileReader → 可视化抽头（ADR-023 §6，可选）→ WdlResamplingSampleProvider（必要时）→ 声道转换
@@ -23,8 +23,8 @@
 5. 跳转：停止并重建输出链路（避免 WASAPI 已缓冲的旧音频继续播放），把解码器定位到目标时间后再启动。
    播放位置由解码器 `CurrentTime` 报告，UI 用 200ms 定时器刷新。
 6. 音量：在采样域用 `VolumeSampleProvider`，共享/独占行为一致。
-7. 预热：窗口显示后在后台线程调用 `MediaFoundationApi.Startup()`、取一次默认设备与 `MixFormat`、
-   打开一次 SQLite 连接，降低首次播放 / 首次设备枚举的等待。
+7. 预热：窗口显示后在后台线程预加载内置 FFmpeg 共享库并记录版本、取一次默认设备与 `MixFormat`、
+   打开一次 SQLite 连接，降低首次播放 / 首次设备枚举的等待（不再初始化 Media Foundation）。
 8. 设备枚举与输出重建都在后台或延迟执行，不在启动关键路径上；切换输出设备 / 模式会立即在后台
    重建输出并从原位置续播（见 ADR-032），不再等到下次播放；暂停状态下只释放输出，
    恢复播放时再按新配置重建。
@@ -51,4 +51,5 @@
 - 2026-11-22：§8 原“切换输出在下次播放（或下一次 Load）生效”按 ADR-032 修订为播放中在后台
   重建输出并从原位置续播；设备热插拔检测与“上次使用的设备”记忆见 ADR-032。
 - 2026-12-02：§4 原“独占模式候选格式全部失败返回明确错误”修订为：所有独占候选均失败时，不改写用户的
-  独占偏好设置，临时回退到共享模式继续播放，记录 `Warn` 日志并通过状态栏提示；仅当共享模式回退也失败时才报错。
+  独占偏好设置，临时回退到共享模式继续播放，记录 `Warn` 日志并通过状态栏提示；仅当共享回退也失败时才报错。
+- 2026-12-12（ADR-037）：§1 与 §7 解码后端由 Windows Media Foundation 替换为内置 Audio-Only LGPL FFmpeg 7.1.6（`FfmpegAudioReader`），后台预热改为预加载 FFmpeg 动态库并移除 `MediaFoundationApi.Startup()`。

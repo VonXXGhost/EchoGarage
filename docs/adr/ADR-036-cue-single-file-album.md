@@ -85,10 +85,10 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
 - **分轨播放**：`Infrastructure/Audio/CueSegmentReader` 实现 `ISampleAudioReader`（`WaveFormat` /
   `TotalTime` / `CurrentTime` / `Read` / `Dispose`），内部包住 `SharedAudioFileReader`；`WasapiAudioPlayer`
   与 `WaveformAnalyzer` 均经由 `AudioReaderFactory` 创建读取器。
-- **Media Foundation 精确寻址**：新增 `Infrastructure/Audio/AccurateMediaFoundationReader` 替代
-  `StreamMediaFoundationReader` 供播放、波形与转换复用：在首次非零寻址前预热一次 `ReadSample`
-  （规避 Windows MF FLAC 源在首次读样前忽略 `SetCurrentPosition` 导致播放与波形从第一轨开始的缺陷），
-  并按 `ReadSample` 返回的实际呈现时间戳裁剪前置 preroll 帧，消除 FLAC `SEEKTABLE` 关键帧偏移（最长约 10 s）。
+- **统一精确寻址解码（2026-12-12 按 ADR-037 修订）**：初版曾新增 `AccurateMediaFoundationReader` 绕过 Windows MF
+  FLAC 的首次 seek 忽略与 `SEEKTABLE` 偏移；2026-12-12 起已彻底移除 `AccurateMediaFoundationReader`，统一由内置
+  Audio-Only LGPL FFmpeg 7.1.6（`FfmpegAudioReader`）提供样本级精确寻址，同时一并支持 **CUE + APE / ALAC / OGG / Opus**
+  单文件专辑的分轨播放、波形与单轨格式转换（`CueSheetRegistry.GetProbe` 支持在 TagLib 缺失时回退 FFmpeg 探测）。
 - **波形缓存**：`FileWaveformCache` 通过 `WaveformSourceStamp` 校验音频文件、`.cue` 文件与分轨起止区间，
   离线或外部修改 `.cue` 时自动失效重算。
 - **单轨/批量格式转换**：`MediaDecoder.OpenSegment` 按分轨精确样本数解码导出（保留原生位深与 float32 精度）；
@@ -131,7 +131,7 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
 
 - 是否需要在后续版本支持“编辑 CUE 内分轨标签”（写回 `.cue` 文本）？本次只读。
 - `.cue` 同目录的 `cover.jpg` / `folder.jpg` 已由现有封面规则覆盖；是否支持 CUE 内 `REM COVER` 之类扩展？
-- APE / WV 等 CUE 常见整轨格式目前不在播放扩展名内，是否需要随解码能力另行评估。
+- APE 已随 ADR-037 纳入原生支持并打通 CUE+APE 播放、波形与单轨转换；WavPack（`.wv`）等小众整轨格式未来如需支持可在现有 FFmpeg 基础上按需开放扩展名与标签验证。
 
 ## 6. 实施与验证
 

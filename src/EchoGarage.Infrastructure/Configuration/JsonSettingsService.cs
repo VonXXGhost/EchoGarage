@@ -197,6 +197,10 @@ public sealed class JsonSettingsService : ISettingsService
         {
             settings.OutputMode = OutputMode.Shared;
         }
+        if (!Enum.IsDefined(settings.SeekBarMode))
+        {
+            settings.SeekBarMode = SeekBarMode.Waveform;
+        }
         settings.WindowWidth = Math.Clamp(settings.WindowWidth, 960, 10000);
         settings.WindowHeight = Math.Clamp(settings.WindowHeight, 600, 10000);
         settings.SidebarWidth = Math.Clamp(settings.SidebarWidth, 170, 420);

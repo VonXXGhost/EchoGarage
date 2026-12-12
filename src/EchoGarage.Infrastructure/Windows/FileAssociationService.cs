@@ -20,7 +20,7 @@ public sealed class FileAssociationService
     public const string DefaultDisplayName = "EchoGarage";
 
     public static readonly IReadOnlyList<string> AudioExtensions =
-        [".mp3", ".flac", ".wav", ".m4a", ".aac", ".aiff", ".wma", ".mp4"];
+        [".mp3", ".flac", ".wav", ".m4a", ".aac", ".aiff", ".wma", ".mp4", ".ogg", ".opus", ".ape"];
 
     private readonly IRegistryStore _store;
     private readonly IAppLogger? _logger;

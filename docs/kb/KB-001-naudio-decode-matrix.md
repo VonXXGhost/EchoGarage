@@ -16,23 +16,21 @@
 
 | 扩展名 | 解码器 | 备注 |
 | --- | --- | --- |
-| `.wav` | `WaveFileReader`（NAudio 原生） | 不依赖 Media Foundation |
-| `.aiff` / `.aif` | `AiffFileReader`（NAudio 原生） | 不依赖 Media Foundation |
-| `.mp3` / `.m4a` / `.aac` / `.flac` / `.wma` / 其它 | `StreamMediaFoundationReader` | 统一走 Windows Media Foundation |
+| `.wav` | `WaveFileReader`（NAudio 原生 + `ExtensibleFormatNormalizer`） | 不依赖外部库；支持 24-bit `WAVE_FORMAT_EXTENSIBLE` |
+| `.aiff` / `.aif` | `AiffFileReader`（NAudio 原生） | 不依赖外部库 |
+| `.flac` / `.mp3` / `.m4a`（AAC & ALAC）/ `.aac` / `.mp4` / `.opus` / `.ogg` / `.ape` / `.wma` / 其它 | `FfmpegAudioReader`（内置 Audio-Only LGPL FFmpeg 7.1.6） | 经 `AVIOContext` 绑定共享 `FileStream`，彻底脱离 Windows Media Foundation（ADR-037） |
 
 - 共享打开的收益：播放期间标签写入器可以把新内容写到临时文件后原子替换原文件，而不必中断播放
-  （见 ADR-020）。旧文档中“mp3 走 `Mp3FileReader`/ACM、`AudioFileReader` 内部再选解码器”的描述
-  已不适用于播放路径；`AudioFileReader` 目前只在波形分析器（`WaveformAnalyzer`）等离线读取处使用。
-- 所有非 wav/aiff 格式都依赖 Windows Media Foundation：精简版系统缺少对应 MF 解码器时会失败，
-  需要后续可选地引入第三方解码器（如 FlacBox / FFmpeg）。
-- 解码后统一过 `SampleChannel`（float 输出），再由播放器按共享/独占模式重采样为设备格式。
+  （见 ADR-020）。播放、波形、BPM、响度与格式转换已统一经由 `SharedAudioFileReader` / `MediaDecoder` 使用同一套底层解码。
+- 彻底脱离系统 Media Foundation：内置 `tools\ffmpeg\`（`avutil-59` / `swresample-5` / `avcodec-61` / `avformat-61` + `echogarage_ffmpeg.dll`，共 ~3.18 MB，零 MinGW 运行库依赖）保证 Win10 / Win11 / 精简版系统解码与精确寻址行为完全一致。
+- 解码直接输出交错 32-bit float 并保留源采样率、原始声道布局与无损位深，再由播放器按共享/独占模式重采样为设备格式。
 
 ## 2. 设备枚举与预热
 
 - 设备枚举使用 `MMDeviceEnumerator`，读取 `AudioClient.MixFormat`。2026-11-09 实测默认设备
   MixFormat = IEEE float 32-bit / 48kHz / 2ch。
-- `Warmup()`：`MediaFoundationApi.Startup()` + 枚举默认输出端点并读取 `MixFormat`，
-  日志 `Audio warmup completed (<设备>).`；首次播放慢、之后快，预热很有价值（ADR-009）。
+- `Warmup()`：后台按依赖拓扑顺序预加载 `tools\ffmpeg\` 共享库并记录版本、枚举默认输出端点并读取 `MixFormat`，
+  日志 `Audio warmup completed (<设备>; FFmpeg 7.1.6 ...).`（实测约 30 ms，不再调用 `MediaFoundationApi.Startup()`）。
 - 共享模式直接用设备 MixFormat；独占模式优先源采样率，再依次尝试 48k/44.1k/96k/32k。
 
 ## 3. 陷阱
@@ -63,7 +61,7 @@
   ```csharp
   var tag = file.GetTag(TagLib.TagTypes.Id3v2, create: true);
   ```
-  不同扩展名对应：mp3/aiff → Id3v2；flac → Xiph；m4a/mp4 → Apple；wma → Asf；wav → Id3v2（RIFF 内嵌块）。
+  不同扩展名对应：mp3/aiff/wav → Id3v2；flac/ogg/opus → Xiph；m4a/mp4 → Apple；wma → Asf；ape → Ape（APEv2）。
 - 某些格式（如原始 ADTS `.aac`）不支持写入标签；此时应抛出明确异常而不是静默丢弃。
 
 ### 4.1 实测差异
@@ -72,6 +70,14 @@
 - **FLAC**：Vorbis Comment + `METADATA_BLOCK_PICTURE` 正常工作；ffmpeg 生成的封面可被读取。
 - **MP3**：带内嵌封面时，TagLib 读出的 Duration 可能明显大于实际音频（测试文件 24.1 s vs 播放器 12 s）。
   因此界面显示时长应以扫描值/播放器值为准，TagLib 只用于元数据；同一文件再次扫描会使用缓存值。
+- **ALAC（`.m4a`）**：TagLib# 2.3 的 `MimeType` 仍是 `taglib/m4a`，需通过 `file.Properties.Codecs` 中的
+  `IsoAudioSampleEntry.Description`（含 `alac`）识别为 `ALAC`（且 `Codecs` 枚举可能含 `null` 项，必须判空）；
+  TagLib# 对 ALAC 常返回 `AudioBitrate = 0` 与 `BitsPerSample = 0`，`TagLibTagService` 分别按文件体积/时长估算码率、
+  在详情读取时经 `FfmpegAudioReader.TryProbe` 补全无损位深。
+- **Opus / OGG Vorbis（`.opus` / `.ogg`）**：TagLib# 2.3 使用 `XiphComment` 读写标准字段、详细 `DATE`、小数 `BPM`
+  与 `METADATA_BLOCK_PICTURE` 封面；Opus 的 `AudioBitrate` 同样常为 0，已用文件体积/时长估算补齐。
+- **APE（`.ape`）**：TagLib# 2.3 支持 Monkey's Audio `TagLib.Ape.Tag`（APEv2），支持文本字段、详细 `Year`/`Date`、
+  小数 `BPM`、`Cover Art (Front)` 封面与自定义额外文本项（`AdditionalTagKinds.Ape`）。
 - **M4A**：`Tag.Year` 仍常为 0（iTunes 的 `©day` 存的是日期字符串，TagLib 未映射到 `Year`）。
   **本项目已实现年份原文读取**：`TagLibTagService.ReadYearText` 依次读 Apple `©day` → ID3v2 `TDRC`
   （其次 `TYER`）→ Xiph `DATE`（其次 `YEAR`）→ ASF `WM/Year`，写回时保持原字段格式
@@ -152,3 +158,4 @@
   按 `SharedAudioFileReader` 重写解码矩阵（wav/aiff 原生，其余含 mp3 走 Media Foundation，
   MF 启动预热）；环境版本更新为 runtime 10.0.15；M4A 年份改为“已实现（读 Apple `©day`）”，
   删除“后续应读取”；中文测试示例改为 dummy 值；补充扫描 `Average | PictureLazy` 的代码位置。
+- 2026-12-12（ADR-037）：更新 §1 解码矩阵与 §2 预热（全面迁至内置 Audio-Only LGPL FFmpeg 7.1.6，彻底移除 Media Foundation），补充 §4 中 ALAC / Opus / OGG / APE 的 TagLib# 2.3 实测差异与回退策略。

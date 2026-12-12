@@ -19,6 +19,10 @@
 > 仍替换为 `_`。转换完成 / 取消的提示不再另弹 `MessageBox`，改为在 `ConversionProgressWindow` 内原地展示：
 > 标题切换为“转换完成 / 转换已取消”，列表逐行给出 `源文件 → 转换后文件名` 与状态，底部一行汇总。
 > §4 的清洗条目与 §8 的窗口描述已按 2026-11-27 行为更新；格式、模板占位符、冲突策略等决策不变。
+>
+> **2026-12-12 修订（ADR-037，owner 已批准）**：`MediaDecoder` 的非 WAV/AIFF 解码后端由 Windows Media Foundation
+> 替换为内置 Audio-Only LGPL FFmpeg 7.1.6（`FfmpegAudioReader`），同时新增 ALAC / Opus / OGG / APE 输入格式与真实
+> 无损源位深 / 声道掩码透传；外部编码器策略（FLAC / LAME / SSRC 随包附带、Nero AAC 自备）保持不变。
 
 ## 背景
 
