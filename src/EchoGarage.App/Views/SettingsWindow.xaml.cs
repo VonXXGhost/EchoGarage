@@ -76,7 +76,7 @@ public partial class SettingsWindow : ThemedWindow
             }
         }
 
-        var version = assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+        var version = assembly.GetName().Version?.ToString(3) ?? "1.0.1";
         return $"EchoGarage v{version}";
     }
 
