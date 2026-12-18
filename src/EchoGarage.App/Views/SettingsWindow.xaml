@@ -1059,6 +1059,31 @@
                                     HorizontalAlignment="Left" Margin="0,10,0,0" Click="OnCopyDataPathsClick" />
                         </StackPanel>
                     </Border>
+
+                    <!-- Playback duration statistics -->
+                    <TextBlock Text="播放时长统计" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                    <Border Background="{DynamicResource PanelBackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="6" Padding="14">
+                        <StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="90" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="累计播放" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <TextBlock x:Name="TotalPlaybackDurationText" Grid.Column="1" Text="读取中…"
+                                           FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                            </Grid>
+                            <TextBlock x:Name="PlaybackDurationDetailText"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11.5"
+                                       Margin="90,4,0,0" TextWrapping="Wrap" />
+                            <CheckBox x:Name="RecordPlaybackStatsCheck"
+                                      Content="记录软件真实播放时长"
+                                      Margin="0,12,0,0" Click="OnToggleRecordPlaybackStats" />
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
                 </StackPanel>
                 <TextBlock x:Name="NoSettingsMatchText"

@@ -30,6 +30,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     private readonly IAppLogger _logger;
     private readonly IAudioSampleSink? _sampleSink;
     private readonly CueSheetRegistry? _cueSheets;
+    private readonly IPlaybackDurationSink? _durationSink;
 
     private WasapiOut? _output;
     private ISampleAudioReader? _reader;
@@ -84,11 +85,13 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     public WasapiAudioPlayer(
         IAppLogger logger,
         IAudioSampleSink? sampleSink = null,
-        CueSheetRegistry? cueSheets = null)
+        CueSheetRegistry? cueSheets = null,
+        IPlaybackDurationSink? durationSink = null)
     {
         _logger = logger;
         _sampleSink = sampleSink;
         _cueSheets = cueSheets;
+        _durationSink = durationSink;
     }
 
     public event EventHandler<AudioPlaybackStateChangedEventArgs>? StateChanged;
@@ -1107,7 +1110,10 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                         bufferMilliseconds: 500,
                         prebufferMilliseconds: 60,
                         enableMmcss: true,
-                        startImmediately: false);
+                        startImmediately: false,
+                        durationSink: _durationSink,
+                        shouldCountDuration: () => volumeProvider is null || volumeProvider.TargetGain > 0f,
+                        durationAccountingEnabled: false);
 
                     volumeProvider = new SmoothVolumeSampleProvider(bufferedProvider, (float)_volume);
                     IWaveProvider waveProvider = CreateWaveProvider(volumeProvider, format);
@@ -1122,6 +1128,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     readerAdvanced = true;
                     bufferedProvider.Start();
                     bufferedProvider.WaitForInitialPrebuffer(200);
+                    bufferedProvider.SetDurationAccountingEnabled(true);
                     output.Play();
                     _output = output;
                     _bufferedProvider = bufferedProvider;
@@ -1217,6 +1224,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     var decodeStopped = true;
                     if (bufferedProvider is not null)
                     {
+                        bufferedProvider.SetDurationAccountingEnabled(false);
                         try
                         {
                             decodeStopped = bufferedProvider.DisposeAndWait(DecodeStopTimeout);

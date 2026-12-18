@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
@@ -6,6 +7,8 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using EchoGarage.App.ViewModels;
+using EchoGarage.Core.Models;
+using EchoGarage.Core.Services;
 
 namespace EchoGarage.App.Views;
 
@@ -14,8 +17,10 @@ public partial class SettingsWindow : ThemedWindow
     private readonly AppHost _host;
     private readonly MainViewModel _vm;
     private readonly DispatcherTimer _saveDebounceTimer;
+    private readonly DispatcherTimer _playbackStatsTimer;
     private readonly CancellationTokenSource _windowCts = new();
     private bool _pendingDebouncedSave;
+    private bool _refreshingPlaybackStats;
     private bool _closed;
 
     public SettingsWindow(AppHost host, MainViewModel vm)
@@ -30,6 +35,12 @@ public partial class SettingsWindow : ThemedWindow
             OnSaveDebounceTick,
             Dispatcher);
         _saveDebounceTimer.Stop();
+        _playbackStatsTimer = new DispatcherTimer(
+            TimeSpan.FromSeconds(1),
+            DispatcherPriority.Background,
+            OnPlaybackStatsTimerTick,
+            Dispatcher);
+        _playbackStatsTimer.Stop();
         Populate();
     }
 
@@ -51,6 +62,8 @@ public partial class SettingsWindow : ThemedWindow
         DataDirText.Text = $"数据库：{_host.Paths.DatabaseFile}";
         DataPathText.Text = $"配置目录：{_host.Paths.ConfigDirectory}\n" +
                             $"数据目录：{_host.Paths.DataDirectory}";
+        RecordPlaybackStatsCheck.IsChecked = settings.RecordPlaybackDurationStats;
+        _ = RefreshPlaybackStatsAsync();
         RefreshFolders();
         PopulateHotkeys();
         PopulateEncoders();
@@ -132,6 +145,12 @@ public partial class SettingsWindow : ThemedWindow
         PageLibrary.Visibility = tag == "Library" ? Visibility.Visible : Visibility.Collapsed;
         PageFiles.Visibility = tag == "Files" ? Visibility.Visible : Visibility.Collapsed;
         PageAbout.Visibility = tag == "About" ? Visibility.Visible : Visibility.Collapsed;
+        UpdatePlaybackStatsTimerState();
+        if (PageAbout.Visibility == Visibility.Visible)
+        {
+            _ = RefreshPlaybackStatsAsync();
+        }
+
         SettingsPageScroll?.ScrollToTop();
     }
 
@@ -213,6 +232,12 @@ public partial class SettingsWindow : ThemedWindow
         }
 
         NoSettingsMatchText.Visibility = totalMatchedGroups == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdatePlaybackStatsTimerState();
+        if (PageAbout.Visibility == Visibility.Visible)
+        {
+            _ = RefreshPlaybackStatsAsync();
+        }
+
         SettingsPageScroll?.ScrollToTop();
     }
 
@@ -313,6 +338,120 @@ public partial class SettingsWindow : ThemedWindow
         }
     }
 
+    private void OnToggleRecordPlaybackStats(object sender, RoutedEventArgs e)
+    {
+        var enabled = RecordPlaybackStatsCheck.IsChecked == true;
+        _host.Settings.Current.RecordPlaybackDurationStats = enabled;
+        _host.PlaybackStats.IsEnabled = enabled;
+        SaveSettings();
+        UpdatePlaybackStatsTimerState();
+        _ = RefreshPlaybackStatsAsync();
+    }
+
+    private void UpdatePlaybackStatsTimerState()
+    {
+        if (_closed || PageAbout is null)
+        {
+            _playbackStatsTimer.Stop();
+            return;
+        }
+
+        if (PageAbout.Visibility == Visibility.Visible &&
+            _host.PlaybackStats.IsEnabled &&
+            !_host.PlaybackStats.IsSuppressed)
+        {
+            if (!_playbackStatsTimer.IsEnabled)
+            {
+                _playbackStatsTimer.Start();
+            }
+        }
+        else
+        {
+            _playbackStatsTimer.Stop();
+        }
+    }
+
+    private void OnPlaybackStatsTimerTick(object? sender, EventArgs e)
+    {
+        if (_closed || PageAbout.Visibility != Visibility.Visible)
+        {
+            _playbackStatsTimer.Stop();
+            return;
+        }
+
+        if (_host.Player.State == AudioPlaybackState.Playing)
+        {
+            _ = RefreshPlaybackStatsAsync();
+        }
+    }
+
+    private async Task RefreshPlaybackStatsAsync()
+    {
+        if (_closed || _refreshingPlaybackStats)
+        {
+            return;
+        }
+
+        _refreshingPlaybackStats = true;
+        try
+        {
+            var summary = await _host.PlaybackStats.GetSummaryAsync(_windowCts.Token);
+            if (_closed)
+            {
+                return;
+            }
+
+            TotalPlaybackDurationText.Text = PlaybackDurationLedger.FormatTotalDuration(summary.TotalDurationMs);
+            PlaybackDurationDetailText.Text = FormatPlaybackDurationDetail(summary);
+        }
+        catch (OperationCanceledException)
+        {
+            // Window closed while loading stats.
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Warn($"Loading playback duration summary failed: {ex.Message}");
+            if (!_closed)
+            {
+                TotalPlaybackDurationText.Text = "读取失败";
+                PlaybackDurationDetailText.Text = "无法读取统计文件，详情请查看日志。";
+            }
+        }
+        finally
+        {
+            _refreshingPlaybackStats = false;
+        }
+    }
+
+    private static string FormatPlaybackDurationDetail(PlaybackDurationSummary summary)
+    {
+        if (summary.ActiveDays <= 0)
+        {
+            if (summary.IsSuppressed)
+            {
+                return "当前为诊断启动模式，本次会话不记录播放时长。";
+            }
+
+            return summary.IsTrackingEnabled
+                ? "尚无播放记录，播放音频时将按本地自然日自动累计。"
+                : "已暂停记录；勾选下方选项后将按本地自然日自动累计。";
+        }
+
+        var firstDate = summary.FirstRecordedDate?.ToString(PlaybackDurationLedger.DateKeyFormat, CultureInfo.InvariantCulture) ?? string.Empty;
+        var detail = $"今日 {PlaybackDurationLedger.FormatTotalDuration(summary.TodayDurationMs)} · " +
+                     $"已记录 {summary.ActiveDays} 天（自 {firstDate} 起）";
+        if (summary.IsSuppressed)
+        {
+            detail += " · 诊断模式暂停记录";
+        }
+        else if (!summary.IsTrackingEnabled)
+        {
+            detail += " · 已暂停记录";
+        }
+
+        return detail;
+    }
+
     private void OnCopyDataPathsClick(object sender, RoutedEventArgs e)
     {
         try
@@ -367,6 +506,7 @@ public partial class SettingsWindow : ThemedWindow
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        _playbackStatsTimer.Stop();
         _saveDebounceTimer.Stop();
         if (_pendingDebouncedSave)
         {
@@ -378,6 +518,7 @@ public partial class SettingsWindow : ThemedWindow
     protected override void OnClosed(EventArgs e)
     {
         _closed = true;
+        _playbackStatsTimer.Stop();
         _windowCts.Cancel();
         _windowCts.Dispose();
         base.OnClosed(e);

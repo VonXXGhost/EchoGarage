@@ -40,6 +40,7 @@ public sealed class AppPaths
         LogsDirectory = System.IO.Path.Combine(DataDirectory, "Logs");
         SettingsFile = System.IO.Path.Combine(ConfigDirectory, "settings.json");
         DatabaseFile = System.IO.Path.Combine(DataDirectory, "library.db");
+        PlaybackStatsFile = System.IO.Path.Combine(DataDirectory, "playback-stats.json");
     }
 
     /// <summary>Root folder that contains <c>config</c> and <c>data</c>.</summary>
@@ -59,6 +60,8 @@ public sealed class AppPaths
     public string LogsDirectory { get; }
     public string SettingsFile { get; }
     public string DatabaseFile { get; }
+    /// <summary>独立按日播放时长统计账本文件，随数据目录持久保留，与媒体库缓存及配置导出解耦。</summary>
+    public string PlaybackStatsFile { get; }
 
     public void EnsureCreated()
     {

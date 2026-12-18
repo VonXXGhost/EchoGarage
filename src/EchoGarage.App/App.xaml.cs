@@ -39,7 +39,8 @@ public partial class App : Application
 
         try
         {
-            Host = new AppHost();
+            var suppressPlaybackStats = _isDiagnosticCapture || HasSwitch(e.Args, "--play-file");
+            Host = new AppHost(suppressPlaybackStats: suppressPlaybackStats);
             await Host.InitializeAsync();
             ThemeManager.Apply(Host.Settings.Current.Theme);
             Host.Logger.Info($"Theme applied: {Host.Settings.Current.Theme}");

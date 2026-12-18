@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using EchoGarage.Core.Abstractions;
+using EchoGarage.Core.Services;
 using NAudio.Wave;
 
 namespace EchoGarage.Infrastructure.Audio;
@@ -24,6 +25,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     private readonly Action<TimeSpan> _seekSource;
     private readonly TimeSpan _totalDuration;
     private readonly IAudioSampleSink? _sampleSink;
+    private readonly IPlaybackDurationSink? _durationSink;
+    private readonly Func<bool>? _shouldCountDuration;
     private readonly Action? _onBeforeResumeFromSeek;
     private readonly IAppLogger? _logger;
     private readonly bool _enableMmcss;
@@ -34,6 +37,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     private readonly float[] _decodeChunk;
     private readonly int _prebufferSamples;
     private readonly int _chunkSamples;
+    private PlaybackFrameClock _durationClock;
+    private volatile bool _durationAccountingEnabled;
 
     private readonly AutoResetEvent _decodeWakeEvent = new(false);
     private readonly ManualResetEventSlim _initialReadyEvent = new(false);
@@ -77,7 +82,10 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         int bufferMilliseconds = 500,
         int prebufferMilliseconds = 60,
         bool enableMmcss = false,
-        bool startImmediately = true)
+        bool startImmediately = true,
+        IPlaybackDurationSink? durationSink = null,
+        Func<bool>? shouldCountDuration = null,
+        bool durationAccountingEnabled = true)
     {
         _sourceFactory = sourceFactory ?? throw new ArgumentNullException(nameof(sourceFactory));
         _seekSource = seekSource ?? throw new ArgumentNullException(nameof(seekSource));
@@ -87,6 +95,10 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         _anchorTime = ClampPosition(initialPosition, totalDuration);
         _totalDuration = totalDuration > TimeSpan.Zero ? totalDuration : TimeSpan.Zero;
         _sampleSink = sampleSink;
+        _durationSink = durationSink;
+        _shouldCountDuration = shouldCountDuration;
+        _durationClock = new PlaybackFrameClock(_sampleRate);
+        _durationAccountingEnabled = durationAccountingEnabled;
         _onBeforeResumeFromSeek = onBeforeResumeFromSeek;
         _logger = logger;
         _enableMmcss = enableMmcss;
@@ -116,6 +128,9 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             Start();
         }
     }
+
+    /// <summary>启用 / 停用真实播放时长累计（用于规避 WASAPI 协商重试阶段预拉缓冲产生虚假计时）。</summary>
+    public void SetDurationAccountingEnabled(bool enabled) => _durationAccountingEnabled = enabled;
 
     /// <summary>启动后台预解码线程（配合 <c>startImmediately: false</c> 在 WASAPI Init 成功后延迟启动）。</summary>
     public void Start()
@@ -407,6 +422,16 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         if (toCopy > 0)
         {
             _sampleSink?.Write(buffer, offset, toCopy);
+            if (_durationSink is not null &&
+                _durationAccountingEnabled &&
+                (_shouldCountDuration is null || _shouldCountDuration()))
+            {
+                var ticks = _durationClock.AddFrames(toCopy / _channels);
+                if (ticks > 0)
+                {
+                    _durationSink.RecordRenderedTicks(ticks);
+                }
+            }
         }
 
         if (toCopy < requested)

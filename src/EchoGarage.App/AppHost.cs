@@ -34,7 +34,7 @@ public sealed class AppHost : IAsyncDisposable
     private FileWaveformCache? _waveformCacheImpl;
     private FileCoverCache? _coverCacheImpl;
 
-    public AppHost(AppPaths? paths = null)
+    public AppHost(AppPaths? paths = null, bool suppressPlaybackStats = false)
     {
         Paths = paths ?? new AppPaths();
         Paths.EnsureCreated();
@@ -57,9 +57,13 @@ public sealed class AppHost : IAsyncDisposable
         Bpm = new BpmService(bpmAnalyzer, BpmCache, TagService, () => Settings.Current.Bpm, Logger, Media);
         Scanner = new LibraryScanner(LibraryRepository, TagService, Logger, CueSheets);
         Watcher = new LibraryFileWatcher(Logger);
+        // 独立按日播放时长统计（按真实渲染音频帧计数，与媒体库缓存及配置导出解耦）。
+        PlaybackStats = new JsonPlaybackDurationStatsService(Paths, Logger, suppressRecording: suppressPlaybackStats);
         // 播放可视化数据源（ADR-023）：播放器把解码后的样本喂给它，右栏控件按渲染帧拉取。
         _spectrumAnalyzer = new SpectrumAnalyzer(Logger);
-        Player = new WasapiAudioPlayer(Logger, _spectrumAnalyzer, CueSheets);
+        Player = new WasapiAudioPlayer(Logger, _spectrumAnalyzer, CueSheets, PlaybackStats);
+        Player.StateChanged += OnPlayerStateChanged;
+        Settings.Changed += OnSettingsChanged;
         // 输出设备热插拔监视（WASAPI 端点通知 + 兜底轮询），供界面自动刷新设备列表。
         DeviceMonitor = new WasapiAudioDeviceMonitor(Logger);
         Files = new FileOperationService(Logger);
@@ -97,6 +101,8 @@ public sealed class AppHost : IAsyncDisposable
     public IBpmService Bpm { get; }
     public ILibraryScanner Scanner { get; }
     public IFileWatcherService Watcher { get; }
+    /// <summary>按本地自然日独立记录的软件真实播放时长统计服务。</summary>
+    public IPlaybackDurationStatsService PlaybackStats { get; }
     public IAudioPlayer Player { get; }
     /// <summary>输出设备端点变化监视器（ADR-032）；界面订阅 <c>DevicesChanged</c> 自动刷新列表。</summary>
     public IAudioDeviceMonitor DeviceMonitor { get; }
@@ -157,6 +163,7 @@ public sealed class AppHost : IAsyncDisposable
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         await Settings.LoadAsync(cancellationToken);
+        PlaybackStats.IsEnabled = Settings.Current.RecordPlaybackDurationStats;
         App.Timeline.Mark("settings-loaded");
 
         await Database.InitializeAsync(cancellationToken);
@@ -289,6 +296,24 @@ public sealed class AppHost : IAsyncDisposable
             catch (Exception ex)
             {
                 Logger.Warn($"Database warmup failed: {ex.Message}");
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            try
+            {
+                await PlaybackStats.WarmupAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Playback duration stats warmup failed: {ex.Message}");
             }
 
             if (token.IsCancellationRequested)
@@ -436,10 +461,24 @@ public sealed class AppHost : IAsyncDisposable
             Logger.Warn($"Saving settings on exit failed: {ex.Message}");
         }
 
+        Player.StateChanged -= OnPlayerStateChanged;
+        Settings.Changed -= OnSettingsChanged;
+
         SafeDispose(nameof(SystemMediaControls), SystemMediaControls);
         SafeDispose(nameof(DeviceMonitor), DeviceMonitor);
         SafeDispose(nameof(Watcher), Watcher);
         SafeDispose(nameof(Player), Player);
+        // 必须在 Player.Dispose() 停掉 WASAPI 渲染线程后再做最后一次同步刷盘，确保不漏最后一段播放。
+        try
+        {
+            PlaybackStats.FlushImmediately();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Flushing playback duration stats on exit failed: {ex.Message}");
+        }
+
+        SafeDispose(nameof(PlaybackStats), PlaybackStats);
         SafeDispose(nameof(Bpm), Bpm);
         SafeDispose(nameof(Spectrum), _spectrumAnalyzer);
         SafeDispose(nameof(CoverImages), CoverImages);
@@ -453,6 +492,16 @@ public sealed class AppHost : IAsyncDisposable
         {
             // Never throw during shutdown.
         }
+    }
+
+    private void OnPlayerStateChanged(object? sender, AudioPlaybackStateChangedEventArgs e)
+    {
+        PlaybackStats.NotifyPlaybackStateChanged(e.State);
+    }
+
+    private void OnSettingsChanged(object? sender, AppSettings settings)
+    {
+        PlaybackStats.IsEnabled = settings.RecordPlaybackDurationStats;
     }
 
     private void SafeDispose(string serviceName, IDisposable? disposable)

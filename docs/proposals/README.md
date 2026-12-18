@@ -11,7 +11,7 @@
 
 ## 当前状态
 
-- 当前没有待批准的提案。
+- [ADR-038：软件级按日真实播放时长统计](ADR-038-playback-duration-stats.md)（2026-12-18，待 owner 批准后移入 `docs/adr/` 并同步更新 `ADR-003` / `ADR-006` / `ADR-index.md`）
 
 2026-12-12 批准的 ADR-037（内置 Audio-Only LGPL FFmpeg 7.1.6 解码器并新增 ALAC / Opus / OGG / APE 支持）已移入
 `docs/adr/ADR-037-ffmpeg-audio-decoder-and-formats.md`（同步修订 ADR-001 / ADR-009 / ADR-017 / ADR-020 / ADR-036 与 KB-001），

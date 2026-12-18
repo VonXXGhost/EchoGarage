@@ -125,6 +125,9 @@ internal static class Diagnostics
         var settingsFilesWindow = new SettingsWindow(host, vm);
         settingsFilesWindow.SelectPage("Files");
         await CaptureWindowAsync(settingsFilesWindow, directory, "dialog-settings-files.png", main, host.Logger);
+        var settingsAboutWindow = new SettingsWindow(host, vm);
+        settingsAboutWindow.SelectPage("About");
+        await CaptureWindowAsync(settingsAboutWindow, directory, "dialog-settings-about.png", main, host.Logger);
         var dialogs = new DialogService(main, host);
 
         // 响度计算 / 调整（ADR-028）：实例化窗口即可验证 XAML 解析与布局，

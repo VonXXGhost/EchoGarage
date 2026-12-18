@@ -76,6 +76,12 @@ public sealed class AppSettings
     public List<ColumnPreset> ColumnPresets { get; set; } = ViewLayoutFactory.CreateBuiltInPresets();
     public bool AutoScanOnStartup { get; set; } = true;
 
+    /// <summary>
+    /// 是否按本地自然日记录软件真实播放时长（不区分歌曲，独立存放在 <c>data/playback-stats.json</c>）。
+    /// 关闭后停止累加，不会删除已记录的历史数据。
+    /// </summary>
+    public bool RecordPlaybackDurationStats { get; set; } = true;
+
     /// <summary>User-configured playback hotkeys (local and optional system-wide).</summary>
     public List<HotkeyBinding> Hotkeys { get; set; } = [];
 
