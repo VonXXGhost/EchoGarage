@@ -137,7 +137,7 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
 
         // 2. 提取 128-bin Log-Mel 频谱图（50 fps）
         progress?.Report(new BpmAnalysisProgress(0.28, "提取频谱特征"));
-        var (melData, frameCount) = MelSpectrogramMath.Compute(mono22k);
+        var (melData, frameCount) = MelSpectrogramMath.Compute(mono22k, cancellationToken);
         // 尽早释放整曲单声道数组，降低峰值内存。
         mono22k = [];
         Thread.Yield();

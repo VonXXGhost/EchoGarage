@@ -1,7 +1,7 @@
 # ADR-036：CUE 单文件专辑支持
 
-- 状态：Accepted（owner 2026-12-12 批准）
-- 日期：2026-12-12（2026-12-12 批准）
+- 状态：Accepted（owner 2026-12-12 批准；2026-12-18 修订增补同目录同主干扩展名回退）
+- 日期：2026-12-12（2026-12-18 修订）
 - 关联：ADR-003（文件是唯一真相）、ADR-004（播放列表模型）、ADR-007（文件监听与缓存失效）、
   ADR-009（WASAPI 音频管线）、ADR-010（缓存可用性失效条件）、ADR-015（波形进度条）、
   ADR-017（音频转换）、ADR-020（播放中文件写入）、ADR-021（文件操作）、ADR-028（响度）、
@@ -59,7 +59,8 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
   `DecoderFallback.ExceptionFallback` 严格尝试 Shift-JIS（932）与 GBK（936），两者皆可解时按假名 /
   半角片假名 / 汉字分布评分择优（避免 GBK 中文误解为 Shift-JIS 乱码），再回退 Big5（950）与
   Windows-1252；瞬时 IO 占用异常不写入负缓存。
-- 时长 / 码率 / 采样率 / 声道：由 `TagLib` 读取**音频文件**（按文件大小 + 修改时间缓存探测结果），
+- 音频物理文件解析与扩展名回退（2026-12-18 修订）：优先精确匹配 CUE 中 `FILE` 声明的路径；当声明文件不存在时（例如常见 EAC / CUETools 抓轨 CUE 仍保留 `FILE "Demo Album A.wav" WAVE` 而音频已转存为 `Demo Album A.flac` / `.ape`），`CueSheetRegistry.ResolveAudioPath` 按**无损优先**顺序（`.flac` → `.ape` → `.wav` → `.m4a` → `.aiff` → `.aif` → `.opus` → `.ogg` → `.mp3` → `.aac` → `.wma` → `.mp4`）在同目录匹配同名主干的受支持音频文件，并将实际路径写入 `ResolvedCueTrack.AudioPath`；仅在精确路径与回退均不存在时判定缺失并记 `Warn`。
+- 时长 / 码率 / 采样率 / 声道：由 `TagLib`（或回退 FFmpeg）读取解析后的实际音频文件（按文件大小 + 修改时间缓存探测结果），
   分轨时长 = `End - Start`；读取失败则该分轨不进入索引（并记 `Warn`）。
 - 封面仍走现有 `CoverKeyFactory`（专辑艺术家 + 专辑 → 整张共享），`CoverRequest` 传入**音频物理路径**，
   因此内嵌 / 同目录 `cover.jpg` 等规则不变。
@@ -78,7 +79,7 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
    的失效条目清理通过 `IMediaResolver.Exists` 判断，保留有效分轨。
 
 `FileSystemWatcher` 收到 CUE 变更时，失效该 CUE 的注册表缓存与分轨波形缓存，并重扫所在文件夹；
-收到被 CUE 引用的音频变更（含同目录与子目录引用）时，同样重扫 CUE 所在文件夹。
+收到被 CUE 引用的音频变更（含同目录、子目录引用以及经同主干扩展名回退命中的物理音频文件，包括其被删除/移走的瞬间）时，同样经 `FindCueSheetsForAudio` 识别并重扫 CUE 所在文件夹，确保扫描与批量导入均不把回退音频重复索引为独立音轨。
 
 ### 2.4 播放、波形与单轨格式转换
 

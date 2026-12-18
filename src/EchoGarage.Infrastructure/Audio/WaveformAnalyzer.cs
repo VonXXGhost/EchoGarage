@@ -2,7 +2,6 @@ using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
 using EchoGarage.Infrastructure.Cue;
-using NAudio.Dsp;
 
 namespace EchoGarage.Infrastructure.Audio;
 
@@ -21,6 +20,11 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
 
     /// <summary>每次从解码器读取的交错样本数（ADR-015 §6.10 的 4096 块口径，取 4 倍以摊薄调用开销）。</summary>
     private const int ReadBlockFrames = 16384;
+
+    private static readonly float[] HannWindowFloat = BuildHannWindowFloat();
+    private static readonly int[] FftBitReversal = BuildBitReversal(WaveformMath.FftSize);
+    private static readonly float[] FftTwiddleCos = BuildTwiddleCos(WaveformMath.FftSize);
+    private static readonly float[] FftTwiddleSin = BuildTwiddleSin(WaveformMath.FftSize);
 
     private readonly int _publishChunkColumns;
     private readonly CueSheetRegistry? _cueSheets;
@@ -54,40 +58,68 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
         }
 
         using var reader = AudioReaderFactory.Create(filePath, _cueSheets);
+        return AnalyzeReaderAsync(reader, progress, cancellationToken);
+    }
+
+    internal Task<WaveformPeaks> AnalyzeReaderAsync(
+        ISampleAudioReader reader,
+        IProgress<WaveformPeaks>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        cancellationToken.ThrowIfCancellationRequested();
+
         var sampleRate = reader.WaveFormat.SampleRate;
         var channels = Math.Max(1, reader.WaveFormat.Channels);
         var hop = WaveformMath.HopSize(sampleRate);
         var duration = reader.TotalTime;
+        var hasKnownDuration = duration > TimeSpan.Zero;
 
-        // 总列数由时长推算（缓存与渐进快照的 ColumnCount 必须一开始就稳定）。
-        var totalSamples = (long)Math.Round(duration.TotalSeconds * sampleRate);
-        var frameCount = totalSamples < WaveformMath.FftSize
-            ? 0
-            : (int)((totalSamples - WaveformMath.FftSize) / hop) + 1;
-        var columnCapacity = WaveformMath.ColumnCountForFrames(frameCount);
-
-        if (columnCapacity == 0)
+        int frameCount;
+        int columnCapacity;
+        if (hasKnownDuration)
         {
-            // 短于一个 FFT 窗口（46 ms）：没有可绘制的列，直接给出完成的空快照。
-            var empty = WaveformPeaks.Empty(duration, sampleRate);
-            progress?.Report(empty);
-            return Task.FromResult(empty);
+            // 总列数由时长推算（缓存与渐进快照的 ColumnCount 必须一开始就稳定）。
+            var totalSamples = (long)Math.Round(duration.TotalSeconds * sampleRate);
+            frameCount = totalSamples < WaveformMath.FftSize
+                ? 0
+                : (int)((totalSamples - WaveformMath.FftSize) / hop) + 1;
+            columnCapacity = WaveformMath.ColumnCountForFrames(frameCount);
+
+            if (columnCapacity == 0)
+            {
+                // 短于一个 FFT 窗口（46 ms）：没有可绘制的列，直接给出完成的空快照。
+                var empty = WaveformPeaks.Empty(duration, sampleRate);
+                progress?.Report(empty);
+                return Task.FromResult(empty);
+            }
+        }
+        else
+        {
+            // 容器未声明时长（TotalTime <= 0）：动态扩容缓冲，解码结束后按实际采样帧反算时长与列数。
+            frameCount = int.MaxValue;
+            columnCapacity = 0;
         }
 
-        var state = new AnalysisState(sampleRate, columnCapacity, duration);
-        var window = WaveformMath.CreateHannWindow();
-        var samples = new double[WaveformMath.FftSize];
-        var mono = new float[ReadBlockFrames];
+        var state = new AnalysisState(
+            sampleRate,
+            hasKnownDuration ? columnCapacity : 256,
+            duration,
+            growable: !hasKnownDuration);
+        var window = HannWindowFloat;
+        var work = new float[WaveformMath.FftSize + ReadBlockFrames];
         var interleaved = new float[ReadBlockFrames * channels];
 
         var buffered = 0;
+        var skipFrames = 0;
         var framesDone = 0;
+        var totalDecodedFrames = 0L;
         var nextPublish = _publishChunkColumns;
         // 渐进快照一律用固定窗口（−48…0 dB）：上限锁在 0 dBFS，已发布的列不会因为后续内容更响
         // 而整体变矮 / 变高，波形在生成过程中只会向右延伸（owner 2026-11-14 反馈）。
         var (streamingFloorDb, streamingCeilingDb) = WaveformMath.StreamingWindow();
 
-        while (framesDone < frameCount)
+        while (!hasKnownDuration || framesDone < frameCount)
         {
             var read = reader.Read(interleaved, 0, interleaved.Length);
             if (read <= 0)
@@ -101,51 +133,56 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
                 break;
             }
 
-            for (var frame = 0; frame < framesRead; frame++)
+            totalDecodedFrames += framesRead;
+
+            var inputStart = 0;
+            if (skipFrames > 0)
+            {
+                var toSkip = Math.Min(skipFrames, framesRead);
+                skipFrames -= toSkip;
+                inputStart = toSkip;
+            }
+
+            var copyFrames = framesRead - inputStart;
+            if (copyFrames > 0)
             {
                 if (channels == 1)
                 {
-                    mono[frame] = interleaved[frame];
+                    Array.Copy(interleaved, inputStart, work, buffered, copyFrames);
                 }
                 else
                 {
-                    var sum = 0f;
-                    var baseIndex = frame * channels;
-                    for (var channel = 0; channel < channels; channel++)
+                    var invChannels = 1f / channels;
+                    for (var frame = 0; frame < copyFrames; frame++)
                     {
-                        sum += interleaved[baseIndex + channel];
-                    }
+                        var sum = 0f;
+                        var baseIndex = (inputStart + frame) * channels;
+                        for (var channel = 0; channel < channels; channel++)
+                        {
+                            sum += interleaved[baseIndex + channel];
+                        }
 
-                    mono[frame] = sum / channels;
+                        work[buffered + frame] = sum * invChannels;
+                    }
                 }
+
+                buffered += copyFrames;
             }
 
-            var offset = 0;
+            var cursor = 0;
             var publishDue = false;
-            while (offset < framesRead && framesDone < frameCount)
+            while (buffered - cursor >= WaveformMath.FftSize && (!hasKnownDuration || framesDone < frameCount))
             {
-                var take = Math.Min(WaveformMath.FftSize - buffered, framesRead - offset);
-                Array.Copy(mono, offset, samples, buffered, take);
-                buffered += take;
-                offset += take;
-                if (buffered < WaveformMath.FftSize)
-                {
-                    break;
-                }
-
-                state.AddFrame(samples, window);
+                state.AddFrame(work.AsSpan(cursor, WaveformMath.FftSize), window);
                 framesDone++;
-
-                // 滑动窗口前进一个 hop。
-                Array.Copy(samples, hop, samples, 0, WaveformMath.FftSize - hop);
-                buffered = WaveformMath.FftSize - hop;
+                cursor += hop;
 
                 if (framesDone % WaveformMath.CancelCheckFrames == 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                if (state.Columns < nextPublish || state.Columns >= columnCapacity)
+                if (!hasKnownDuration || state.Columns < nextPublish || state.Columns >= columnCapacity)
                 {
                     continue;
                 }
@@ -155,6 +192,20 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
                 progress?.Report(state.CreateSnapshot(state.Columns, streamingFloorDb, streamingCeilingDb));
                 nextPublish += _publishChunkColumns;
                 publishDue = true;
+            }
+
+            // 每个读入块仅在结尾做一次极小尾段搬移（< FftSize）；若 hop >= FftSize（> 204.8 kHz），
+            // 直接清零 buffered 并用 skipFrames 跳过多余采样，彻底避免负长度拷贝。
+            if (cursor >= buffered)
+            {
+                skipFrames += cursor - buffered;
+                buffered = 0;
+            }
+            else if (cursor > 0)
+            {
+                var remaining = buffered - cursor;
+                Array.Copy(work, cursor, work, 0, remaining);
+                buffered = remaining;
             }
 
             if (publishDue)
@@ -167,6 +218,29 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
         // 奇数帧时最后一列只有一帧，仍需收尾。
         state.FlushPartialColumn();
 
+        if (!hasKnownDuration)
+        {
+            var resolvedDuration = totalDecodedFrames > 0 && sampleRate > 0
+                ? TimeSpan.FromSeconds((double)totalDecodedFrames / sampleRate)
+                : TimeSpan.Zero;
+            if (state.Columns == 0)
+            {
+                var empty = WaveformPeaks.Empty(resolvedDuration, sampleRate);
+                progress?.Report(empty);
+                return Task.FromResult(empty);
+            }
+
+            var resolvedWindow = WaveformMath.StretchWindow(state.CollectDecibels(state.Columns));
+            var resolvedFinal = state.CreateSnapshot(
+                state.Columns,
+                resolvedWindow.FloorDb,
+                resolvedWindow.CeilingDb,
+                columnCountOverride: state.Columns,
+                durationOverride: resolvedDuration);
+            progress?.Report(resolvedFinal);
+            return Task.FromResult(resolvedFinal);
+        }
+
         // 完成时用全曲 p5 / p99.5 重算所有高度并发布最终快照（owner 2026-11-14 的归一化策略：
         // 分析过程中锁死窗口、零重排，只在分析完成时做这一次整曲归一化）。这也是
         // “分块分析与整曲分析逐字节一致”的保证：最终结果不依赖此前发布过哪些前缀快照。
@@ -176,21 +250,77 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
         return Task.FromResult(final);
     }
 
+    private static float[] BuildHannWindowFloat()
+    {
+        var source = WaveformMath.CreateHannWindow();
+        var result = new float[source.Length];
+        for (var i = 0; i < source.Length; i++)
+        {
+            result[i] = (float)source[i];
+        }
+
+        return result;
+    }
+
+    private static int[] BuildBitReversal(int n)
+    {
+        var bits = (int)Math.Log2(n);
+        var table = new int[n];
+        for (var i = 0; i < n; i++)
+        {
+            var x = i;
+            var rev = 0;
+            for (var b = 0; b < bits; b++)
+            {
+                rev = (rev << 1) | (x & 1);
+                x >>= 1;
+            }
+
+            table[i] = rev;
+        }
+
+        return table;
+    }
+
+    private static float[] BuildTwiddleCos(int n)
+    {
+        var cos = new float[n / 2];
+        for (var k = 0; k < cos.Length; k++)
+        {
+            cos[k] = (float)Math.Cos(-2.0 * Math.PI * k / n);
+        }
+
+        return cos;
+    }
+
+    private static float[] BuildTwiddleSin(int n)
+    {
+        var sin = new float[n / 2];
+        for (var k = 0; k < sin.Length; k++)
+        {
+            sin[k] = (float)Math.Sin(-2.0 * Math.PI * k / n);
+        }
+
+        return sin;
+    }
+
     /// <summary>一次分析的累加状态（只在分析线程上访问）。</summary>
     private sealed class AnalysisState
     {
         private readonly int _sampleRate;
         private readonly TimeSpan _duration;
+        private readonly bool _growable;
         private readonly int _nyquist;
         private readonly int _lowFrom, _lowTo;
         private readonly int _midFrom, _midTo;
         private readonly int _highFrom, _highTo;
         private readonly double _parsevalDenominator;
-        private readonly Complex[] _spectrum = new Complex[WaveformMath.FftSize];
-        private readonly double[] _columnRms;
-        private readonly byte[] _lowShare;
-        private readonly byte[] _midShare;
-        private readonly byte[] _highShare;
+        private readonly float[] _re = new float[WaveformMath.FftSize];
+        private readonly float[] _im = new float[WaveformMath.FftSize];
+        private double[] _columnRms;
+        private byte[] _lowShare;
+        private byte[] _midShare;
+        private byte[] _highShare;
 
         private double _envTotal, _envLow, _envMid, _envHigh;
         private double _columnEnvelopeSum;
@@ -198,19 +328,20 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
         private double _columnLowSquareSum, _columnMidSquareSum, _columnHighSquareSum;
         private int _framesInColumn;
 
-        public AnalysisState(int sampleRate, int capacity, TimeSpan duration)
+        public AnalysisState(int sampleRate, int capacity, TimeSpan duration, bool growable)
         {
             _sampleRate = sampleRate;
             _duration = duration;
+            _growable = growable;
             _nyquist = WaveformMath.FftSize / 2;
-            Capacity = capacity;
-            _columnRms = new double[capacity];
+            Capacity = Math.Max(1, capacity);
+            _columnRms = new double[Capacity];
 
             // 未填充的列（解码比 TotalTime 短时）按静音处理，份额是中性值，保证缓存里的
             // low+mid+high == 255 恒成立。
-            _lowShare = new byte[capacity];
-            _midShare = new byte[capacity];
-            _highShare = new byte[capacity];
+            _lowShare = new byte[Capacity];
+            _midShare = new byte[Capacity];
+            _highShare = new byte[Capacity];
             Array.Fill(_lowShare, WaveformMath.SilentShare);
             Array.Fill(_midShare, WaveformMath.SilentShare);
             Array.Fill(_highShare, WaveformMath.SilentShare);
@@ -221,26 +352,66 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
             _midTo = BinBelow(WaveformMath.HighCrossoverHz);
             _highFrom = _midTo + 1;
             _highTo = Math.Min(_nyquist, (int)Math.Floor(WaveformMath.HighBandMaxHz * WaveformMath.FftSize / sampleRate));
-            // NAudio 的正向 FFT 会把每个输出除以 N（归一化），因此 Rms 里的 P_b 已经是 ADR-015
-            // §6.3 未归一化谱功率的 1/N²；MS_b = P_b/(N²·mean(w²)) 于是简化为 P_b/mean(w²)。
-            _parsevalDenominator = WaveformMath.HannMeanSquare;
+            // 自研预计算基-2 FFT 为未归一化前向 DFT，ADR-015 §6.3 的 Parseval 折算 MS_b = P_b / (N²·mean(w²))。
+            _parsevalDenominator = WaveformMath.HannMeanSquare * WaveformMath.FftSize * WaveformMath.FftSize;
         }
 
-        public int Capacity { get; }
+        public int Capacity { get; private set; }
 
         /// <summary>已完成（或收尾）的列数。</summary>
         public int Columns { get; private set; }
 
-        /// <summary>处理一帧 10 ms 音频：加窗 → FFT → 三频段 RMS → 包络 → 攒列。</summary>
-        public void AddFrame(ReadOnlySpan<double> samples, ReadOnlySpan<double> window)
+        /// <summary>处理一帧 10 ms 音频：加窗 → 预计算基-2 FFT → 三频段 RMS → 包络 → 攒列。</summary>
+        public void AddFrame(ReadOnlySpan<float> samples, ReadOnlySpan<float> window)
         {
+            var re = _re;
+            var im = _im;
+            var bitRev = FftBitReversal;
             for (var i = 0; i < WaveformMath.FftSize; i++)
             {
-                _spectrum[i].X = (float)(samples[i] * window[i]);
-                _spectrum[i].Y = 0f;
+                var rev = bitRev[i];
+                re[rev] = samples[i] * window[i];
+                im[rev] = 0f;
             }
 
-            FastFourierTransform.FFT(true, 11, _spectrum);
+            // 第一级（size=2）：虚部全 0，wr=1, wi=0，省去无意义乘法。
+            for (var i = 0; i < WaveformMath.FftSize; i += 2)
+            {
+                var a = re[i];
+                var b = re[i + 1];
+                re[i] = a + b;
+                re[i + 1] = a - b;
+            }
+
+            var twCos = FftTwiddleCos;
+            var twSin = FftTwiddleSin;
+            for (var size = 4; size <= WaveformMath.FftSize; size <<= 1)
+            {
+                var half = size >> 1;
+                var step = WaveformMath.FftSize / size;
+                for (var start = 0; start < WaveformMath.FftSize; start += size)
+                {
+                    var twIdx = 0;
+                    for (var k = 0; k < half; k++)
+                    {
+                        var wr = twCos[twIdx];
+                        var wi = twSin[twIdx];
+                        twIdx += step;
+
+                        var even = start + k;
+                        var odd = even + half;
+                        var oRe = re[odd];
+                        var oIm = im[odd];
+                        var tr = wr * oRe - wi * oIm;
+                        var ti = wr * oIm + wi * oRe;
+
+                        re[odd] = re[even] - tr;
+                        im[odd] = im[even] - ti;
+                        re[even] += tr;
+                        im[even] += ti;
+                    }
+                }
+            }
 
             var lowRms = Rms(_lowFrom, _lowTo);
             var midRms = Rms(_midFrom, _midTo);
@@ -284,6 +455,11 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
             var midRms = Math.Sqrt(_columnMidSquareSum / frames);
             var highRms = Math.Sqrt(_columnHighSquareSum / frames);
 
+            if (Columns >= Capacity && _growable)
+            {
+                GrowCapacity();
+            }
+
             // 索引越界保护：帧数推算比实际多时忽略多余列。
             if (Columns < Capacity)
             {
@@ -306,20 +482,40 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
             _columnHighSquareSum = 0;
         }
 
+        private void GrowCapacity()
+        {
+            var oldCapacity = Capacity;
+            var newCapacity = (int)Math.Min(Array.MaxLength, Math.Max((long)oldCapacity * 2, oldCapacity + 256L));
+            Array.Resize(ref _columnRms, newCapacity);
+            Array.Resize(ref _lowShare, newCapacity);
+            Array.Resize(ref _midShare, newCapacity);
+            Array.Resize(ref _highShare, newCapacity);
+            Array.Fill(_lowShare, WaveformMath.SilentShare, oldCapacity, newCapacity - oldCapacity);
+            Array.Fill(_midShare, WaveformMath.SilentShare, oldCapacity, newCapacity - oldCapacity);
+            Array.Fill(_highShare, WaveformMath.SilentShare, oldCapacity, newCapacity - oldCapacity);
+            Capacity = newCapacity;
+        }
+
         /// <summary>收集前 <paramref name="count"/> 列里非静音列的 dB（供分位拉伸）。</summary>
         public double[] CollectDecibels(int count) =>
             WaveformMath.CollectNonSilentDecibels(_columnRms.AsSpan(0, Math.Clamp(count, 0, Capacity)));
 
         /// <summary>构造一个不可变快照；数组按 <paramref name="validCount"/> 截断复制。</summary>
-        public WaveformPeaks CreateSnapshot(int validCount, double floorDb, double ceilingDb)
+        public WaveformPeaks CreateSnapshot(
+            int validCount,
+            double floorDb,
+            double ceilingDb,
+            int? columnCountOverride = null,
+            TimeSpan? durationOverride = null)
         {
-            var count = Math.Clamp(validCount, 0, Capacity);
+            var targetCapacity = columnCountOverride ?? Capacity;
+            var count = Math.Clamp(validCount, 0, Math.Min(Capacity, targetCapacity));
             return new WaveformPeaks
             {
                 ColumnsPerSecond = WaveformMath.ColumnsPerSecond,
-                ColumnCount = Capacity,
+                ColumnCount = targetCapacity,
                 ValidCount = count,
-                Duration = _duration,
+                Duration = durationOverride ?? _duration,
                 SampleRate = _sampleRate,
                 FloorDb = floorDb,
                 CeilingDb = ceilingDb,
@@ -341,8 +537,9 @@ public sealed class WaveformAnalyzer : IWaveformAnalyzer
             double power = 0.0;
             for (var k = from; k <= to; k++)
             {
-                var bin = _spectrum[k];
-                var magnitude = (double)bin.X * bin.X + (double)bin.Y * bin.Y;
+                var r = _re[k];
+                var im = _im[k];
+                var magnitude = (double)r * r + (double)im * im;
                 // DC 与 Nyquist 不镜像，权重 1；其余 bin 的正负频率各占一半，权重 2。
                 power += magnitude * (k == 0 || k == _nyquist ? 1.0 : 2.0);
             }

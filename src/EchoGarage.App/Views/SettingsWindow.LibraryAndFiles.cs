@@ -11,6 +11,7 @@ namespace EchoGarage.App.Views;
 public partial class SettingsWindow
 {
     private bool _loadingCache;
+    private bool _applyingCache;
 
     private string vm_LibrarySummary() => _vm.LibrarySummary;
 
@@ -213,22 +214,50 @@ public partial class SettingsWindow
 
     private async void OnApplyCache(object sender, RoutedEventArgs e)
     {
+        if (_applyingCache || _closed)
+        {
+            return;
+        }
+
         var directory = CacheDirBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(directory))
         {
             return;
         }
 
+        _applyingCache = true;
+        ApplyCacheButton.IsEnabled = false;
+        CacheStatusText.Text = "正在更新缓存目录…";
         try
         {
-            await _host.ApplyCacheDirectoryAsync(directory);
+            await _host.ApplyCacheDirectoryAsync(directory, _windowCts.Token);
+            if (_closed)
+            {
+                return;
+            }
+
             CacheDirBox.Text = _host.Settings.Current.CacheDirectory;
             CacheStatusText.Text = "缓存目录已更新，封面缓存已迁移。";
             _vm.SetStatus("缓存目录已更新");
         }
+        catch (OperationCanceledException)
+        {
+            // Window closed while applying cache directory.
+        }
         catch (Exception ex)
         {
-            CacheStatusText.Text = $"应用失败：{ex.Message}";
+            if (!_closed)
+            {
+                CacheStatusText.Text = $"应用失败：{ex.Message}";
+            }
+        }
+        finally
+        {
+            _applyingCache = false;
+            if (!_closed)
+            {
+                ApplyCacheButton.IsEnabled = true;
+            }
         }
     }
 
@@ -296,8 +325,18 @@ public partial class SettingsWindow
             return;
         }
 
-        var (coverFiles, waveformFiles) = CountCacheFiles();
+        var cacheDirectory = _vm.Settings.CacheDirectory;
+        var (coverFiles, waveformFiles) = await Task.Run(() => CountCacheFiles(cacheDirectory));
+        if (_closed)
+        {
+            return;
+        }
+
         var bpmStats = bpm ? await _host.Bpm.GetCacheStatsAsync() : new BpmCacheStats(0, 0, 0);
+        if (_closed)
+        {
+            return;
+        }
         var summaryParts = new List<string>();
         if (cover || waveform)
         {
@@ -371,28 +410,45 @@ public partial class SettingsWindow
 
     private async void OnClearCacheMenuOpened(object sender, RoutedEventArgs e)
     {
-        // 只在菜单真正打开时枚举目录与查询统计，设置页打开本身不做任何磁盘 IO。
-        var (coverFiles, waveformFiles) = CountCacheFiles();
-        var bpmMeasured = 0;
         try
         {
-            var stats = await _host.Bpm.GetCacheStatsAsync();
-            bpmMeasured = stats.MeasuredCount;
+            // 只在菜单真正打开时后台枚举目录与查询统计，避免阻塞 UI 线程。
+            var cacheDirectory = _vm.Settings.CacheDirectory;
+            var (coverFiles, waveformFiles) = await Task.Run(() => CountCacheFiles(cacheDirectory));
+            if (_closed || !ClearCacheMenu.IsOpen)
+            {
+                return;
+            }
+
+            var bpmMeasured = 0;
+            try
+            {
+                var stats = await _host.Bpm.GetCacheStatsAsync();
+                bpmMeasured = stats.MeasuredCount;
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Debug($"BPM cache count failed: {ex.Message}");
+            }
+
+            if (_closed || !ClearCacheMenu.IsOpen)
+            {
+                return;
+            }
+
+            ClearCoverCacheItem.Header = $"清空封面缓存（{coverFiles} 个文件）";
+            ClearWaveformCacheItem.Header = $"清空波形缓存（{waveformFiles} 个文件）";
+            ClearBpmCacheItem.Header = $"清空 BPM 测量缓存（{bpmMeasured} 条记录）";
+            ClearAllCachesItem.Header = $"清空全部缓存（{coverFiles + waveformFiles} 个文件，{bpmMeasured} 条 BPM）";
         }
         catch (Exception ex)
         {
-            _host.Logger.Debug($"BPM cache count failed: {ex.Message}");
+            _host.Logger.Debug($"Refreshing clear-cache menu failed: {ex.Message}");
         }
-
-        ClearCoverCacheItem.Header = $"清空封面缓存（{coverFiles} 个文件）";
-        ClearWaveformCacheItem.Header = $"清空波形缓存（{waveformFiles} 个文件）";
-        ClearBpmCacheItem.Header = $"清空 BPM 测量缓存（{bpmMeasured} 条记录）";
-        ClearAllCachesItem.Header = $"清空全部缓存（{coverFiles + waveformFiles} 个文件，{bpmMeasured} 条 BPM）";
     }
 
-    private (int Covers, int Waveforms) CountCacheFiles()
+    private (int Covers, int Waveforms) CountCacheFiles(string directory)
     {
-        var directory = _vm.Settings.CacheDirectory;
         var covers = 0;
         var waveforms = 0;
         try

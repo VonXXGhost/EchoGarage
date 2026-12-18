@@ -20,11 +20,13 @@ internal static class SsrcLatencyProbe
 
     private const double MinimumPeak = 0.05;
 
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(30);
+
     private static readonly ConcurrentDictionary<LatencyKey, Lazy<Task<int>>> Cache = new();
 
     /// <summary>
-    /// Returns the number of leading frames SSRC adds for the given rate/profile pair.
-    /// Results are cached per pair; a failed probe is retried on the next request.
+    /// Returns the number of leading frames SSRC adds for the given encoder/rate/profile tuple.
+    /// Results are cached per tuple; a failed probe is retried on the next request.
     /// </summary>
     public static async Task<int> MeasureAsync(
         string ssrcPath,
@@ -33,25 +35,40 @@ internal static class SsrcLatencyProbe
         ConversionResampleProfile profile,
         string tempDirectory,
         ExternalEncoderRunner runner,
-        IAppLogger logger)
+        IAppLogger logger,
+        CancellationToken cancellationToken = default)
     {
-        var key = new LatencyKey(sourceSampleRate, targetSampleRate, profile);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var key = new LatencyKey(NormalizePath(ssrcPath), sourceSampleRate, targetSampleRate, profile);
         var lazy = Cache.GetOrAdd(
             key,
-            _ => new Lazy<Task<int>>(() => MeasureCoreAsync(
-                ssrcPath,
-                key,
-                tempDirectory,
-                runner,
-                logger)));
+            _ => new Lazy<Task<int>>(
+                () => MeasureCoreAsync(ssrcPath, key, runner, logger),
+                LazyThreadSafetyMode.ExecutionAndPublication));
         try
         {
-            return await lazy.Value.ConfigureAwait(false);
+            return await lazy.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Keep the shared probe running for any other concurrent callers, but evict this
+            // exact lazy (and observe its exception) if the background probe ends up failing.
+            _ = lazy.Value.ContinueWith(
+                t =>
+                {
+                    _ = t.Exception;
+                    Cache.TryRemove(KeyValuePair.Create(key, lazy));
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.NotOnRanToCompletion,
+                TaskScheduler.Default);
+            throw;
         }
         catch
         {
-            // Do not cache failures; a transient I/O error should not break later conversions.
-            Cache.TryRemove(key, out _);
+            // Do not cache failures; remove only this exact lazy so a newer retry is not evicted.
+            Cache.TryRemove(KeyValuePair.Create(key, lazy));
             throw;
         }
     }
@@ -59,11 +76,15 @@ internal static class SsrcLatencyProbe
     private static async Task<int> MeasureCoreAsync(
         string ssrcPath,
         LatencyKey key,
-        string tempDirectory,
         ExternalEncoderRunner runner,
         IAppLogger logger)
     {
-        var probeDirectory = Path.Combine(tempDirectory, "ssrc-latency", Guid.NewGuid().ToString("N"));
+        // Place probe files under a shared temp root instead of one caller's per-conversion folder
+        // so concurrent callers sharing this cached Lazy cannot have their probe directory deleted mid-run.
+        var probeDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "EchoGarage-ssrc-latency",
+            Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(probeDirectory);
         try
         {
@@ -78,7 +99,8 @@ internal static class SsrcLatencyProbe
                 probePath,
                 outputPath,
                 16);
-            var toolResult = await runner.RunAsync(ssrcPath, arguments, CancellationToken.None).ConfigureAwait(false);
+            using var probeTimeoutCts = new CancellationTokenSource(ProbeTimeout);
+            var toolResult = await runner.RunAsync(ssrcPath, arguments, probeTimeoutCts.Token).ConfigureAwait(false);
             if (!toolResult.Succeeded || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
             {
                 throw new InvalidOperationException(
@@ -186,7 +208,20 @@ internal static class SsrcLatencyProbe
         }
     }
 
+    private static string NormalizePath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path).ToUpperInvariant();
+        }
+        catch
+        {
+            return path.Trim().ToUpperInvariant();
+        }
+    }
+
     private readonly record struct LatencyKey(
+        string NormalizedSsrcPath,
         int SourceRate,
         int TargetRate,
         ConversionResampleProfile Profile);

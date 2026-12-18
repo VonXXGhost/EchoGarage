@@ -109,7 +109,7 @@ public sealed class RepositoryTests : IDisposable
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
         var version = Convert.ToInt64(await versionCommand.ExecuteScalarAsync());
-        Assert.Equal(7, version);
+        Assert.Equal(8, version);
 
         await using var legacy = upgraded.CreateCommand();
         legacy.CommandText = "SELECT Composer, DurationMs FROM tracks WHERE Path = 'old/one.wav';";
@@ -162,7 +162,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
-        Assert.Equal(7, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
+        Assert.Equal(8, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
 
         await using var legacy = upgraded.CreateCommand();
         legacy.CommandText = "SELECT Composer, DurationMs FROM tracks WHERE Path = 'old/two.wav';";
@@ -222,7 +222,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
-        Assert.Equal(7, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
+        Assert.Equal(8, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
 
         await using var rows = upgraded.CreateCommand();
         rows.CommandText = "SELECT Path, DurationMs FROM tracks ORDER BY Path;";
@@ -913,17 +913,41 @@ public sealed class RepositoryTests : IDisposable
     }
 
     [Fact]
-    public async Task Database_FreshInitialize_SetsVersion7AndCreatesPlaylistTrackPathIndex()
+    public async Task Database_FreshInitialize_SetsVersion8AndCreatesExpectedIndexes()
     {
         await using var connection = await _database.OpenConnectionAsync();
         await using var versionCmd = connection.CreateCommand();
         versionCmd.CommandText = "PRAGMA user_version;";
-        Assert.Equal(7L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+        Assert.Equal(8L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
 
         await using var indexCmd = connection.CreateCommand();
         indexCmd.CommandText =
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'IX_playlist_items_TrackPath';";
-        Assert.Equal("IX_playlist_items_TrackPath", await indexCmd.ExecuteScalarAsync());
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('IX_playlist_items_TrackPath', 'IX_tracks_Library_Folder') ORDER BY name;";
+        var indexNames = new List<string>();
+        await using (var reader = await indexCmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                indexNames.Add(reader.GetString(0));
+            }
+        }
+
+        Assert.Equal(["IX_playlist_items_TrackPath", "IX_tracks_Library_Folder"], indexNames);
+
+        // 验证按文件夹查询库曲目与分组计数命中复合索引 IX_tracks_Library_Folder。
+        await using var planCmd = connection.CreateCommand();
+        planCmd.CommandText =
+            "EXPLAIN QUERY PLAN SELECT FolderId, COUNT(*) FROM tracks WHERE IsInLibrary = 1 AND IsMissing = 0 AND FolderId IS NOT NULL GROUP BY FolderId;";
+        var planDetails = new List<string>();
+        await using (var planReader = await planCmd.ExecuteReaderAsync())
+        {
+            while (await planReader.ReadAsync())
+            {
+                planDetails.Add(planReader.GetString(3));
+            }
+        }
+
+        Assert.Contains(planDetails, line => line.Contains("IX_tracks_Library_Folder", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -982,7 +1006,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCmd = upgraded.CreateCommand();
         versionCmd.CommandText = "PRAGMA user_version;";
-        Assert.Equal(7L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+        Assert.Equal(8L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
 
         await using var indexCmd = upgraded.CreateCommand();
         indexCmd.CommandText =
@@ -995,6 +1019,89 @@ public sealed class RepositoryTests : IDisposable
         Assert.True(await reader.ReadAsync());
         Assert.Equal("media/demo01.wav", reader.GetString(0));
         Assert.Equal("Demo Track 01", reader.GetString(1));
+    }
+
+    [Fact]
+    public async Task Database_MigratesVersion7ToVersion8_CreatesLibraryFolderIndexAndPreservesTracks()
+    {
+        var paths = new AppPaths(_workspace.Combine("migrate-v7"));
+        paths.EnsureCreated();
+        var options = new SqliteConnectionStringBuilder
+        {
+            DataSource = paths.DatabaseFile,
+            Mode = SqliteOpenMode.ReadWriteCreate
+        };
+        await using (var connection = new SqliteConnection(options.ToString()))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE library_folders (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Path TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    AddedAtUtc TEXT NOT NULL,
+                    LastScanAtUtc TEXT NULL
+                );
+                CREATE TABLE tracks (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Path TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    FolderId INTEGER NULL,
+                    IsInLibrary INTEGER NOT NULL DEFAULT 0,
+                    IsMissing INTEGER NOT NULL DEFAULT 0,
+                    Title TEXT NOT NULL DEFAULT '',
+                    Artist TEXT NOT NULL DEFAULT '',
+                    Album TEXT NOT NULL DEFAULT '',
+                    AlbumArtist TEXT NOT NULL DEFAULT '',
+                    Composer TEXT NOT NULL DEFAULT '',
+                    Genre TEXT NOT NULL DEFAULT '',
+                    Comment TEXT NOT NULL DEFAULT '',
+                    Year INTEGER NULL,
+                    TrackNumber INTEGER NOT NULL DEFAULT 0,
+                    DiscNumber INTEGER NOT NULL DEFAULT 0,
+                    Rating INTEGER NOT NULL DEFAULT 0,
+                    DurationMs INTEGER NOT NULL DEFAULT 0,
+                    Bitrate INTEGER NOT NULL DEFAULT 0,
+                    SampleRate INTEGER NOT NULL DEFAULT 0,
+                    Channels INTEGER NOT NULL DEFAULT 0,
+                    Codec TEXT NOT NULL DEFAULT '',
+                    FileSize INTEGER NOT NULL DEFAULT 0,
+                    ModifiedAtUtc TEXT NOT NULL,
+                    AddedAtUtc TEXT NOT NULL,
+                    LastPlayedAtUtc TEXT NULL,
+                    PlayCount INTEGER NOT NULL DEFAULT 0,
+                    CoverKey TEXT NULL
+                );
+                INSERT INTO library_folders (Path, AddedAtUtc)
+                VALUES ('D:\DemoMusic', '2026-12-01T00:00:00Z');
+                INSERT INTO tracks (Path, FolderId, IsInLibrary, IsMissing, Title, Artist, Album, DurationMs, ModifiedAtUtc, AddedAtUtc)
+                VALUES ('D:\DemoMusic\demo01.flac', 1, 1, 0, 'Demo Track 01', 'Demo Artist', 'Demo Album A', 180000, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                PRAGMA user_version = 7;
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        using var logger = new FileLogger(paths);
+        var database = new SqliteDatabase(paths, logger);
+        await database.InitializeAsync();
+
+        await using var upgraded = new SqliteConnection(options.ToString());
+        await upgraded.OpenAsync();
+        await using var versionCmd = upgraded.CreateCommand();
+        versionCmd.CommandText = "PRAGMA user_version;";
+        Assert.Equal(8L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+
+        await using var indexCmd = upgraded.CreateCommand();
+        indexCmd.CommandText =
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'IX_tracks_Library_Folder';";
+        Assert.Equal("IX_tracks_Library_Folder", await indexCmd.ExecuteScalarAsync());
+
+        await using var trackCmd = upgraded.CreateCommand();
+        trackCmd.CommandText = "SELECT Path, FolderId, Title FROM tracks WHERE IsInLibrary = 1 AND IsMissing = 0 AND FolderId = 1;";
+        await using var trackReader = await trackCmd.ExecuteReaderAsync();
+        Assert.True(await trackReader.ReadAsync());
+        Assert.Equal(@"D:\DemoMusic\demo01.flac", trackReader.GetString(0));
+        Assert.Equal(1L, trackReader.GetInt64(1));
+        Assert.Equal("Demo Track 01", trackReader.GetString(2));
     }
 
     [Fact]

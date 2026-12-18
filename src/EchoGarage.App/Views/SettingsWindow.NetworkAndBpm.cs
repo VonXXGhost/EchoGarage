@@ -12,6 +12,7 @@ public partial class SettingsWindow
     private bool _loadingWebSettings;
     private bool _loadingVisualizer;
     private bool _loadingBpmSettings;
+    private bool _testingWebConnection;
 
     // =====================================================================
     // BPM measurement & model guidance (ADR-034)
@@ -290,6 +291,11 @@ public partial class SettingsWindow
 
     private async void OnTestWebConnection(object sender, RoutedEventArgs e)
     {
+        if (_testingWebConnection || _closed)
+        {
+            return;
+        }
+
         var mode = SelectedProxyMode;
         string? normalized = null;
         if (mode == WebProxyMode.Custom)
@@ -311,19 +317,41 @@ public partial class SettingsWindow
         }
 
         SaveSettings();
+        _testingWebConnection = true;
+        TestWebConnectionButton.IsEnabled = false;
         WebConnectionStatusText.Text = "正在连接 Apple Music…";
         try
         {
             var result = await _host.WebTags.TestConnectionAsync(
-                WebTagSourceIds.AppleMusicJp, CancellationToken.None);
+                WebTagSourceIds.AppleMusicJp, _windowCts.Token);
+            if (_closed)
+            {
+                return;
+            }
+
             WebConnectionStatusText.Text = result.Success
                 ? $"连接成功（{result.Elapsed.TotalMilliseconds:F0} ms）"
                 : $"连接失败：{result.Message}";
         }
+        catch (OperationCanceledException)
+        {
+            // Window closed while testing connection.
+        }
         catch (Exception ex)
         {
             _host.Logger.Warn($"Web tag connection test failed: {ex.Message}");
-            WebConnectionStatusText.Text = $"连接失败：{ex.Message}";
+            if (!_closed)
+            {
+                WebConnectionStatusText.Text = $"连接失败：{ex.Message}";
+            }
+        }
+        finally
+        {
+            _testingWebConnection = false;
+            if (!_closed)
+            {
+                TestWebConnectionButton.IsEnabled = true;
+            }
         }
     }
 

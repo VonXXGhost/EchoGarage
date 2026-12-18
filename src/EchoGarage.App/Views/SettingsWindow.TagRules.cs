@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
 
@@ -200,49 +201,51 @@ public partial class SettingsWindow
 
     private void OnTagNormalizationTargetFieldChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loadingTagNormalizationRules || sender is not ComboBox { DataContext: TagNormalizationEditRow row } comboBox)
+        if (_loadingTagNormalizationRules ||
+            sender is not ComboBox { DataContext: TagNormalizationEditRow row } comboBox ||
+            !comboBox.IsLoaded ||
+            comboBox.SelectedValue is not string targetField)
         {
             return;
         }
 
-        if (comboBox.SelectedValue is string targetField && row.TargetField != targetField)
+        // 首次绑定写入初始值时 RemovedItems 为空且无用户交互，跳过以避免打开设置页就写盘。
+        if (e.RemovedItems.Count == 0 && !comboBox.IsDropDownOpen && !comboBox.IsKeyboardFocusWithin)
         {
-            row.TargetField = targetField;
-            ApplyTagNormalizationRules();
+            return;
         }
+
+        comboBox.GetBindingExpression(Selector.SelectedValueProperty)?.UpdateSource();
+        row.TargetField = targetField;
+        ApplyTagNormalizationRules();
     }
 
     private void OnTagNormalizationRuleTextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_loadingTagNormalizationRules || sender is not TextBox { DataContext: TagNormalizationEditRow row } textBox)
+        if (_loadingTagNormalizationRules ||
+            sender is not TextBox { DataContext: TagNormalizationEditRow row } textBox ||
+            !textBox.IsLoaded)
         {
             return;
         }
 
+        if (!textBox.IsKeyboardFocusWithin && e.Changes.Count == 0)
+        {
+            return;
+        }
+
+        // TwoWay + UpdateSourceTrigger=PropertyChanged 可能已在事件触发前写回 row，
+        // 不能用 row.X == textBox.Text 短路；显式同步后再触发校验与防抖保存。
+        textBox.GetBindingExpression(TextBox.TextProperty)?.UpdateSource();
         switch (textBox.Tag as string)
         {
             case "name":
-                if (row.Name == textBox.Text)
-                {
-                    return;
-                }
-
                 row.Name = textBox.Text;
                 break;
             case "pattern":
-                if (row.Pattern == textBox.Text)
-                {
-                    return;
-                }
-
                 row.Pattern = textBox.Text;
                 break;
             case "replacement":
-                if (row.Replacement == textBox.Text)
-                {
-                    return;
-                }
-
                 row.Replacement = textBox.Text;
                 break;
             default:

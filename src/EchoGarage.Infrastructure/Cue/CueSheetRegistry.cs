@@ -16,6 +16,16 @@ public sealed class CueSheetRegistry
 {
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
+    /// <summary>
+    /// 同目录同名主干扩展名回退顺序（无损优先，覆盖全部受支持音频格式；ADR-036 2026-12-18 修订）。
+    /// 用于处理常见抓轨 CUE 仍声明 <c>FILE "album.wav" WAVE</c> 而实际文件已转存为 <c>.flac</c> / <c>.ape</c> 等场景。
+    /// </summary>
+    private static readonly string[] FallbackAudioExtensions =
+    [
+        ".flac", ".ape", ".wav", ".m4a", ".aiff", ".aif",
+        ".opus", ".ogg", ".mp3", ".aac", ".wma", ".mp4"
+    ];
+
     private readonly IAppLogger _logger;
     private readonly ConcurrentDictionary<string, SheetCacheEntry> _sheets =
         new(StringComparer.OrdinalIgnoreCase);
@@ -77,7 +87,7 @@ public sealed class CueSheetRegistry
             var text = ReadText(normalized);
             sheet = CueSheetParser.Parse(text, normalized);
         }
-        catch (Exception ex) when (ex is FormatException or DecoderFallbackException)
+        catch (Exception ex) when (ex is FormatException or DecoderFallbackException or ArgumentException or NotSupportedException)
         {
             error = ex.Message;
             _logger.Warn($"无法解析 CUE 文件 {normalized}: {ex.Message}");
@@ -109,28 +119,32 @@ public sealed class CueSheetRegistry
         }
 
         var result = new List<ResolvedCueTrack>(sheet.Tracks.Count);
+        var audioStates = new Dictionary<string, (bool Exists, string ActualPath, TimeSpan Duration)>(StringComparer.OrdinalIgnoreCase);
         foreach (var track in sheet.Tracks)
         {
-            if (!File.Exists(track.FilePath))
+            if (!audioStates.TryGetValue(track.FilePath, out var audioState))
+            {
+                var (exists, actualPath, usedFallback) = ResolveAudioPath(track.FilePath);
+                if (usedFallback)
+                {
+                    _logger.Debug($"CUE audio fallback matched: {track.FilePath} -> {actualPath} (cue {sheet.Path})");
+                }
+
+                var duration = exists ? GetAudioDuration(actualPath) : TimeSpan.Zero;
+                audioState = (exists, actualPath, duration);
+                audioStates[track.FilePath] = audioState;
+            }
+
+            if (!audioState.Exists)
             {
                 _logger.Warn($"CUE track audio missing: {track.FilePath} (cue {sheet.Path}, track {track.Number:00})");
                 continue;
             }
 
-            var fileDuration = GetAudioDuration(track.FilePath);
-            var end = track.End ?? fileDuration;
-            if (fileDuration > TimeSpan.Zero && end > fileDuration)
+            if (TryBuildResolvedTrack(sheet, track, audioState.ActualPath, audioState.Duration, out var resolved))
             {
-                end = fileDuration;
+                result.Add(resolved);
             }
-
-            var duration = end - track.Start;
-            if (duration <= TimeSpan.Zero)
-            {
-                continue;
-            }
-
-            result.Add(new ResolvedCueTrack(sheet, track, end, duration));
         }
 
         return result;
@@ -145,9 +159,121 @@ public sealed class CueSheetRegistry
             return false;
         }
 
-        var tracks = LoadTracks(cuePath);
-        resolved = tracks.FirstOrDefault(t => t.Track.Number == trackNumber);
-        return resolved is not null;
+        var sheet = TryLoad(cuePath, out _);
+        if (sheet is null)
+        {
+            return false;
+        }
+
+        CueTrack? target = null;
+        foreach (var track in sheet.Tracks)
+        {
+            if (track.Number == trackNumber)
+            {
+                target = track;
+                break;
+            }
+        }
+
+        if (target is null)
+        {
+            return false;
+        }
+
+        var (exists, actualPath, usedFallback) = ResolveAudioPath(target.FilePath);
+        if (!exists)
+        {
+            _logger.Warn($"CUE track audio missing: {target.FilePath} (cue {sheet.Path}, track {target.Number:00})");
+            return false;
+        }
+
+        if (usedFallback)
+        {
+            _logger.Debug($"CUE audio fallback matched: {target.FilePath} -> {actualPath} (cue {sheet.Path}, track {target.Number:00})");
+        }
+
+        var fileDuration = GetAudioDuration(actualPath);
+        if (!TryBuildResolvedTrack(sheet, target, actualPath, fileDuration, out var built))
+        {
+            return false;
+        }
+
+        resolved = built;
+        return true;
+    }
+
+    /// <summary>
+    /// 解析 CUE 声明的音频物理路径：优先精确匹配声明路径；缺失时按无损优先顺序回退到
+    /// 同目录同名主干的受支持音频文件（ADR-036）。
+    /// </summary>
+    internal (bool Exists, string ActualPath, bool UsedFallback) ResolveAudioPath(string declaredFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(declaredFilePath))
+        {
+            return (false, declaredFilePath, false);
+        }
+
+        if (File.Exists(declaredFilePath))
+        {
+            return (true, declaredFilePath, false);
+        }
+
+        try
+        {
+            var directory = Path.GetDirectoryName(declaredFilePath);
+            var stem = Path.GetFileNameWithoutExtension(declaredFilePath);
+            if (string.IsNullOrWhiteSpace(directory) ||
+                string.IsNullOrWhiteSpace(stem) ||
+                !Directory.Exists(directory))
+            {
+                return (false, declaredFilePath, false);
+            }
+
+            var declaredExtension = Path.GetExtension(declaredFilePath);
+            foreach (var extension in FallbackAudioExtensions)
+            {
+                if (string.Equals(extension, declaredExtension, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var candidate = Path.Combine(directory, stem + extension);
+                if (File.Exists(candidate))
+                {
+                    return (true, PathUtil.NormalizeFilePath(candidate), true);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            _logger.Debug($"CUE fallback audio lookup skipped for {declaredFilePath}: {ex.Message}");
+        }
+
+        return (false, declaredFilePath, false);
+    }
+
+    private static bool TryBuildResolvedTrack(
+        CueSheet sheet,
+        CueTrack track,
+        string actualAudioPath,
+        TimeSpan fileDuration,
+        out ResolvedCueTrack resolved)
+    {
+        var end = track.End ?? fileDuration;
+        if (fileDuration > TimeSpan.Zero && end > fileDuration)
+        {
+            end = fileDuration;
+        }
+
+        var duration = end - track.Start;
+        if (duration <= TimeSpan.Zero)
+        {
+            resolved = null!;
+            return false;
+        }
+
+        resolved = new ResolvedCueTrack(sheet, track, actualAudioPath, end, duration);
+        return true;
     }
 
     public bool Exists(string storagePath)
@@ -191,8 +317,7 @@ public sealed class CueSheetRegistry
         foreach (var entry in _sheets)
         {
             var sheet = entry.Value.Sheet;
-            if (sheet is not null && sheet.Tracks.Any(track =>
-                    string.Equals(track.FilePath, normalized, StringComparison.OrdinalIgnoreCase)))
+            if (sheet is not null && SheetReferencesAudio(sheet, normalized))
             {
                 candidateCues.Add(entry.Key);
             }
@@ -234,14 +359,56 @@ public sealed class CueSheetRegistry
             // audio file must still be recognised as CUE-referenced so the rows can be
             // marked missing instead of being re-indexed as a standalone track.
             var sheet = TryLoad(cuePath, out _);
-            if (sheet is not null && sheet.Tracks.Any(track =>
-                    string.Equals(track.FilePath, normalized, StringComparison.OrdinalIgnoreCase)))
+            if (sheet is not null && SheetReferencesAudio(sheet, normalized))
             {
                 matches.Add(sheet.Path);
             }
         }
 
         return matches;
+    }
+
+    private bool SheetReferencesAudio(CueSheet sheet, string normalizedAudioPath)
+    {
+        var isPlayableAudio = PathUtil.IsSupportedAudio(normalizedAudioPath) &&
+                              !PathUtil.IsCueSheet(normalizedAudioPath) &&
+                              !MediaPath.IsCuePath(normalizedAudioPath);
+        var audioDir = Path.GetDirectoryName(normalizedAudioPath);
+        var audioStem = Path.GetFileNameWithoutExtension(normalizedAudioPath);
+        var checkedDeclared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var track in sheet.Tracks)
+        {
+            if (string.Equals(track.FilePath, normalizedAudioPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!isPlayableAudio || !checkedDeclared.Add(track.FilePath))
+            {
+                continue;
+            }
+
+            var (exists, actualPath, usedFallback) = ResolveAudioPath(track.FilePath);
+            if (usedFallback && exists &&
+                string.Equals(actualPath, normalizedAudioPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // 兼容回退音频刚被删除/移走的场景：声明文件不存在且同目录同主干时仍视为被该 CUE 引用，
+            // 让文件监听触发 CUE 重扫并把分轨正确标为 missing，避免误按独立音轨处理。
+            if (!exists &&
+                !string.IsNullOrEmpty(audioDir) &&
+                !string.IsNullOrEmpty(audioStem) &&
+                string.Equals(Path.GetDirectoryName(track.FilePath), audioDir, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Path.GetFileNameWithoutExtension(track.FilePath), audioStem, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>True when a sibling CUE file references this audio file.</summary>
@@ -359,6 +526,11 @@ public sealed class CueSheetRegistry
             return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
         }
 
+        if (TryDecodeUtf16WithoutBom(bytes) is { } utf16Text)
+        {
+            return utf16Text;
+        }
+
         try
         {
             return StrictUtf8.GetString(bytes);
@@ -367,6 +539,48 @@ public sealed class CueSheetRegistry
         {
             return DecodeLegacyBytes(bytes);
         }
+    }
+
+    /// <summary>
+    /// Detects BOM-less UTF-16 LE/BE CUE sheets by inspecting null-byte asymmetry across even/odd
+    /// byte positions. Must run before <see cref="StrictUtf8"/> because NUL (0x00) is valid UTF-8.
+    /// </summary>
+    private static string? TryDecodeUtf16WithoutBom(byte[] bytes)
+    {
+        if (bytes.Length < 4 || (bytes.Length & 1) != 0)
+        {
+            return null;
+        }
+
+        var sampleLen = Math.Min(bytes.Length, 4096) & ~1;
+        var pairs = sampleLen / 2;
+        var evenNulls = 0;
+        var oddNulls = 0;
+        for (var i = 0; i < sampleLen; i += 2)
+        {
+            if (bytes[i] == 0)
+            {
+                evenNulls++;
+            }
+
+            if (bytes[i + 1] == 0)
+            {
+                oddNulls++;
+            }
+        }
+
+        var minAsciiNulls = Math.Max(2, pairs / 5);
+        if (oddNulls >= minAsciiNulls && evenNulls * 10 < pairs)
+        {
+            return Encoding.Unicode.GetString(bytes);
+        }
+
+        if (evenNulls >= minAsciiNulls && oddNulls * 10 < pairs)
+        {
+            return Encoding.BigEndianUnicode.GetString(bytes);
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -481,9 +695,15 @@ public sealed record AudioProbe(TimeSpan Duration, int Bitrate, int SampleRate, 
 public sealed class ResolvedCueTrack
 {
     public ResolvedCueTrack(CueSheet sheet, CueTrack track, TimeSpan end, TimeSpan duration)
+        : this(sheet, track, track.FilePath, end, duration)
+    {
+    }
+
+    public ResolvedCueTrack(CueSheet sheet, CueTrack track, string audioPath, TimeSpan end, TimeSpan duration)
     {
         Sheet = sheet;
         Track = track;
+        AudioPath = string.IsNullOrWhiteSpace(audioPath) ? track.FilePath : audioPath;
         End = end;
         Duration = duration;
     }
@@ -492,7 +712,7 @@ public sealed class ResolvedCueTrack
     public CueTrack Track { get; }
     public TimeSpan End { get; }
     public TimeSpan Duration { get; }
-    public string AudioPath => Track.FilePath;
+    public string AudioPath { get; }
     public string StoragePath => MediaPath.ComposeCuePath(Sheet.Path, Track.Number);
     public string? Title => Track.Title;
     public string? Performer => Track.Performer ?? Sheet.Performer;

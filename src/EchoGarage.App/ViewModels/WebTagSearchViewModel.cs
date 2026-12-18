@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -30,7 +31,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     private readonly ISettingsService _settingsService;
     private readonly IAppLogger _logger;
 
-    private readonly Dictionary<string, byte[]> _artworkCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte[]> _artworkCache = new(StringComparer.Ordinal);
 
     /// <summary>当前处理的一个专辑组（ADR-022：一次只处理一个专辑组）。</summary>
     private IReadOnlyList<Track> _tracks = [];
@@ -50,6 +51,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
     private byte[]? _coverRaw;
     private string? _coverMime;
+    private CoverImageInfo? _coverInfo;
     private string? _coverError;
 
     public WebTagSearchViewModel(
@@ -257,7 +259,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         try
         {
             var items = await _webTagService.SearchAsync(source.Id, term, token);
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || !ReferenceEquals(_searchCts, cts))
             {
                 return;
             }
@@ -285,21 +287,25 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (token.IsCancellationRequested || !ReferenceEquals(_searchCts, cts))
+            {
+                return;
+            }
+
             _logger.Error($"Web 标签搜索失败（{source.DisplayName}）：{ex.Message}", ex);
             ShowMessage($"搜索失败：{ex.Message}\n请检查网络 / 代理设置后重试。", "Web 标签搜索", isError: true);
         }
         finally
         {
-            // 搜索期间若用户切换来源 / 关闭窗口，cts 已被 CancelSearchOps 取消并释放；
-            // 这里绝不再读 cts.IsCancellationRequested，而是用值类型 token。
             var stillCurrent = ReferenceEquals(_searchCts, cts);
             if (stillCurrent)
             {
                 _searchCts = null;
-                cts.Dispose();
             }
 
-            if (stillCurrent || token.IsCancellationRequested)
+            cts.Dispose();
+
+            if (stillCurrent || _searchCts is null)
             {
                 IsBusy = false;
                 BusyText = string.Empty;
@@ -404,7 +410,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         try
         {
             var release = await _webTagService.GetReleaseAsync(source.Id, releaseId, token);
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || !ReferenceEquals(_releaseCts, cts))
             {
                 return;
             }
@@ -451,6 +457,11 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (token.IsCancellationRequested || !ReferenceEquals(_releaseCts, cts))
+            {
+                return;
+            }
+
             _logger.Error($"通过手动链接加载 Web 标签专辑失败：{ex.Message}", ex);
             ManualLinkHint = $"加载失败：{ex.Message}";
             ShowMessage($"加载专辑详情失败：{ex.Message}\n请检查链接或网络后重试。", "Web 标签搜索", isError: true);
@@ -461,10 +472,11 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
             if (stillCurrent)
             {
                 _releaseCts = null;
-                cts.Dispose();
             }
 
-            if (stillCurrent || token.IsCancellationRequested)
+            cts.Dispose();
+
+            if (stillCurrent || _releaseCts is null)
             {
                 IsBusy = false;
                 BusyText = string.Empty;
@@ -513,8 +525,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
                 return;
             }
 
-            if (CoverField is { IsSelected: true } && _coverRaw is { Length: > 0 } rawCover
-                && CoverImageProcessor.ReadInfo(rawCover) is null)
+            if (CoverField is { IsSelected: true } && _coverRaw is { Length: > 0 } && _coverInfo is null)
             {
                 ShowMessage("封面图片无法解码，本次不会写入封面。", "Web 标签", isError: false);
             }
@@ -522,11 +533,12 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
             var coverSelected = CoverField is { IsSelected: true };
             var coverRaw = _coverRaw;
             var coverMime = _coverMime;
+            var coverInfo = _coverInfo;
             var convertCover = ConvertCoverEnabled;
             var quality = ParseIntInRange(CoverQualityText, 1, 100, 90);
             var maxEdge = ParseIntInRange(CoverMaxEdgeText, 0, 20000, 1000);
             var cover = coverSelected
-                ? await Task.Run(() => BuildCover(coverRaw, coverMime, convertCover, quality, maxEdge))
+                ? await Task.Run(() => BuildCover(coverRaw, coverMime, coverInfo, convertCover, quality, maxEdge))
                 : null;
             var albumFields = new HashSet<string>(
                 AlbumFields.Where(row => row.IsSelected).Select(row => row.Key),
@@ -930,7 +942,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         try
         {
             var release = await _webTagService.GetReleaseAsync(row.Item.SourceId, row.Item.ReleaseId, token);
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || !ReferenceEquals(_releaseCts, cts))
             {
                 return;
             }
@@ -951,6 +963,11 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (token.IsCancellationRequested || !ReferenceEquals(_releaseCts, cts))
+            {
+                return;
+            }
+
             _logger.Error($"加载 Web 标签专辑详情失败：{ex.Message}", ex);
             ShowMessage($"加载专辑详情失败：{ex.Message}\n可点击“下一步”重试。", "Web 标签搜索", isError: true);
         }
@@ -960,10 +977,11 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
             if (stillCurrent)
             {
                 _releaseCts = null;
-                cts.Dispose();
             }
 
-            if (stillCurrent || token.IsCancellationRequested)
+            cts.Dispose();
+
+            if (stillCurrent || _releaseCts is null)
             {
                 IsBusy = false;
                 BusyText = string.Empty;
@@ -986,50 +1004,81 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
     private async Task LoadThumbnailsAsync(CancellationTokenSource cts, CancellationToken token)
     {
+        using var gate = new SemaphoreSlim(4, 4);
         try
         {
-            foreach (var row in Results.ToList())
+            var pending = Results
+                .Where(row => row.Thumbnail is null && !string.IsNullOrWhiteSpace(row.Item.ArtworkUrl))
+                .ToList();
+            if (pending.Count == 0)
             {
-                if (token.IsCancellationRequested)
-                {
-                    return;
-                }
+                return;
+            }
 
-                var url = row.Item.ArtworkUrl;
-                if (row.Thumbnail is not null || string.IsNullOrWhiteSpace(url))
-                {
-                    continue;
-                }
-
+            var tasks = pending.Select(async row =>
+            {
+                var acquired = false;
                 try
                 {
-                    var bytes = await GetArtworkBytesAsync(url, token);
-                    if (bytes is null || token.IsCancellationRequested)
+                    await gate.WaitAsync(token);
+                    acquired = true;
+
+                    if (token.IsCancellationRequested || !ReferenceEquals(_thumbnailCts, cts))
                     {
-                        continue;
+                        return;
                     }
 
-                    var image = CreateImage(bytes, ResultThumbnailDecodeWidth);
-                    if (image is not null)
+                    var url = row.Item.ArtworkUrl;
+                    if (row.Thumbnail is not null || string.IsNullOrWhiteSpace(url))
+                    {
+                        return;
+                    }
+
+                    var bytes = await GetArtworkBytesAsync(url, token);
+                    if (bytes is null || token.IsCancellationRequested || !ReferenceEquals(_thumbnailCts, cts))
+                    {
+                        return;
+                    }
+
+                    // Decode and freeze thumbnail off the UI thread so scrolling/searching stays responsive.
+                    var image = await Task.Run(() => CreateImage(bytes, ResultThumbnailDecodeWidth), token);
+                    if (image is not null && !token.IsCancellationRequested && ReferenceEquals(_thumbnailCts, cts))
                     {
                         row.Thumbnail = image;
                     }
                 }
                 catch (OperationCanceledException)
                 {
-                    return;
+                    // 忽略。
                 }
-            }
+                finally
+                {
+                    if (acquired)
+                    {
+                        gate.Release();
+                    }
+                }
+            }).ToList();
 
-            RefreshCommands();
+            await Task.WhenAll(tasks);
+
+            if (!token.IsCancellationRequested && ReferenceEquals(_thumbnailCts, cts))
+            {
+                RefreshCommands();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 忽略。
         }
         finally
         {
             if (ReferenceEquals(_thumbnailCts, cts))
             {
                 _thumbnailCts = null;
-                cts.Dispose();
             }
+
+            cts.Dispose();
         }
     }
 
@@ -1067,13 +1116,13 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         StartThumbnailLoad();
     }
 
-    private void CancelSearchOps() => CancelAndDispose(ref _searchCts);
+    private void CancelSearchOps() => CancelSlot(ref _searchCts);
 
-    private void CancelThumbnailOps() => CancelAndDispose(ref _thumbnailCts);
+    private void CancelThumbnailOps() => CancelSlot(ref _thumbnailCts);
 
-    private void CancelReleaseOps() => CancelAndDispose(ref _releaseCts);
+    private void CancelReleaseOps() => CancelSlot(ref _releaseCts);
 
-    private static void CancelAndDispose(ref CancellationTokenSource? slot)
+    private static void CancelSlot(ref CancellationTokenSource? slot)
     {
         var cts = Interlocked.Exchange(ref slot, null);
         if (cts is null)
@@ -1083,15 +1132,12 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
         try
         {
+            // Only signal cancellation here; each async owner disposes its own CTS in finally.
             cts.Cancel();
         }
         catch (ObjectDisposedException)
         {
             // 忽略。
-        }
-        finally
-        {
-            cts.Dispose();
         }
     }
 
@@ -1107,6 +1153,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         CancelCoverOps();
         _coverRaw = null;
         _coverMime = null;
+        _coverInfo = null;
         _coverError = null;
         CoverImage = null;
         CoverStatus = "未下载";
@@ -1488,7 +1535,11 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         CancelCoverOps();
         var cts = new CancellationTokenSource();
         _coverCts = cts;
+        _coverRaw = null;
+        _coverMime = null;
+        _coverInfo = null;
         _coverError = null;
+        CoverImage = null;
         IsCoverLoading = true;
         RefreshCoverState();
         _coverLoadTask = LoadCoverAsync(_release.ArtworkUrl!, cts, cts.Token);
@@ -1499,7 +1550,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         try
         {
             var cover = await _webTagService.DownloadCoverAsync(url, token);
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || !ReferenceEquals(_coverCts, cts))
             {
                 return;
             }
@@ -1510,9 +1561,25 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
                 return;
             }
 
+            // Decode cover dimensions and preview bitmap once off the UI thread and cache _coverInfo
+            // so RefreshCoverState and WriteAsync never decode large cover images on the UI thread.
+            var (info, preview) = await Task.Run(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                var parsedInfo = CoverImageProcessor.ReadInfo(cover.Bytes);
+                var previewImage = CreateImage(cover.Bytes, CoverPreviewDecodeWidth);
+                return (parsedInfo, previewImage);
+            }, token);
+
+            if (token.IsCancellationRequested || !ReferenceEquals(_coverCts, cts))
+            {
+                return;
+            }
+
             _coverRaw = cover.Bytes;
             _coverMime = cover.Mime;
-            CoverImage = CreateImage(cover.Bytes, CoverPreviewDecodeWidth);
+            _coverInfo = info;
+            CoverImage = preview;
         }
         catch (OperationCanceledException)
         {
@@ -1520,6 +1587,11 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (token.IsCancellationRequested || !ReferenceEquals(_coverCts, cts))
+            {
+                return;
+            }
+
             _coverError = $"封面下载失败：{ex.Message}";
             _logger.Warn($"Web 标签封面下载失败：{ex.Message}");
             ShowMessage(
@@ -1529,21 +1601,23 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         finally
         {
-            if (ReferenceEquals(_coverCts, cts))
+            var stillCurrent = ReferenceEquals(_coverCts, cts);
+            if (stillCurrent)
             {
                 _coverCts = null;
                 _coverLoadTask = null;
-                cts.Dispose();
                 IsCoverLoading = false;
                 RefreshCoverState();
             }
+
+            cts.Dispose();
         }
     }
 
     private void CancelCoverOps()
     {
         _coverLoadTask = null;
-        CancelAndDispose(ref _coverCts);
+        CancelSlot(ref _coverCts);
 
         if (IsCoverLoading)
         {
@@ -1564,7 +1638,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         }
         else if (_coverRaw is { Length: > 0 })
         {
-            var info = CoverImageProcessor.ReadInfo(_coverRaw);
+            var info = _coverInfo;
             status = info is null
                 ? "封面已下载（无法解析图片信息）"
                 : $"封面已就绪：{info.FormatName} {info.Width}×{info.Height} · {DisplayFormatter.FileSize(info.ByteSize)}";
@@ -1595,6 +1669,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     private static WebTagCover? BuildCover(
         byte[]? raw,
         string? coverMime,
+        CoverImageInfo? cachedInfo,
         bool convertCover,
         int quality,
         int maxEdge)
@@ -1604,7 +1679,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
             return null;
         }
 
-        if (CoverImageProcessor.ReadInfo(raw) is null)
+        if ((cachedInfo ?? CoverImageProcessor.ReadInfo(raw)) is null)
         {
             return null;
         }
@@ -1635,10 +1710,10 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
     #region 写入计划
 
-    private IReadOnlyList<WebTagMatch> BuildMatches()
+    internal IReadOnlyList<WebTagMatch> BuildMatches()
     {
         var matches = new List<WebTagMatch>(LocalFiles.Count);
-        foreach (var file in LocalFiles)
+        foreach (var file in LocalFiles.Where(file => file.IsWritable))
         {
             var remote = file.BoundRemote;
             var includeTrackFields = remote is not null && remote.IsWriteEnabled;
@@ -1708,13 +1783,25 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
 
         CancelSearchOps();
         CancelThumbnailOps();
+        CancelReleaseOps();
+        CancelCoverOps();
+        _release = null;
+        _coverRaw = null;
+        _coverMime = null;
+        _coverInfo = null;
+        _coverError = null;
+        CoverImage = null;
         _searchStateKey = null;
         HasSearchCompleted = false;
         Results.Clear();
         SelectedResult = null;
+        RemoteTracks.Clear();
+        LocalFiles.Clear();
+        LocalFileOptions.Clear();
         SearchSummary = string.Empty;
         StatusMessage = string.Empty;
         _step3Ready = false;
+        RefreshCoverState();
         RefreshCommands();
     }
 
@@ -1722,13 +1809,26 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
     {
         CancelSearchOps();
         CancelThumbnailOps();
+        CancelReleaseOps();
+        CancelCoverOps();
+        _release = null;
+        _coverRaw = null;
+        _coverMime = null;
+        _coverInfo = null;
+        _coverError = null;
+        CoverImage = null;
         _fieldRowsSourceId = null;
         _searchStateKey = null;
         HasSearchCompleted = false;
         Results.Clear();
         SelectedResult = null;
+        RemoteTracks.Clear();
+        LocalFiles.Clear();
+        LocalFileOptions.Clear();
         SearchSummary = string.Empty;
         StatusMessage = string.Empty;
+        _step3Ready = false;
+        RefreshCoverState();
         RefreshCommands();
     }
 
@@ -1771,7 +1871,7 @@ public sealed partial class WebTagSearchViewModel : ObservableObject
         ReAutoMatchCommand.NotifyCanExecuteChanged();
         ClearMatchesCommand.NotifyCanExecuteChanged();
         UnbindRemoteCommand.NotifyCanExecuteChanged();
-        RefreshCoverState();
+        RetryCoverCommand.NotifyCanExecuteChanged();
     }
 
     private void ShowMessage(string message, string title, bool isError)

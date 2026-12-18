@@ -63,30 +63,25 @@ public sealed class TapTempoCalculator
         }
 
         // 漏拍/节奏突变保护：已有 ≥ 4 次敲击且本次间隔偏离中位间隔超过 ±35% 时，
-        // 从上一拍 + 本拍重新建立窗口，避免一次手滑污染整个线性回归。
-        var wasReset = false;
+        // 以本拍作为新一轮起点重新建立窗口（与超时停顿一致），避免异常间隔污染回归或误判稳定。
         if (_timestamps.Count >= 4)
         {
             var median = ComputeMedianInterval(_timestamps);
             if (median > 0 && Math.Abs(delta - median) / median > OutlierDeviationRatio)
             {
                 _timestamps.Clear();
-                _timestamps.Add(last);
                 _timestamps.Add(timestampSeconds);
-                wasReset = true;
+                return new TapTempoSnapshot(null, 1, false, WasReset: true);
             }
         }
 
-        if (!wasReset)
+        _timestamps.Add(timestampSeconds);
+        if (_timestamps.Count > MaxWindowSize)
         {
-            _timestamps.Add(timestampSeconds);
-            if (_timestamps.Count > MaxWindowSize)
-            {
-                _timestamps.RemoveAt(0);
-            }
+            _timestamps.RemoveAt(0);
         }
 
-        return CurrentSnapshot(wasReset);
+        return CurrentSnapshot(wasReset: false);
     }
 
     private TapTempoSnapshot CurrentSnapshot(bool wasReset)

@@ -112,14 +112,15 @@ public sealed class CoverGlow : Grid
         ApplyGlow(animate: IsVisible);
     }
 
-    private void ApplyGlow(bool animate)
+    internal void ApplyGlow(bool animate)
     {
         var incoming = _inactiveLayer;
+        // 颜色本身的 Alpha 仅在 CreateGlowBrush 内乘一次，避免二次相乘导致半透明色柔光偏暗。
         incoming.SetGlow(
             PrimaryColor,
-            Math.Clamp(PrimaryOpacity, 0.0, 1.0) * (PrimaryColor.A / 255.0),
+            Math.Clamp(PrimaryOpacity, 0.0, 1.0),
             SecondaryColor,
-            Math.Clamp(SecondaryOpacity, 0.0, 1.0) * (SecondaryColor.A / 255.0));
+            Math.Clamp(SecondaryOpacity, 0.0, 1.0));
 
         var version = ++_transitionVersion;
 
@@ -192,6 +193,10 @@ public sealed class CoverGlow : Grid
         _hasPaintedGlow = true;
     }
 
+    internal RadialGradientBrush? ActivePrimaryBrush => _activeLayer.PrimaryBrush;
+
+    internal RadialGradientBrush? ActiveSecondaryBrush => _activeLayer.SecondaryBrush;
+
     private void SwapLayers()
     {
         (_activeLayer, _inactiveLayer) = (_inactiveLayer, _activeLayer);
@@ -203,8 +208,11 @@ public sealed class CoverGlow : Grid
     /// </summary>
     private sealed class CoverGlowLayer : FrameworkElement
     {
-        private Brush? _primaryBrush;
-        private Brush? _secondaryBrush;
+        private RadialGradientBrush? _primaryBrush;
+        private RadialGradientBrush? _secondaryBrush;
+
+        public RadialGradientBrush? PrimaryBrush => _primaryBrush;
+        public RadialGradientBrush? SecondaryBrush => _secondaryBrush;
 
         public void SetGlow(Color primary, double primaryPeak, Color secondary, double secondaryPeak)
         {
@@ -236,7 +244,7 @@ public sealed class CoverGlow : Grid
             }
         }
 
-        private static Brush? CreateGlowBrush(Color color, double peakOpacity, double centerX, double centerY)
+        private static RadialGradientBrush? CreateGlowBrush(Color color, double peakOpacity, double centerX, double centerY)
         {
             var peak = Math.Clamp(peakOpacity, 0.0, 1.0) * (color.A / 255.0);
             if (peak <= 0.001)

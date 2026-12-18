@@ -19,12 +19,17 @@ public partial class MainWindow
 {
     private const int MaxCenterDeferAttempts = 30;
     private const int MaxCenterCorrectionAttempts = 5;
+    private const int MaxNowPlayingLoadedRowCovers = 256;
 
     private bool _centerCurrentRowPending;
     private TrackRowViewModel? _centerTargetRow;
 
     /// <summary>右侧列表的封面补加载是否已排队（滚动事件很密，合并成一次 dispatcher 回调）。</summary>
     private bool _nowPlayingCoverLoadQueued;
+
+    /// <summary>「正在播放」页右侧列表已加载行封面的有界 LRU，避免大列表滚动时位图引用无限堆积。</summary>
+    private readonly LinkedList<TrackRowViewModel> _nowPlayingCoverLru = new();
+    private readonly Dictionary<TrackRowViewModel, LinkedListNode<TrackRowViewModel>> _nowPlayingCoverLruNodes = [];
 
     /// <summary>已打开的封面浏览窗口（非模态、由主窗口拥有）；同一时间只保留一个实例。</summary>
     private CoverViewerWindow? _coverViewer;
@@ -36,6 +41,7 @@ public partial class MainWindow
     private readonly TapTempoCalculator _tapTempo = new();
     private bool _savingBpmEdit;
     private readonly List<(Border Host, double StartSeconds, double EndSeconds)> _bpmSegmentRowHosts = [];
+    private int _activeBpmSegmentIndex = -1;
     private bool _bpmPopupVmSubscribed;
 
     /// <summary>
@@ -420,14 +426,20 @@ public partial class MainWindow
     }
 
     /// <summary>
-    /// 「正在播放」页右侧列表的行容器生成后按需加载缩略图。这里不做 Unloaded 时的清理：
-    /// 行对象与播放列表页共用，清掉封面会让切回列表页时短暂变空（列表页的行自己会清理）。
+    /// 「正在播放」页右侧列表的行容器生成后按需加载缩略图，并登记到有界 LRU。
+    /// 不在容器 Unloaded 时立刻清图（与播放列表页共享行对象，避免切页瞬间闪烁），
+    /// 而是超过上限后按最久未见优先回收不可见行的缩略图，防止大列表内存持续增长。
     /// </summary>
     private void OnNowPlayingPageItemLoaded(object sender, RoutedEventArgs e)
     {
         if (sender is ListViewItem { DataContext: TrackRowViewModel row })
         {
+            TouchNowPlayingRowCover(row);
             _ = _vm.LoadRowCoverAsync(row);
+            if (_nowPlayingCoverLru.Count > MaxNowPlayingLoadedRowCovers)
+            {
+                QueueVisibleNowPlayingCoverLoad();
+            }
         }
     }
 
@@ -461,7 +473,7 @@ public partial class MainWindow
         }));
     }
 
-    /// <summary>对右侧列表当前已实化（在视口内）的行补加载缩略图。</summary>
+    /// <summary>对右侧列表当前已实化（在视口内）的行补加载缩略图，并回收超出上限的非可见行封面。</summary>
     private void LoadVisibleNowPlayingCovers()
     {
         if (!_vm.IsNowPlayingPageActive)
@@ -474,14 +486,83 @@ public partial class MainWindow
             return;
         }
 
+        HashSet<TrackRowViewModel>? visibleRows = _nowPlayingCoverLru.Count >= MaxNowPlayingLoadedRowCovers
+            ? []
+            : null;
+
         for (var i = 0; i < panel.Children.Count; i++)
         {
-            if (panel.Children[i] is ListViewItem { DataContext: TrackRowViewModel row } &&
-                row.CoverImage is null)
+            if (panel.Children[i] is ListViewItem { DataContext: TrackRowViewModel row })
             {
-                _ = _vm.LoadRowCoverAsync(row);
+                visibleRows?.Add(row);
+                TouchNowPlayingRowCover(row);
+                if (row.CoverImage is null)
+                {
+                    _ = _vm.LoadRowCoverAsync(row);
+                }
             }
         }
+
+        if (_nowPlayingCoverLru.Count > MaxNowPlayingLoadedRowCovers)
+        {
+            if (visibleRows is null)
+            {
+                visibleRows = [];
+                for (var i = 0; i < panel.Children.Count; i++)
+                {
+                    if (panel.Children[i] is ListViewItem { DataContext: TrackRowViewModel row })
+                    {
+                        visibleRows.Add(row);
+                    }
+                }
+            }
+
+            EvictExcessNowPlayingCovers(visibleRows);
+        }
+    }
+
+    private void TouchNowPlayingRowCover(TrackRowViewModel row)
+    {
+        if (_nowPlayingCoverLruNodes.TryGetValue(row, out var existing))
+        {
+            if (!ReferenceEquals(_nowPlayingCoverLru.First, existing))
+            {
+                _nowPlayingCoverLru.Remove(existing);
+                _nowPlayingCoverLru.AddFirst(existing);
+            }
+
+            return;
+        }
+
+        var node = _nowPlayingCoverLru.AddFirst(row);
+        _nowPlayingCoverLruNodes[row] = node;
+    }
+
+    private void EvictExcessNowPlayingCovers(HashSet<TrackRowViewModel> visibleRows)
+    {
+        var node = _nowPlayingCoverLru.Last;
+        while (node is not null && _nowPlayingCoverLru.Count > MaxNowPlayingLoadedRowCovers)
+        {
+            var previous = node.Previous;
+            var candidate = node.Value;
+            if (!visibleRows.Contains(candidate))
+            {
+                _nowPlayingCoverLru.Remove(node);
+                _nowPlayingCoverLruNodes.Remove(candidate);
+                if (candidate.CoverImage is not null)
+                {
+                    candidate.CoverImage = null;
+                }
+            }
+
+            node = previous;
+        }
+    }
+
+    private void ClearNowPlayingCoverLruTracking()
+    {
+        _nowPlayingCoverLru.Clear();
+        _nowPlayingCoverLruNodes.Clear();
     }
 
     /// <summary>双击「正在播放」页右侧列表的一行即播放该曲目。</summary>
@@ -895,6 +976,7 @@ public partial class MainWindow
     {
         UnsubscribeBpmPopupPositionUpdates();
         _bpmSegmentRowHosts.Clear();
+        _activeBpmSegmentIndex = -1;
         _tapTempo.Reset();
     }
 
@@ -944,7 +1026,15 @@ public partial class MainWindow
 
     private async void OnBpmSaveClick(object sender, RoutedEventArgs e)
     {
-        await SaveBpmEditFromPopupAsync();
+        try
+        {
+            await SaveBpmEditFromPopupAsync();
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Saving BPM edit from popup failed", ex);
+            ShowBpmEditError($"保存 BPM 失败：{ex.Message}");
+        }
     }
 
     private async void OnBpmClearManualClick(object sender, RoutedEventArgs e)
@@ -962,6 +1052,11 @@ public partial class MainWindow
             {
                 NowPlayingBpmPopup.IsOpen = false;
             }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Clearing manual BPM edit failed", ex);
+            ShowBpmEditError($"清除 BPM 修正失败：{ex.Message}");
         }
         finally
         {
@@ -1040,6 +1135,7 @@ public partial class MainWindow
         BpmSegmentsBarGrid.ColumnDefinitions.Clear();
         BpmSegmentsListPanel.Children.Clear();
         _bpmSegmentRowHosts.Clear();
+        _activeBpmSegmentIndex = -1;
 
         if (state.TooManyTempoChanges)
         {
@@ -1486,6 +1582,11 @@ public partial class MainWindow
                 Background = isCurrent ? activeRowBrush : Brushes.Transparent,
                 Child = rowGrid
             };
+            if (isCurrent && _activeBpmSegmentIndex < 0)
+            {
+                _activeBpmSegmentIndex = i;
+            }
+
             _bpmSegmentRowHosts.Add((rowHost, seg.StartSeconds, seg.EndSeconds));
             BpmSegmentsListPanel.Children.Add(rowHost);
         }
@@ -1501,13 +1602,31 @@ public partial class MainWindow
             return;
         }
 
-        var activeBrush = ResolveThemeBrush("RowSelectedBrush");
+        var nextActiveIndex = -1;
         for (var i = 0; i < _bpmSegmentRowHosts.Count; i++)
         {
-            var (host, start, end) = _bpmSegmentRowHosts[i];
-            var isCurrent = IsPositionInSegment(
-                positionSeconds, start, end, i == _bpmSegmentRowHosts.Count - 1);
-            host.Background = isCurrent ? activeBrush : Brushes.Transparent;
+            var (_, start, end) = _bpmSegmentRowHosts[i];
+            if (IsPositionInSegment(positionSeconds, start, end, i == _bpmSegmentRowHosts.Count - 1))
+            {
+                nextActiveIndex = i;
+                break;
+            }
+        }
+
+        if (nextActiveIndex == _activeBpmSegmentIndex)
+        {
+            return;
+        }
+
+        if (_activeBpmSegmentIndex >= 0 && _activeBpmSegmentIndex < _bpmSegmentRowHosts.Count)
+        {
+            _bpmSegmentRowHosts[_activeBpmSegmentIndex].Host.Background = Brushes.Transparent;
+        }
+
+        _activeBpmSegmentIndex = nextActiveIndex;
+        if (nextActiveIndex >= 0)
+        {
+            _bpmSegmentRowHosts[nextActiveIndex].Host.Background = ResolveThemeBrush("RowSelectedBrush");
         }
     }
 
@@ -1618,51 +1737,68 @@ public partial class MainWindow
     /// </summary>
     private async void OnNowPlayingAudioInfoClick(object sender, RoutedEventArgs e)
     {
-        if (_vm.CurrentRow?.Track is not { } track)
-        {
-            return;
-        }
-
-        int? fileBitsPerSample = null;
         try
         {
-            fileBitsPerSample = await Task.Run(() =>
+            if (_vm.CurrentRow?.Track is not { } track)
             {
-                try
+                return;
+            }
+
+            // 在异步读标签之前先对管线与音量拍照，避免等待期间切歌导致曲目与管线信息错配。
+            var volume = _host.Player.Volume;
+            var pipeline = _host.Player.Pipeline;
+
+            int? fileBitsPerSample = null;
+            try
+            {
+                fileBitsPerSample = await Task.Run(() =>
                 {
-                    return _host.TagService.Read(_host.Media.ResolvePlayablePath(track.Path), includeCover: false).BitsPerSample;
-                }
-                catch (Exception ex)
-                {
-                    _host.Logger.Debug(
-                        $"Audio info: reading tag properties failed for '{track.Path}': {ex.Message}");
-                    return (int?)null;
-                }
-            });
+                    try
+                    {
+                        return _host.TagService.Read(_host.Media.ResolvePlayablePath(track.Path), includeCover: false).BitsPerSample;
+                    }
+                    catch (Exception ex)
+                    {
+                        _host.Logger.Debug(
+                            $"Audio info: reading tag properties failed for '{track.Path}': {ex.Message}");
+                        return (int?)null;
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Debug($"Audio info: reading tag properties failed: {ex.Message}");
+            }
+
+            if (_closing || !IsLoaded || !ReferenceEquals(_vm.CurrentRow?.Track, track))
+            {
+                return;
+            }
+
+            var report = AudioPipelineFormatter.Build(
+                track,
+                fileBitsPerSample,
+                volume,
+                pipeline);
+
+            if (_audioInfoWindow is { IsLoaded: true })
+            {
+                _audioInfoWindow.Close();
+            }
+
+            var window = new AudioInfoWindow(report, track.Title, BuildAudioInfoSubtitle(track))
+            {
+                Owner = this
+            };
+            window.Closed += OnAudioInfoClosed;
+            _audioInfoWindow = window;
+            window.Show();
         }
         catch (Exception ex)
         {
-            _host.Logger.Debug($"Audio info: reading tag properties failed: {ex.Message}");
+            _host.Logger.Error("Opening audio info window failed", ex);
+            _vm.SetStatus($"打开音频信息失败：{ex.Message}");
         }
-
-        var report = AudioPipelineFormatter.Build(
-            track,
-            fileBitsPerSample,
-            _host.Player.Volume,
-            _host.Player.Pipeline);
-
-        if (_audioInfoWindow is { IsLoaded: true })
-        {
-            _audioInfoWindow.Close();
-        }
-
-        var window = new AudioInfoWindow(report, track.Title, BuildAudioInfoSubtitle(track))
-        {
-            Owner = this
-        };
-        window.Closed += OnAudioInfoClosed;
-        _audioInfoWindow = window;
-        window.Show();
     }
 
     private void OnAudioInfoClosed(object? sender, EventArgs e)

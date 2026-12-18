@@ -36,7 +36,7 @@ public static class ViewLayoutFactory
     /// </summary>
     public static PlaylistViewLayout Normalize(PlaylistViewLayout? layout)
     {
-        if (layout is null || layout.Columns.Count == 0)
+        if (layout is null || layout.Columns is null || layout.Columns.Count == 0)
         {
             return CreateDefault();
         }
@@ -63,15 +63,21 @@ public static class ViewLayoutFactory
 
         foreach (var column in layout.Columns)
         {
-            if (!byKey.TryGetValue(column.Key, out var descriptor) || !seen.Add(descriptor.Key))
+            if (column is null ||
+                string.IsNullOrWhiteSpace(column.Key) ||
+                !byKey.TryGetValue(column.Key, out var descriptor) ||
+                !seen.Add(descriptor.Key))
             {
                 continue;
             }
 
+            var width = !double.IsFinite(column.Width) || column.Width <= 0
+                ? descriptor.DefaultWidth
+                : column.Width;
             normalized.Columns.Add(new PlaylistColumn
             {
                 Key = descriptor.Key,
-                Width = Math.Clamp(column.Width <= 0 ? descriptor.DefaultWidth : column.Width, descriptor.MinWidth, 1200),
+                Width = Math.Clamp(width, descriptor.MinWidth, 1200),
                 Visible = column.Visible,
                 // Pins only make sense for the columns a user can see and drag in the grouped
                 // header; older layouts deserialize without one and default to left.
@@ -174,8 +180,10 @@ public static class ViewLayoutFactory
 
         try
         {
-            return JsonSerializer.Deserialize<SmartPlaylistDefinition>(json, JsonDefaults.Options)
-                   ?? new SmartPlaylistDefinition();
+            var definition = JsonSerializer.Deserialize<SmartPlaylistDefinition>(json, JsonDefaults.Options)
+                             ?? new SmartPlaylistDefinition();
+            definition.Rules ??= [];
+            return definition;
         }
         catch (JsonException)
         {

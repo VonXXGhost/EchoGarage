@@ -37,15 +37,17 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     private SpectrumProcessor? _processor;
     private SpectrumOptions _options = SpectrumOptions.Default;
 
-    /// <summary>无锁顺序锁与写入快照（音频线程递增，UI 线程只读）。</summary>
+    /// <summary>无锁顺序锁与写入快照（仅由音频线程 Write() 写入，UI 线程只读）。</summary>
     private long _writeSeq;
     private long _written;
     private int _lastBatchFrames;
     private long _lastWriteTimestamp;
+    private int _appliedResetVersion;
 
     private int _wakeRequested;
     private int _resetVersion;
     private int _seenResetVersion;
+    private int _lastSeenAppliedReset;
     private long _frames;
     private double _totalMs;
     private double _maxMs;
@@ -55,7 +57,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     private double _staleSeconds;
     private int _sampleRate;
     private int _channels = 2;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event EventHandler? ActivityDetected;
 
@@ -89,17 +91,17 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         {
             if (_sampleRate != rate)
             {
-                _sampleRate = rate;
+                Volatile.Write(ref _sampleRate, rate);
                 _processor = null; // 采样率变了，频段 → bin 的映射要重算
             }
 
-            _channels = Math.Max(1, channels);
+            Volatile.Write(ref _channels, Math.Max(1, channels));
         }
 
         Reset();
     }
 
-    /// <summary>音频线程回调：下混 + 写环形缓冲。只做算术与一次 Volatile 写，不分配也不加锁。</summary>
+    /// <summary>音频线程回调：下混 + 写环形缓冲。作为顺序锁唯一写入方，不分配也不加锁。</summary>
     public void Write(float[] samples, int offset, int count)
     {
         if (_disposed || count <= 0)
@@ -107,15 +109,22 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
             return;
         }
 
-        var channels = _channels;
+        var channels = Volatile.Read(ref _channels);
+        if (channels <= 0)
+        {
+            return;
+        }
+
         var frames = count / channels;
         if (frames <= 0)
         {
             return;
         }
 
+        var resetVersion = Volatile.Read(ref _resetVersion);
+        var position = _appliedResetVersion != resetVersion ? 0L : _written;
+
         var ring = _ring;
-        var position = Volatile.Read(ref _written);
         var index = (int)(position & RingMask);
         if (channels == 1)
         {
@@ -142,11 +151,12 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
             }
         }
 
-        var seq = Volatile.Read(ref _writeSeq);
+        var seq = _writeSeq;
         Volatile.Write(ref _writeSeq, seq + 1);
         Volatile.Write(ref _written, position + frames);
         Volatile.Write(ref _lastBatchFrames, frames);
         Volatile.Write(ref _lastWriteTimestamp, _timestampProvider());
+        Volatile.Write(ref _appliedResetVersion, resetVersion);
         Volatile.Write(ref _writeSeq, seq + 2);
         if (Volatile.Read(ref _wakeRequested) != 0 &&
             Interlocked.Exchange(ref _wakeRequested, 0) == 1)
@@ -158,13 +168,8 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     /// <summary>丢弃已缓冲的旧样本并复位弹道（跳转 / 停止 / 换曲）。可在 UI 或工作线程调用。</summary>
     public void Reset()
     {
-        var seq = Volatile.Read(ref _writeSeq);
-        Volatile.Write(ref _writeSeq, seq + 1);
-        Volatile.Write(ref _written, 0);
-        Volatile.Write(ref _lastBatchFrames, 0);
-        Volatile.Write(ref _lastWriteTimestamp, 0);
-        Volatile.Write(ref _writeSeq, seq + 2);
-        Volatile.Write(ref _lastWritten, 0);
+        // 不触碰 _writeSeq / _written（保证单写者顺序锁奇偶性不被破坏）；
+        // 通过递增 _resetVersion 让 Write() 与 NextFrame() 各自完成无锁复位。
         Interlocked.Increment(ref _resetVersion);
         lock (_gate)
         {
@@ -181,7 +186,14 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         }
 
         Volatile.Write(ref _wakeRequested, 1);
-        if (Volatile.Read(ref _written) != Volatile.Read(ref _lastWritten) &&
+        var resetVersion = Volatile.Read(ref _resetVersion);
+        ReadWriteSnapshot(out var written, out _, out _, out var appliedResetVersion);
+        var hasUnseenPostResetSamples =
+            appliedResetVersion == resetVersion &&
+            written > 0 &&
+            (appliedResetVersion != Volatile.Read(ref _lastSeenAppliedReset) ||
+             written != Volatile.Read(ref _lastWritten));
+        if (hasUnseenPostResetSamples &&
             Interlocked.Exchange(ref _wakeRequested, 0) == 1)
         {
             ThreadPool.UnsafeQueueUserWorkItem(static state => ((SpectrumAnalyzer)state!).RaiseActivityDetected(), this);
@@ -224,17 +236,29 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         }
 
         var processor = EnsureProcessor();
-        ReadWriteSnapshot(out var written, out var batchFrames, out var writeTimestamp);
+        ReadWriteSnapshot(out var written, out var batchFrames, out var writeTimestamp, out var appliedResetVersion);
+        var channels = Volatile.Read(ref _channels);
         double[] measured;
 
-        if (written < processor.FftSize || _channels <= 0)
+        var resetPending = appliedResetVersion != resetVersion;
+        if (resetPending || written < processor.FftSize || channels <= 0)
         {
+            // 始终更新 _lastWritten / _lastSeenAppliedReset，防止 0 < written < FftSize 时
+            // RequestWakeNotification() 反复误判有新样本导致唤醒/休眠空转。
+            Volatile.Write(ref _lastWritten, written);
+            Volatile.Write(ref _lastSeenAppliedReset, appliedResetVersion);
+            if (resetPending)
+            {
+                _displayCursor = 0;
+            }
+
             measured = _silentBands;
             _staleSeconds += dt;
         }
         else
         {
-            if (written == Volatile.Read(ref _lastWritten))
+            if (written == Volatile.Read(ref _lastWritten) &&
+                appliedResetVersion == Volatile.Read(ref _lastSeenAppliedReset))
             {
                 _staleSeconds += dt;
             }
@@ -244,6 +268,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
             }
 
             Volatile.Write(ref _lastWritten, written);
+            Volatile.Write(ref _lastSeenAppliedReset, appliedResetVersion);
             if (_staleSeconds > StaleSeconds)
             {
                 measured = _silentBands;
@@ -314,27 +339,28 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     {
         _disposed = true;
         Volatile.Write(ref _wakeRequested, 0);
-        var seq = Volatile.Read(ref _writeSeq);
-        Volatile.Write(ref _writeSeq, seq + 1);
-        Volatile.Write(ref _written, 0);
-        Volatile.Write(ref _lastBatchFrames, 0);
-        Volatile.Write(ref _lastWriteTimestamp, 0);
-        Volatile.Write(ref _writeSeq, seq + 2);
+        Interlocked.Increment(ref _resetVersion);
     }
 
-    private void ReadWriteSnapshot(out long written, out int batchFrames, out long writeTimestamp)
+    private void ReadWriteSnapshot(
+        out long written,
+        out int batchFrames,
+        out long writeTimestamp,
+        out int appliedResetVersion)
     {
         for (var attempt = 0; attempt < 8; attempt++)
         {
             var s1 = Volatile.Read(ref _writeSeq);
             if ((s1 & 1) != 0)
             {
+                Thread.SpinWait(1);
                 continue;
             }
 
             written = Volatile.Read(ref _written);
             batchFrames = Volatile.Read(ref _lastBatchFrames);
             writeTimestamp = Volatile.Read(ref _lastWriteTimestamp);
+            appliedResetVersion = Volatile.Read(ref _appliedResetVersion);
             var s2 = Volatile.Read(ref _writeSeq);
             if (s1 == s2)
             {
@@ -345,6 +371,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         written = Volatile.Read(ref _written);
         batchFrames = Volatile.Read(ref _lastBatchFrames);
         writeTimestamp = Volatile.Read(ref _lastWriteTimestamp);
+        appliedResetVersion = Volatile.Read(ref _appliedResetVersion);
     }
 
     private void RaiseActivityDetected()

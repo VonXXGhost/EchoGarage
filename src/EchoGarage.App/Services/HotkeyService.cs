@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using EchoGarage.App.ViewModels;
@@ -30,11 +31,12 @@ public sealed class HotkeyService : IDisposable
     private const int FirstGlobalId = 0xE900;
 
     /// <summary>
-    /// 标点键的规范名 → WPF Key。WPF 的 Key 枚举名（OemSemicolon / OemPlus / …）与
+    /// 标点与特殊键的规范名 → WPF Key。WPF 的 Key 枚举名（Back / OemSemicolon / OemPlus / …）与
     /// <see cref="HotkeyGesture"/> 的规范名不同，不能依赖 <c>Enum.TryParse</c>。
     /// </summary>
     private static readonly Dictionary<string, Key> PunctuationKeys = new(StringComparer.OrdinalIgnoreCase)
     {
+        ["Backspace"] = Key.Back,
         ["Semicolon"] = Key.OemSemicolon,
         ["Equals"] = Key.OemPlus,
         ["Comma"] = Key.OemComma,
@@ -255,18 +257,17 @@ public sealed class HotkeyService : IDisposable
 
     /// <summary>
     /// Never execute UI work inside the hook callback: blocking it makes Windows drop the hook.
-    /// Queue the action on the dispatcher instead.
+    /// Queue the action on the dispatcher instead; drop it silently if the dispatcher is shutting down.
     /// </summary>
     private static void DispatchToUi(Action action)
     {
         var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is not null && !dispatcher.HasShutdownStarted)
+        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
         {
-            dispatcher.BeginInvoke(action);
             return;
         }
 
-        action();
+        dispatcher.BeginInvoke(action);
     }
 
     /// <summary>
@@ -305,8 +306,8 @@ public sealed class HotkeyService : IDisposable
         string.Equals(gesture.Key, e.KeyName, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Matches a key press against the local bindings. Plain (unmodified) keys are ignored
-    /// while a text box has focus so typing in the search box is not stolen.
+    /// Matches a key press against the local bindings. Plain and Shift-only keys are ignored
+    /// while a text input control has focus so typing in search/edit boxes is not stolen.
     /// </summary>
     public bool TryHandleLocal(KeyEventArgs e)
     {
@@ -315,11 +316,11 @@ public sealed class HotkeyService : IDisposable
             return false;
         }
 
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var key = NormalizeKey(e);
         var modifiers = ToHotkeyModifiers(Keyboard.Modifiers);
         var focused = Keyboard.FocusedElement as DependencyObject;
-        var isTextInput = focused is TextBox ||
-                          (focused is FrameworkElement element && element.TemplatedParent is TextBox);
+        var isTextInput = focused is TextBoxBase or PasswordBox ||
+                          (focused is FrameworkElement element && element.TemplatedParent is TextBoxBase or PasswordBox);
 
         foreach (var entry in _local)
         {
@@ -334,7 +335,7 @@ public sealed class HotkeyService : IDisposable
                 continue;
             }
 
-            if (isTextInput && modifiers == HotkeyModifiers.None)
+            if (isTextInput && modifiers is HotkeyModifiers.None or HotkeyModifiers.Shift)
             {
                 continue;
             }
@@ -345,6 +346,14 @@ public sealed class HotkeyService : IDisposable
 
         return false;
     }
+
+    internal static Key NormalizeKey(KeyEventArgs e) => e.Key switch
+    {
+        Key.System => e.SystemKey,
+        Key.ImeProcessed => e.ImeProcessedKey,
+        Key.DeadCharProcessed => e.DeadCharProcessedKey,
+        _ => e.Key
+    };
 
     private void AddBinding(HotkeyBinding binding, HotkeyGesture gesture)
     {
@@ -481,7 +490,7 @@ public sealed class HotkeyService : IDisposable
     private static bool MatchesKey(string canonicalName, Key key) =>
         ToWpfKey(canonicalName) == key;
 
-    private static Key? ToWpfKey(string name)
+    internal static Key? ToWpfKey(string name)
     {
         if (name.Length == 1)
         {

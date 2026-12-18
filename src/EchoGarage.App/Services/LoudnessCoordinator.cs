@@ -15,6 +15,8 @@ namespace EchoGarage.App.Services;
 /// </summary>
 public sealed class LoudnessCoordinator
 {
+    private const long ProgressReportIntervalMs = 60;
+
     private readonly AppHost _host;
     private readonly MainViewModel _vm;
     private readonly IDialogService _dialogs;
@@ -173,6 +175,7 @@ public sealed class LoudnessCoordinator
         _host.Logger.Info($"Loudness scan started: files={rows.Count}, rescan={isRescan}");
 
         var fractions = new double[rows.Count];
+        var lastReportTick = 0L;
         var gate = new object();
         var parallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
 
@@ -193,14 +196,24 @@ public sealed class LoudnessCoordinator
                     var fraction = report.Fraction >= 0 ? Math.Clamp(report.Fraction, 0, 1) : 0;
                     double overall;
                     int done;
+                    var shouldDispatch = false;
+                    var now = Environment.TickCount64;
                     lock (gate)
                     {
                         fractions[rowIndex] = fraction;
                         overall = rows.Count > 0 ? fractions.Sum() / rows.Count : 0;
                         done = finished;
+                        if (fraction >= 1.0 || now - lastReportTick >= ProgressReportIntervalMs)
+                        {
+                            lastReportTick = now;
+                            shouldDispatch = true;
+                        }
                     }
 
-                    window.ReportBatch(done, rows.Count, overall, row.FileName);
+                    if (shouldDispatch)
+                    {
+                        window.ReportBatch(done, rows.Count, overall, row.FileName);
+                    }
                 });
 
                 try
@@ -217,6 +230,7 @@ public sealed class LoudnessCoordinator
                         fractions[rowIndex] = 1.0;
                         done = finished;
                         overall = rows.Count > 0 ? fractions.Sum() / rows.Count : 1.0;
+                        lastReportTick = Environment.TickCount64;
                     }
 
                     window.ReportBatch(done, rows.Count, overall, row.FileName);
@@ -239,6 +253,7 @@ public sealed class LoudnessCoordinator
                         fractions[rowIndex] = 1.0;
                         done = finished;
                         overall = rows.Count > 0 ? fractions.Sum() / rows.Count : 1.0;
+                        lastReportTick = Environment.TickCount64;
                     }
 
                     _host.Logger.Warn($"Loudness scan failed: file={row.Track.Path}, error={ex.Message}");

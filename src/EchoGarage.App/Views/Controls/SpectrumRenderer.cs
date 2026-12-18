@@ -135,7 +135,7 @@ internal sealed class SpectrumRenderer
             return;
         }
 
-        // 检查是否有至少一根大于 0.75px 的可绘制柱体；全静音时跳过 StreamGeometry 与 PushClip 分配。
+        // 检查是否有至少一根大于 0.75px 的可绘制柱体；全静音时跳过 StreamGeometry 分配。
         var hasDrawableBar = false;
         for (var i = 0; i < bandCount; i++)
         {
@@ -190,10 +190,9 @@ internal sealed class SpectrumRenderer
 
         geometry.Freeze();
 
-        // 竖直渐变按「整个绘图区」映射，短柱只露下端深色，高柱爬到顶端亮色。
-        dc.PushClip(geometry);
-        dc.DrawRectangle(_barFill, null, _plot);
-        dc.Pop();
+        // 竖直渐变按「整个绘图区」绝对坐标映射，短柱只露下端深色，高柱爬到顶端亮色，
+        // 直接填充柱体几何，省去每帧 PushClip 的额外光栅裁剪开销。
+        dc.DrawGeometry(_barFill, null, geometry);
     }
 
     private void DrawPeaks(DrawingContext dc, SpectrumOptions? options, SpectrumFrame frame)
@@ -313,13 +312,20 @@ internal sealed class SpectrumRenderer
             _peakBrush = null;
         }
 
+        var showDbLabels = options.ShowGraticule && width >= MinimumWidthForDbLabels;
+        var showFrequencyLabels = options.ShowFrequencyLabels && width >= MinimumWidthForFrequencyLabels;
+        var dbColumn = showDbLabels ? DbLabelColumnWidth : 0;
+        var labelRow = showFrequencyLabels ? FrequencyLabelHeight : 0;
+        _plot = new Rect(0, PlotTopInset, Math.Max(0, width - dbColumn),
+            Math.Max(1, height - labelRow - PlotTopInset));
+
         if (style.BarBottom is { } bottomColor && style.BarTop is { } topColor)
         {
             var fill = new LinearGradientBrush
             {
-                MappingMode = BrushMappingMode.RelativeToBoundingBox,
-                StartPoint = new Point(0, 1),
-                EndPoint = new Point(0, 0),
+                MappingMode = BrushMappingMode.Absolute,
+                StartPoint = new Point(0, _plot.Bottom),
+                EndPoint = new Point(0, _plot.Top),
             };
             fill.GradientStops.Add(new GradientStop(bottomColor, 0));
             fill.GradientStops.Add(new GradientStop(topColor, 1));
@@ -330,13 +336,6 @@ internal sealed class SpectrumRenderer
         {
             _barFill = null;
         }
-
-        var showDbLabels = options.ShowGraticule && width >= MinimumWidthForDbLabels;
-        var showFrequencyLabels = options.ShowFrequencyLabels && width >= MinimumWidthForFrequencyLabels;
-        var dbColumn = showDbLabels ? DbLabelColumnWidth : 0;
-        var labelRow = showFrequencyLabels ? FrequencyLabelHeight : 0;
-        _plot = new Rect(0, PlotTopInset, Math.Max(0, width - dbColumn),
-            Math.Max(1, height - labelRow - PlotTopInset));
 
         var labels = new List<(FormattedText, Point)>();
         Brush? labelBrush = null;

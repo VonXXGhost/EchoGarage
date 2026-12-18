@@ -174,7 +174,8 @@ public static class CoverPaletteExtractor
 
             if (!TrySplit(histogram, boxes[splitIndex], out var lower, out var upper))
             {
-                break;
+                boxes[splitIndex] = boxes[splitIndex] with { Unsplittable = true };
+                continue;
             }
 
             boxes[splitIndex] = lower;
@@ -293,18 +294,42 @@ public static class CoverPaletteExtractor
     private static Box CreateBox(int[] histogram, int minR, int maxR, int minG, int maxG, int minB, int maxB)
     {
         var population = 0;
+        var actualMinR = maxR;
+        var actualMaxR = minR;
+        var actualMinG = maxG;
+        var actualMaxG = minG;
+        var actualMinB = maxB;
+        var actualMaxB = minB;
+
         for (var r = minR; r <= maxR; r++)
         {
             for (var g = minG; g <= maxG; g++)
             {
                 for (var b = minB; b <= maxB; b++)
                 {
-                    population += histogram[Index(r, g, b)];
+                    var count = histogram[Index(r, g, b)];
+                    if (count == 0)
+                    {
+                        continue;
+                    }
+
+                    population += count;
+                    if (r < actualMinR) actualMinR = r;
+                    if (r > actualMaxR) actualMaxR = r;
+                    if (g < actualMinG) actualMinG = g;
+                    if (g > actualMaxG) actualMaxG = g;
+                    if (b < actualMinB) actualMinB = b;
+                    if (b > actualMaxB) actualMaxB = b;
                 }
             }
         }
 
-        return new Box(minR, maxR, minG, maxG, minB, maxB, population);
+        if (population == 0)
+        {
+            return new Box(minR, minR, minG, minG, minB, minB, 0);
+        }
+
+        return new Box(actualMinR, actualMaxR, actualMinG, actualMaxG, actualMinB, actualMaxB, population);
     }
 
     private static bool TrySplit(int[] histogram, Box box, out Box lower, out Box upper)
@@ -440,9 +465,10 @@ public static class CoverPaletteExtractor
         int MaxG,
         int MinB,
         int MaxB,
-        int Population)
+        int Population,
+        bool Unsplittable = false)
     {
         public bool IsSplittable =>
-            Population > 1 && (MaxR > MinR || MaxG > MinG || MaxB > MinB);
+            !Unsplittable && Population > 1 && (MaxR > MinR || MaxG > MinG || MaxB > MinB);
     }
 }

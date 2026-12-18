@@ -23,12 +23,14 @@ public sealed class TagBatchEditTests
     }
 
     [Fact]
-    public void GetFieldValues_YearStaysFourDigitTextEvenWhenRawYearTextHasDate()
+    public void GetFieldValues_PrefersRawYearTextWhenPresentAndFallsBackToYear()
     {
-        // 列表 / 分组 / 规范化依赖数字语义，因此面板以外的消费者仍只能看到 4 位年份。
-        var values = TagBatchEditor.GetFieldValues(CreateTag(2025, "2025.06.04"));
+        // 年份字段需要向属性面板与规范化规则（如「日期时间只保留日期」）暴露原始日期文本。
+        var withRawText = TagBatchEditor.GetFieldValues(CreateTag(2025, " 2025.06.04 "));
+        Assert.Equal("2025.06.04", withRawText[TagFieldKeys.Year]);
 
-        Assert.Equal("2025", values[TagFieldKeys.Year]);
+        var withoutRawText = TagBatchEditor.GetFieldValues(CreateTag(2025, "   "));
+        Assert.Equal("2025", withoutRawText[TagFieldKeys.Year]);
     }
 
     [Fact]

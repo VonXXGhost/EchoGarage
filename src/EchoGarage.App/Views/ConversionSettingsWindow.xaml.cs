@@ -663,6 +663,7 @@ public partial class ConversionSettingsWindow : ThemedWindow
                 return;
             }
 
+            e.Handled = true;
             CloseWithUnsavedCheck();
         }
     }

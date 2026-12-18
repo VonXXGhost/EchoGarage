@@ -84,6 +84,9 @@ public sealed class WaveformSeekBar : FrameworkElement
     private StreamGeometry _lowGeometry = new();
     private StreamGeometry _midGeometry = new();
     private StreamGeometry _highGeometry = new();
+    private bool _hasLow;
+    private bool _hasMid;
+    private bool _hasHigh;
 
     private int _geometryDeviceWidth = -1;
     private int _geometryDeviceHeight = -1;
@@ -96,10 +99,12 @@ public sealed class WaveformSeekBar : FrameworkElement
     private double _dpiScale = 1;
     private Point _hoverPoint;
     private bool _hasHover;
+    private int _lastHoverDeviceX = -1;
     private double _previewSeconds = double.NaN;
     private bool _isSeeking;
     private bool _seekCancelled;
 
+    private Window? _hostWindow;
     private readonly bool _animationsEnabled = SystemParameters.ClientAreaAnimation;
     private bool _animationHooked;
     private long _loadingStartedTimestamp;
@@ -201,8 +206,9 @@ public sealed class WaveformSeekBar : FrameworkElement
 
     protected override Size MeasureOverride(Size availableSize)
     {
+        var width = double.IsInfinity(availableSize.Width) ? 0 : availableSize.Width;
         var height = double.IsNaN(Height) ? 28 : Height;
-        return new Size(availableSize.Width, height);
+        return new Size(width, height);
     }
 
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
@@ -278,9 +284,9 @@ public sealed class WaveformSeekBar : FrameworkElement
         // 整层只画一遍：先按 100% 不透明度铺满三色带，再用轨道底色以 (1 - 26%) 覆盖已播放区。
         // 覆盖结果与「三色带在 26% 不透明度下叠在轨道底上」逐像素等价（轨道底为不透明纯色），
         // 但省掉一次整层几何绘制与两次 PushClip —— 4K 下这是 138 → 148 fps 的差别。
-        DrawBand(dc, _lowGeometry, LowBrush);
-        DrawBand(dc, _midGeometry, MidBrush);
-        DrawBand(dc, _highGeometry, HighBrush);
+        DrawBand(dc, _lowGeometry, LowBrush, _hasLow);
+        DrawBand(dc, _midGeometry, MidBrush, _hasMid);
+        DrawBand(dc, _highGeometry, HighBrush, _hasHigh);
 
         // 从占位动画切换到真实波形：波形逐渐显现，占位曲线同步淡出。
         var waveformOpacity = GetWaveformOpacity(now);
@@ -354,9 +360,9 @@ public sealed class WaveformSeekBar : FrameworkElement
         DrawFocusAdorner(dc, width, height);
     }
 
-    private void DrawBand(DrawingContext dc, Geometry geometry, Brush? brush)
+    private static void DrawBand(DrawingContext dc, Geometry geometry, Brush? brush, bool hasGeometry)
     {
-        if (brush is null || geometry.Bounds.IsEmpty)
+        if (brush is null || !hasGeometry)
         {
             return;
         }
@@ -510,9 +516,30 @@ public sealed class WaveformSeekBar : FrameworkElement
         bar.InvalidateVisual();
     }
 
-    private void OnLoaded(object sender, RoutedEventArgs e) => UpdateAnimationHook();
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        _hostWindow = Window.GetWindow(this);
+        if (_hostWindow is not null)
+        {
+            _hostWindow.StateChanged -= OnHostWindowStateChanged;
+            _hostWindow.StateChanged += OnHostWindowStateChanged;
+        }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e) => UnhookAnimation();
+        UpdateAnimationHook();
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (_hostWindow is not null)
+        {
+            _hostWindow.StateChanged -= OnHostWindowStateChanged;
+            _hostWindow = null;
+        }
+
+        UnhookAnimation();
+    }
+
+    private void OnHostWindowStateChanged(object? sender, EventArgs e) => UpdateAnimationHook();
 
     private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
@@ -535,6 +562,12 @@ public sealed class WaveformSeekBar : FrameworkElement
                 return;
             }
 
+            // 占位延迟窗口内不透明度仍为 0，跳过无意义的视觉重绘。
+            if (GetPlaceholderOpacity(Stopwatch.GetTimestamp()) <= 0.01)
+            {
+                return;
+            }
+
             InvalidateVisual();
             return;
         }
@@ -551,7 +584,9 @@ public sealed class WaveformSeekBar : FrameworkElement
 
     private void UpdateAnimationHook()
     {
-        var needed = IsVisible && HasActiveAnimation();
+        var needed = IsVisible
+                     && _hostWindow?.WindowState != WindowState.Minimized
+                     && HasActiveAnimation();
         if (needed == _animationHooked)
         {
             return;
@@ -690,6 +725,9 @@ public sealed class WaveformSeekBar : FrameworkElement
         var low = new StreamGeometry();
         var mid = new StreamGeometry();
         var high = new StreamGeometry();
+        var hasLow = false;
+        var hasMid = false;
+        var hasHigh = false;
         if (columns > 0)
         {
             var lowBottom = new double[columns];
@@ -734,6 +772,21 @@ public sealed class WaveformSeekBar : FrameworkElement
                 var midPx = Math.Clamp((int)Math.Round(heightPx * (midByte / 255.0)), 0, heightPx - lowPx);
                 var highPx = heightPx - lowPx - midPx;
 
+                if (lowPx > 0)
+                {
+                    hasLow = true;
+                }
+
+                if (midPx > 0)
+                {
+                    hasMid = true;
+                }
+
+                if (highPx > 0)
+                {
+                    hasHigh = true;
+                }
+
                 lowBottom[column] = deviceHeight;
                 lowTop[column] = deviceHeight - lowPx;
                 midBottom[column] = lowTop[column];
@@ -742,9 +795,20 @@ public sealed class WaveformSeekBar : FrameworkElement
                 highTop[column] = midTop[column] - highPx;
             }
 
-            BuildBand(low, columns, lowBottom, lowTop, _dpiScale);
-            BuildBand(mid, columns, midBottom, midTop, _dpiScale);
-            BuildBand(high, columns, highBottom, highTop, _dpiScale);
+            if (hasLow)
+            {
+                BuildBand(low, columns, lowBottom, lowTop, _dpiScale, flatBottom: true);
+            }
+
+            if (hasMid)
+            {
+                BuildBand(mid, columns, midBottom, midTop, _dpiScale, flatBottom: false);
+            }
+
+            if (hasHigh)
+            {
+                BuildBand(high, columns, highBottom, highTop, _dpiScale, flatBottom: false);
+            }
         }
 
         low.Freeze();
@@ -753,39 +817,65 @@ public sealed class WaveformSeekBar : FrameworkElement
         _lowGeometry = low;
         _midGeometry = mid;
         _highGeometry = high;
+        _hasLow = hasLow;
+        _hasMid = hasMid;
+        _hasHigh = hasHigh;
     }
 
     /// <summary>
-    /// 一条闭合阶梯折线：底边从左到右、顶边从右到左，中间用竖直台阶连接。
-    /// 顶点数约为 4×列数，但只有一条 figure，软硬件合成都只需要处理一条路径。
+    /// 一条闭合阶梯折线：底边从左到右、顶边从右到左，只在高度变化处落台阶顶点，
+    /// 平坦低频底边仅输出首尾两点，消除冗余共线点与重复顶点。
     /// </summary>
-    private static void BuildBand(
-        StreamGeometry geometry, int columns, double[] bottomPx, double[] topPx, double dpiScale)
+    internal static void BuildBand(
+        StreamGeometry geometry, int columns, double[] bottomPx, double[] topPx, double dpiScale, bool flatBottom)
     {
+        if (columns <= 0)
+        {
+            return;
+        }
+
+        var invDpi = 1.0 / dpiScale;
         using var context = geometry.Open();
-        context.BeginFigure(new Point(0, bottomPx[0] / dpiScale), true, true);
+        var startBottomY = bottomPx[0] * invDpi;
+        context.BeginFigure(new Point(0, startBottomY), isFilled: true, isClosed: true);
 
-        for (var column = 0; column < columns; column++)
+        if (flatBottom)
         {
-            var right = (column + 1) / dpiScale;
-            context.LineTo(new Point(right, bottomPx[column] / dpiScale), false, false);
-            if (column + 1 < columns)
+            context.LineTo(new Point(columns * invDpi, startBottomY), isStroked: false, isSmoothJoin: false);
+        }
+        else
+        {
+            var prevBottomY = bottomPx[0];
+            for (var column = 1; column < columns; column++)
             {
-                context.LineTo(new Point(right, bottomPx[column + 1] / dpiScale), false, false);
+                var y = bottomPx[column];
+                if (y != prevBottomY)
+                {
+                    var x = column * invDpi;
+                    context.LineTo(new Point(x, prevBottomY * invDpi), isStroked: false, isSmoothJoin: false);
+                    context.LineTo(new Point(x, y * invDpi), isStroked: false, isSmoothJoin: false);
+                    prevBottomY = y;
+                }
+            }
+
+            context.LineTo(new Point(columns * invDpi, prevBottomY * invDpi), isStroked: false, isSmoothJoin: false);
+        }
+
+        var lastTopY = topPx[columns - 1];
+        context.LineTo(new Point(columns * invDpi, lastTopY * invDpi), isStroked: false, isSmoothJoin: false);
+        for (var column = columns - 2; column >= 0; column--)
+        {
+            var y = topPx[column];
+            if (y != lastTopY)
+            {
+                var x = (column + 1) * invDpi;
+                context.LineTo(new Point(x, lastTopY * invDpi), isStroked: false, isSmoothJoin: false);
+                context.LineTo(new Point(x, y * invDpi), isStroked: false, isSmoothJoin: false);
+                lastTopY = y;
             }
         }
 
-        for (var column = columns - 1; column >= 0; column--)
-        {
-            var left = column / dpiScale;
-            var right = (column + 1) / dpiScale;
-            context.LineTo(new Point(right, topPx[column] / dpiScale), false, false);
-            context.LineTo(new Point(left, topPx[column] / dpiScale), false, false);
-            if (column > 0)
-            {
-                context.LineTo(new Point(left, topPx[column - 1] / dpiScale), false, false);
-            }
-        }
+        context.LineTo(new Point(0, lastTopY * invDpi), isStroked: false, isSmoothJoin: false);
     }
 
     /// <summary>渐进快照可能只带前缀数组，长度与 ColumnCount 不一致时以最短的为准。</summary>
@@ -884,6 +974,7 @@ public sealed class WaveformSeekBar : FrameworkElement
         base.OnMouseMove(e);
 
         var point = e.GetPosition(this);
+        var hadHover = _hasHover;
         _hasHover = true;
         _hoverPoint = point;
 
@@ -891,16 +982,36 @@ public sealed class WaveformSeekBar : FrameworkElement
         {
             _previewSeconds = PointToSeconds(point);
             RaisePreview(_previewSeconds);
+            InvalidateVisual();
+            return;
         }
 
-        InvalidateVisual();
+        if (Peaks is null || Duration <= 0 || ActualWidth <= 0)
+        {
+            _lastHoverDeviceX = -1;
+            return;
+        }
+
+        var dpi = _dpiScale > 0 ? _dpiScale : 1;
+        var deviceWidth = Math.Max(1, (int)Math.Ceiling(ActualWidth * dpi));
+        var hoverDeviceX = Math.Clamp((int)Math.Round(point.X * dpi), 0, deviceWidth - 1);
+        if (!hadHover || hoverDeviceX != _lastHoverDeviceX)
+        {
+            _lastHoverDeviceX = hoverDeviceX;
+            InvalidateVisual();
+        }
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
     {
         base.OnMouseLeave(e);
+        var hadHover = _hasHover;
         _hasHover = false;
-        InvalidateVisual();
+        _lastHoverDeviceX = -1;
+        if (hadHover && Peaks is not null && Duration > 0)
+        {
+            InvalidateVisual();
+        }
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
@@ -955,7 +1066,7 @@ public sealed class WaveformSeekBar : FrameworkElement
             return;
         }
 
-        if (Duration <= 0 || !IsEnabled)
+        if (_isSeeking || Duration <= 0 || !IsEnabled)
         {
             return;
         }

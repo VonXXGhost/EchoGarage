@@ -52,13 +52,40 @@ public static class TrackSearch
             return true;
         }
 
-        if (query.Length > MaxQueryLength)
+        return MatchesTerms(track, fields, mode, Tokenize(query));
+    }
+
+    /// <summary>
+    /// Returns true when every pre-tokenized term matches the selected fields. Callers scanning
+    /// many tracks should call <see cref="Tokenize"/> once and reuse the resulting terms here.
+    /// </summary>
+    public static bool MatchesTerms(
+        Track track,
+        IReadOnlyList<SearchField> fields,
+        SearchFieldMode mode,
+        IReadOnlyList<string> terms)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        ArgumentNullException.ThrowIfNull(fields);
+        ArgumentNullException.ThrowIfNull(terms);
+
+        if (fields.Count == 0)
         {
-            query = query[..MaxQueryLength];
+            return false;
         }
 
-        foreach (var term in Tokenize(query))
+        if (terms.Count == 0)
         {
+            return true;
+        }
+
+        foreach (var term in terms)
+        {
+            if (string.IsNullOrEmpty(term))
+            {
+                continue;
+            }
+
             if (!MatchesTerm(track, fields, mode, term))
             {
                 return false;
@@ -77,6 +104,11 @@ public static class TrackSearch
         if (string.IsNullOrWhiteSpace(query))
         {
             return Array.Empty<string>();
+        }
+
+        if (query.Length > MaxQueryLength)
+        {
+            query = query[..MaxQueryLength];
         }
 
         var tokens = new List<string>();

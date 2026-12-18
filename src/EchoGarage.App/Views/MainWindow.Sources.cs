@@ -78,14 +78,44 @@ public partial class MainWindow
         SetSourceMenuItemEnabled(menu, "AddSelectedToPlaylist", node is not null && hasSelectedRows);
     }
 
-    private async void OnSourceMenuEditSmartRulesClick(object sender, RoutedEventArgs e) =>
-        await _vm.EditSmartRulesFromMenuAsync(_sourceListContextNode);
+    private async void OnSourceMenuEditSmartRulesClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _vm.EditSmartRulesFromMenuAsync(_sourceListContextNode);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Editing smart playlist rules from source menu failed", ex);
+            _vm.SetStatus($"编辑智能条件失败：{ex.Message}");
+        }
+    }
 
-    private async void OnSourceMenuRenamePlaylistClick(object sender, RoutedEventArgs e) =>
-        await _vm.RenamePlaylistFromMenuAsync(_sourceListContextNode);
+    private async void OnSourceMenuRenamePlaylistClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _vm.RenamePlaylistFromMenuAsync(_sourceListContextNode);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Renaming playlist from source menu failed", ex);
+            _vm.SetStatus($"重命名播放列表失败：{ex.Message}");
+        }
+    }
 
-    private async void OnSourceMenuDeletePlaylistClick(object sender, RoutedEventArgs e) =>
-        await _vm.DeletePlaylistFromMenuAsync(_sourceListContextNode);
+    private async void OnSourceMenuDeletePlaylistClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _vm.DeletePlaylistFromMenuAsync(_sourceListContextNode);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Deleting playlist from source menu failed", ex);
+            _vm.SetStatus($"删除播放列表失败：{ex.Message}");
+        }
+    }
 
     /// <summary>命中测试：只有来源项（ListBoxItem）算有效节点，分组标题 / 空白 / 滚动条都返回 null。</summary>
     private SourceNodeViewModel? FindSourceNodeAt(Point point)

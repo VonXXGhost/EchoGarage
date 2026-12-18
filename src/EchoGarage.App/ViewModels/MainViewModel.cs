@@ -24,7 +24,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly SemaphoreSlim _selectionGate = new(1, 1);
 
     private bool _suppressSourceSelection;
+    private bool _suppressSettingsWriteBack;
     private bool _isDisposed;
+    private long _sourceLoadVersion;
     private readonly bool _restoreSessionOnStartup;
 
     /// <summary>
@@ -51,7 +53,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _dialogs = dialogs;
         _dispatcher = Dispatcher.CurrentDispatcher;
         _restoreSessionOnStartup = restoreSessionOnStartup;
-        Settings = host.Settings.Current;
         _playMode = Settings.PlaybackMode;
         // 直接赋字段：初始化时不应触发切换回调（否则会写设置并尝试加载空路径）。
         // 诊断开关（--waveform）只覆盖本次进程，因此不改写 Settings.SeekBarMode。
@@ -66,7 +67,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         TracksView = _tracksView;
 
         _groupedTracksView = new ListCollectionView(Tracks);
-        _groupedTracksView.GroupDescriptions.Add(new PropertyGroupDescription(nameof(TrackRowViewModel.AlbumGroupKey)));
+        _groupedTracksView.GroupDescriptions.Add(CreateAlbumGroupDescription());
         GroupedTracksView = _groupedTracksView;
 
         Devices = [];
@@ -115,7 +116,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         StatusMessage = "就绪";
     }
 
-    public AppSettings Settings { get; }
+    public AppSettings Settings => _host.Settings.Current;
     public ObservableCollection<SourceNodeViewModel> Sources { get; }
     public ICollectionView SourcesView => _sourcesView;
     public BulkObservableCollection<TrackRowViewModel> Tracks { get; }
@@ -152,6 +153,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnShowAlbumPanelChanged(bool value)
     {
         OnPropertyChanged(nameof(ShowPlaylistAlbumPanel));
+        if (_suppressSettingsWriteBack)
+        {
+            return;
+        }
+
         Settings.ShowAlbumPanel = value;
         QueueSettingsSave();
     }
@@ -177,6 +183,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public event EventHandler<TrackRowViewModel>? SelectionRestored;
 
+    /// <summary>
+    /// Raised when <see cref="RefreshCurrentSourceAsync"/> restores <see cref="SelectedRows"/>,
+    /// so the window can synchronize the active list control's selection.
+    /// </summary>
+    public event EventHandler? SelectedRowsRestored;
+
     [RelayCommand]
     private void ToggleAlbumPanel() => ShowAlbumPanel = !ShowAlbumPanel;
 
@@ -192,9 +204,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RefreshVisualizer();
         var stopwatch = Stopwatch.StartNew();
         await ReloadSourcesAsync();
+        if (_isDisposed)
+        {
+            return;
+        }
+
         _host.Logger.Info($"Sources loaded in {stopwatch.ElapsedMilliseconds} ms.");
 
-        _host.Watcher.Start(await _host.LibraryRepository.GetFoldersAsync());
+        var watchedFolders = await Task.Run(() => _host.LibraryRepository.GetFoldersAsync());
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        _host.Watcher.Start(watchedFolders);
 
         if (loadInitialSource)
         {
@@ -203,6 +226,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             // playlist back into settings; only that exact playlist may restore a selection.
             var restorePlaylistId = Settings.RestoreLastPlaylist ? Settings.LastPlaylistId : null;
             await SelectSourceAsync(startupSource);
+            if (_isDisposed)
+            {
+                return;
+            }
+
             if (restorePlaylistId is { } playlistId)
             {
                 RestoreLastPlayedSelection(playlistId);
@@ -217,11 +245,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var incomplete = 0;
         try
         {
-            incomplete = await _host.LibraryRepository.GetIncompleteTrackCountAsync();
+            incomplete = await Task.Run(() => _host.LibraryRepository.GetIncompleteTrackCountAsync());
         }
         catch (Exception ex)
         {
             _host.Logger.Warn($"Checking cached metadata quality failed: {ex.Message}");
+        }
+
+        if (_isDisposed)
+        {
+            return;
         }
 
         if (incomplete > 0)
@@ -290,12 +323,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task ReloadSourcesAsync()
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         var previous = SelectedSource;
-        var folders = await _host.LibraryRepository.GetFoldersAsync();
-        var playlists = await _host.PlaylistRepository.GetPlaylistsAsync();
-        var folderCounts = await _host.LibraryRepository.GetFolderTrackCountsAsync();
-        var playlistCounts = await _host.PlaylistRepository.GetPlaylistCountsAsync(playlists);
-        var libraryCount = await _host.LibraryRepository.GetLibraryTrackCountAsync();
+        var (folders, playlists, folderCounts, playlistCounts, libraryCount) = await Task.Run(async () =>
+        {
+            var f = await _host.LibraryRepository.GetFoldersAsync();
+            var p = await _host.PlaylistRepository.GetPlaylistsAsync();
+            var fc = await _host.LibraryRepository.GetFolderTrackCountsAsync();
+            var pc = await _host.PlaylistRepository.GetPlaylistCountsAsync(p);
+            var lc = await _host.LibraryRepository.GetLibraryTrackCountAsync();
+            return (f, p, fc, pc, lc);
+        });
+
+        if (_isDisposed)
+        {
+            return;
+        }
 
         _suppressSourceSelection = true;
         try
@@ -339,7 +386,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             // The source nodes are replaced on every reload; keep tracking the displayed one so
             // layout persistence still reaches the right destination (and its playlist object).
-            _activeSource = Sources.FirstOrDefault(s => s.Matches(_activeSource)) ?? SelectedSource;
+            // If the active source was deleted and is no longer in Sources, clear _activeSource
+            // instead of falling back to SelectedSource so the subsequent switch does not overwrite
+            // Settings.LibraryLayout with the deleted playlist's layout.
+            _activeSource = Sources.FirstOrDefault(s => s.Matches(_activeSource));
         }
 
         _sourcesView.Refresh();
@@ -364,12 +414,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task UpdateCountsAsync()
     {
-        var libraryCount = await _host.LibraryRepository.GetLibraryTrackCountAsync();
-        var folderCounts = await _host.LibraryRepository.GetFolderTrackCountsAsync();
+        if (_isDisposed)
+        {
+            return;
+        }
+
         var playlists = Sources.Where(s => s.Kind == SourceKind.Playlist && s.Playlist is not null)
             .Select(s => s.Playlist!)
             .ToList();
-        var playlistCounts = await _host.PlaylistRepository.GetPlaylistCountsAsync(playlists);
+        var (libraryCount, folderCounts, playlistCounts) = await Task.Run(async () =>
+        {
+            var lc = await _host.LibraryRepository.GetLibraryTrackCountAsync();
+            var fc = await _host.LibraryRepository.GetFolderTrackCountsAsync();
+            var pc = await _host.PlaylistRepository.GetPlaylistCountsAsync(playlists);
+            return (lc, fc, pc);
+        });
+
+        if (_isDisposed)
+        {
+            return;
+        }
 
         var libraryNode = Sources.FirstOrDefault(s => s.Kind == SourceKind.Library);
         if (libraryNode is not null)
@@ -435,6 +499,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var loadVersion = Interlocked.Increment(ref _sourceLoadVersion);
+        var applied = false;
         BeginLoading();
         var switchStopwatch = Stopwatch.StartNew();
         double gateMilliseconds = 0;
@@ -446,7 +512,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             // flushes the pending render (including the overlay's first animation frame) before
             // the dispatcher continues with this method.
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            if (_isDisposed)
+            if (_isDisposed || loadVersion != Volatile.Read(ref _sourceLoadVersion))
             {
                 return;
             }
@@ -454,7 +520,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             await _selectionGate.WaitAsync();
             try
             {
-                if (_isDisposed)
+                if (_isDisposed || loadVersion != Volatile.Read(ref _sourceLoadVersion))
                 {
                     return;
                 }
@@ -473,6 +539,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     PersistCurrentLayout(null, destination: _activeSource);
                 }
 
+                var sourceChanged = !IsSameSource(_activeSource, source);
                 SetSelectedSourceSilently(source);
 
                 var loadStopwatch = Stopwatch.StartNew();
@@ -483,15 +550,38 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 var tracks = await Task.Run(() => LoadTracksForSourceAsync(source));
                 databaseMilliseconds = loadStopwatch.Elapsed.TotalMilliseconds;
 
+                if (_isDisposed ||
+                    loadVersion != Volatile.Read(ref _sourceLoadVersion) ||
+                    !IsSameSource(source, SelectedSource))
+                {
+                    return;
+                }
+
                 // Give the overlay a frame after the database read; row construction and the view
                 // rebuild that follow are the expensive stages of the switch.
                 await Dispatcher.Yield(DispatcherPriority.Render);
+
+                if (_isDisposed ||
+                    loadVersion != Volatile.Read(ref _sourceLoadVersion) ||
+                    !IsSameSource(source, SelectedSource))
+                {
+                    return;
+                }
 
                 var newLayout = source.Kind == SourceKind.Playlist && source.Playlist is not null
                     ? ViewLayoutFactory.Deserialize(source.Playlist.ViewLayoutJson)
                     : ViewLayoutFactory.Normalize(Settings.LibraryLayout.Clone());
 
-                await ApplyTracksAsync(tracks, source, newLayout, databaseMilliseconds);
+                applied = await ApplyTracksAsync(tracks, source, newLayout, databaseMilliseconds, loadVersion);
+                if (!applied || _isDisposed)
+                {
+                    return;
+                }
+
+                if (sourceChanged)
+                {
+                    ClearPreQueueAnchor();
+                }
 
                 _activeSource = source;
                 if (source.Kind == SourceKind.Playlist && source.Playlist is not null)
@@ -500,17 +590,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
 
                 QueueSettingsSave();
-                _ = RefreshStaleTracksAsync(force: true);
             }
             finally
             {
                 _selectionGate.Release();
             }
+
+            if (applied && !_isDisposed)
+            {
+                _ = RefreshStaleTracksAsync(force: true);
+            }
         }
         catch (Exception ex)
         {
             _host.Logger.Error("Selecting source failed", ex);
-            SetStatus($"加载失败：{ex.Message}");
+            if (!_isDisposed)
+            {
+                SetStatus($"加载失败：{ex.Message}");
+            }
         }
         finally
         {
@@ -555,14 +652,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// rebuild) and the dispatcher is allowed to render the loading overlay between the stages, so
     /// a slow switch never looks frozen.
     /// </summary>
-    private async Task ApplyTracksAsync(
+    private async Task<bool> ApplyTracksAsync(
         IReadOnlyList<Track> tracks,
         SourceNodeViewModel source,
         PlaylistViewLayout? newLayout = null,
-        double databaseMilliseconds = 0)
+        double databaseMilliseconds = 0,
+        long? expectedLoadVersion = null)
     {
         var switchStopwatch = Stopwatch.StartNew();
-        var playingPath = CurrentRow?.Track.Path;
         _shuffleOrder = null;
 
         // Resolve the requested order before going to the background: the sorted row list is
@@ -570,11 +667,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         // sort on the dispatcher. That sort used to be the dominant cost of a switch and blocked
         // the loading overlay for hundreds of milliseconds.
         var sortLayout = newLayout ?? CurrentLayout;
-        var groupedView = IsGroupedViewActive;
+        var groupedView = GroupByAlbum && PlaylistSortPolicy.SupportsAlbumGrouping(sortLayout.SortColumn);
         var primarySort = BuildPrimarySort(sortLayout);
         var sortDescriptions = groupedView ? BuildGroupedSort(primarySort, sortLayout) : primarySort;
 
-        var (rows, playingIndex, buildRowsMilliseconds, sortRowsMilliseconds) = await Task.Run(() =>
+        var (rows, buildRowsMilliseconds, sortRowsMilliseconds) = await Task.Run(() =>
         {
             var buildStopwatch = Stopwatch.StartNew();
             var built = BuildTrackRows(tracks);
@@ -584,29 +681,60 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             var sorted = TrackRowSorter.Sort(built, sortDescriptions);
             var sortMilliseconds = sortStopwatch.Elapsed.TotalMilliseconds;
 
-            var index = playingPath is null
-                ? -1
-                : sorted.FindIndex(row =>
-                    string.Equals(row.Track.Path, playingPath, StringComparison.OrdinalIgnoreCase));
-            return (sorted, index, buildMilliseconds, sortMilliseconds);
+            return (sorted, buildMilliseconds, sortMilliseconds);
         });
         var backgroundMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
 
-        if (playingIndex >= 0)
+        if (_isDisposed ||
+            (expectedLoadVersion is { } expected && expected != Volatile.Read(ref _sourceLoadVersion)) ||
+            !IsSameSource(source, SelectedSource))
         {
-            var row = rows[playingIndex];
-            row.IsPlaying = true;
-            CurrentRow = row;
-            // The row was rebuilt (for example after a metadata repair scan), so refresh
-            // the now-playing panel from the new track data instead of the stale row.
-            // Note: playingIndex is the index in the sorted `rows` list, NOT the unsorted `tracks` list.
-            UpdateNowPlayingMetadata(row);
-            BeginNowPlayingCoverLoad(row.Track);
-            BeginNowPlayingBpmLoad(row.Track);
+            return false;
         }
 
         // Let the overlay render after the background row build.
         await Dispatcher.Yield(DispatcherPriority.Render);
+
+        if (_isDisposed ||
+            (expectedLoadVersion is { } expectedAfterYield && expectedAfterYield != Volatile.Read(ref _sourceLoadVersion)) ||
+            !IsSameSource(source, SelectedSource))
+        {
+            return false;
+        }
+
+        // Re-read CurrentRow AFTER Task.Run and Yield so stopping or switching tracks while rows
+        // were building never resurrects the old track.
+        var previousPlaying = CurrentRow;
+        var playingPath = previousPlaying?.Track.Path;
+        if (!string.IsNullOrEmpty(playingPath))
+        {
+            var playingIndex = rows.FindIndex(row =>
+                string.Equals(row.Track.Path, playingPath, StringComparison.OrdinalIgnoreCase));
+            if (playingIndex >= 0)
+            {
+                var row = rows[playingIndex];
+                if (!ReferenceEquals(previousPlaying, row))
+                {
+                    previousPlaying!.IsPlaying = false;
+                }
+
+                row.IsPlaying = true;
+                CurrentRow = row;
+                // The row was rebuilt (for example after a metadata repair scan), so refresh
+                // the now-playing panel from the new track data instead of the stale row.
+                UpdateNowPlayingMetadata(row);
+                var coverChanged = HasNowPlayingCoverChanged(previousPlaying!.Track, row.Track);
+                if (coverChanged)
+                {
+                    BeginNowPlayingCoverLoad(row.Track);
+                }
+
+                if (coverChanged || previousPlaying.Track.DurationMs != row.Track.DurationMs)
+                {
+                    BeginNowPlayingBpmLoad(row.Track);
+                }
+            }
+        }
 
         double replaceAllMilliseconds;
         double layoutMilliseconds;
@@ -624,6 +752,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var tracksViewDefer = _tracksView.DeferRefresh();
         try
         {
+            // Drop stale selection references from the previous list before replacing rows.
+            SelectedRows.Clear();
+            SelectedRow = null;
+
             // One Reset instead of Clear() + N×Add(): every intermediate notification made both
             // collection views (and the DataGrid) re-run their sorting/filtering/regeneration work.
             Tracks.ReplaceAll(rows);
@@ -661,7 +793,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             // signature includes _tracksVersion, so this always runs after a swap.
             RebuildGroupedView();
             sortMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
-            ApplyFilter(rebuildNowPlaying: false);
+            ApplyFilterDescriptors();
             filterMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
         }
         finally
@@ -674,8 +806,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             tracksRefreshMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
         }
 
-        // Disposing the defer scopes above refreshes each view exactly once with the final state.
-        // 必须在 DeferRefresh 释放之后再枚举视图刷新「正在播放」页右侧列表。
+        // Disposing the defer scopes above refreshes each view exactly once with the final state;
+        // read the filtered visible count from the refreshed view instead of scanning Tracks again.
+        UpdateFilterSummary(rebuildNowPlaying: false);
+
+        // 必须在 DeferRefresh 释放之后再枚举视图刷新「正在播放」页右侧列表；
+        // 不在「正在播放」页时会清空快照，避免持有上一批 TrackRowViewModel 导致内存滞留。
         RebuildNowPlayingPlaylist();
         viewRefreshMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
 
@@ -701,7 +837,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             $"total={switchStopwatch.Elapsed.TotalMilliseconds:F1}ms");
 
         LogCoverMemory("list switch");
+        return true;
     }
+
+    private static bool HasNowPlayingCoverChanged(Track previous, Track next) =>
+        !string.Equals(previous.Path, next.Path, StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(previous.CoverKey, next.CoverKey, StringComparison.Ordinal) ||
+        previous.FileSize != next.FileSize ||
+        previous.ModifiedAtUtc != next.ModifiedAtUtc;
 
     private static string BuildSubtitle(SourceNodeViewModel source, int count)
     {
@@ -739,7 +882,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await _host.PlaylistRepository.CreatePlaylistAsync(name, PlaylistKind.Normal, null);
+        await Task.Run(() => _host.PlaylistRepository.CreatePlaylistAsync(name, PlaylistKind.Normal, null));
         await ReloadSourcesAsync();
         var node = Sources.LastOrDefault(s => s.Kind == SourceKind.Playlist && s.Playlist?.Name == name);
         if (node is not null)
@@ -780,7 +923,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await _host.PlaylistRepository.CreatePlaylistAsync(name, PlaylistKind.Smart, definition);
+        await Task.Run(() => _host.PlaylistRepository.CreatePlaylistAsync(name, PlaylistKind.Smart, definition));
         await ReloadSourcesAsync();
         var node = Sources.LastOrDefault(s => s.Kind == SourceKind.Playlist && s.Playlist?.Name == name);
         if (node is not null)
@@ -807,14 +950,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var wasActive = ReferenceEquals(source, SelectedSource);
+        var wasActive = IsSameSource(source, SelectedSource) || IsSameSource(source, _activeSource);
         var definition = _dialogs.EditSmartPlaylist(playlist.Name, playlist.GetSmartDefinition());
         if (definition is null)
         {
             return;
         }
 
-        await _host.PlaylistRepository.UpdatePlaylistRulesAsync(playlist.Id, definition);
+        await Task.Run(() => _host.PlaylistRepository.UpdatePlaylistRulesAsync(playlist.Id, definition));
         await ReloadSourcesAsync();
 
         // 只有正在浏览这个智能播放列表时才需要刷新右侧歌曲列表；
@@ -853,8 +996,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await _host.PlaylistRepository.RenamePlaylistAsync(source.Playlist.Id, name);
+        var trimmedName = name.Trim();
+        var wasActive = IsSameSource(source, SelectedSource) || IsSameSource(source, _activeSource);
+        await Task.Run(() => _host.PlaylistRepository.RenamePlaylistAsync(source.Playlist.Id, trimmedName));
         await ReloadSourcesAsync();
+        if (wasActive)
+        {
+            PlaylistTitle = trimmedName;
+        }
+
         SetStatus("播放列表已重命名");
     }
 
@@ -872,13 +1022,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var wasActive = ReferenceEquals(source, SelectedSource);
+        var wasActive = IsSameSource(source, SelectedSource) || IsSameSource(source, _activeSource);
         if (!_dialogs.Confirm($"确定删除播放列表“{source.Playlist.Name}”吗？文件不会被删除。"))
         {
             return;
         }
 
-        await _host.PlaylistRepository.DeletePlaylistAsync(source.Playlist.Id);
+        await Task.Run(() => _host.PlaylistRepository.DeletePlaylistAsync(source.Playlist.Id));
         await ReloadSourcesAsync();
 
         // 删除的是当前正在浏览的播放列表时才回退到媒体库；删除其它播放列表不应打断当前列表。
@@ -959,8 +1109,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            await _host.PlaylistRepository.UpdatePlaylistOrderAsync(
-                orderedNodes.Select(node => node!.Playlist!.Id).ToList());
+            var orderedIds = orderedNodes.Select(node => node!.Playlist!.Id).ToList();
+            await Task.Run(() => _host.PlaylistRepository.UpdatePlaylistOrderAsync(orderedIds));
             var sortOrder = 1;
             foreach (var node in orderedNodes)
             {
@@ -984,6 +1134,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public void SetStatus(string message)
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         StatusMessage = message;
         _statusTimer.Stop();
         _statusTimer.Start();
@@ -991,20 +1146,58 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnStatusTimerTick(object? sender, EventArgs e)
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         _statusTimer.Stop();
         StatusMessage = IsScanning ? StatusMessage : "就绪";
     }
 
     private void QueueSettingsSave()
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         _settingsTimer.Stop();
         _settingsTimer.Start();
     }
 
     private void OnSettingsTimerTick(object? sender, EventArgs e)
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         _settingsTimer.Stop();
         _ = _host.Settings.SaveAsync();
+    }
+
+    private static void CancelCts(ref CancellationTokenSource? slot)
+    {
+        var cts = Interlocked.Exchange(ref slot, null);
+        SafeCancel(cts);
+    }
+
+    private static void SafeCancel(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Owner task already finished and disposed the CTS.
+        }
     }
 
     public async Task ShutdownAsync()
@@ -1013,6 +1206,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _statusTimer.Stop();
         _watcherTimer.Stop();
         _settingsTimer.Stop();
+        _filterTimer.Stop();
+        _groupCoverTrimTimer?.Stop();
         PersistCurrentLayout();
         // 音量在调节时已按“设备 + 模式”即时记忆（ADR-033）；这里只同步全局回落音量。
         Settings.Volume = Math.Clamp(Volume / 100.0, 0, 1);
@@ -1049,13 +1244,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _statusTimer.Stop();
         _watcherTimer.Stop();
         _settingsTimer.Stop();
-        _scanCts?.Cancel();
-        _scanCts?.Dispose();
+        _filterTimer.Stop();
+        _groupCoverTrimTimer?.Stop();
+        CancelCts(ref _scanCts);
         CancelPlayOps();
-        _waveformCts?.Cancel();
-        _waveformCts?.Dispose();
-        _waveformCts = null;
+        CancelWaveformLoad();
         CancelBpmOperations();
-        _selectionGate.Dispose();
+        // Do not dispose _selectionGate or _librarySyncGate: in-flight async operations may still
+        // unwind through finally { gate.Release(); } during shutdown.
     }
 }

@@ -50,6 +50,7 @@
         <ScrollViewer Grid.Row="0" Grid.Column="0"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled"
+                      ScrollChanged="OnFieldsScrollChanged"
                       Margin="0,0,14,0">
             <StackPanel Margin="0,0,14,0">
                 <TextBlock x:Name="SelectionHint" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11"

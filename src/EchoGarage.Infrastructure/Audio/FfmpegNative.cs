@@ -56,7 +56,7 @@ internal static unsafe class FfmpegNative
 
     public static void EnsureLoaded()
     {
-        if (_bridgeHandle != IntPtr.Zero)
+        if (Volatile.Read(ref _bridgeHandle) != IntPtr.Zero)
         {
             return;
         }
@@ -69,29 +69,31 @@ internal static unsafe class FfmpegNative
                 _resolverRegistered = true;
             }
 
-            if (_bridgeHandle != IntPtr.Zero)
+            if (Volatile.Read(ref _bridgeHandle) != IntPtr.Zero)
             {
                 return;
             }
 
-            _bridgeHandle = LoadBridgeAndDependencies();
+            Volatile.Write(ref _bridgeHandle, LoadBridgeAndDependencies());
         }
     }
 
-    public static string? LoadedDirectory => _loadedDirectory;
+    public static string? LoadedDirectory => Volatile.Read(ref _loadedDirectory);
 
     public static string GetVersionInfo()
     {
-        if (_cachedVersion is not null)
+        var cached = Volatile.Read(ref _cachedVersion);
+        if (cached is not null)
         {
-            return _cachedVersion;
+            return cached;
         }
 
         EnsureLoaded();
         var buf = stackalloc byte[256];
         eg_ffmpeg_version(buf, 256);
-        _cachedVersion = ReadUtf8Z(buf, 256);
-        return _cachedVersion;
+        var version = ReadUtf8Z(buf, 256);
+        Volatile.Write(ref _cachedVersion, version);
+        return version;
     }
 
     private static IntPtr ResolveLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
@@ -101,14 +103,22 @@ internal static unsafe class FfmpegNative
             return IntPtr.Zero;
         }
 
+        var existing = Volatile.Read(ref _bridgeHandle);
+        if (existing != IntPtr.Zero)
+        {
+            return existing;
+        }
+
         lock (LoadGate)
         {
-            if (_bridgeHandle == IntPtr.Zero)
+            var handle = Volatile.Read(ref _bridgeHandle);
+            if (handle == IntPtr.Zero)
             {
-                _bridgeHandle = LoadBridgeAndDependencies();
+                handle = LoadBridgeAndDependencies();
+                Volatile.Write(ref _bridgeHandle, handle);
             }
 
-            return _bridgeHandle;
+            return handle;
         }
     }
 
@@ -139,7 +149,7 @@ internal static unsafe class FfmpegNative
 
         var bridgePath = Path.Combine(directory, "echogarage_ffmpeg.dll");
         var handle = NativeLibrary.Load(bridgePath);
-        _loadedDirectory = directory;
+        Volatile.Write(ref _loadedDirectory, directory);
         return handle;
     }
 

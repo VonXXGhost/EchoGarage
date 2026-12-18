@@ -255,7 +255,8 @@ public static class TagNormalization
     /// <summary>
     /// 按列表顺序叠加应用多条规则（后一条能看到前一条的结果），返回相对原始标签的实际变化；
     /// 没有变化时返回 null。禁用 / pattern 非法 / 目标字段无法识别的规则会被跳过。
-    /// 数字字段（year / track / disc）只接受解析为非负整数的结果（0 表示未设置，会作为“清空”写入）；
+    /// year 字段接受合法年份/日期文本（4 位年份或以合法 4 位年份开头的日期串，以及清空 / "0"）；
+    /// track / disc 只接受解析为非负整数的结果（0 表示未设置，会作为“清空”写入）；
     /// 额外标签的替换结果为空时保留原值（不会删除额外标签）。
     /// </summary>
     public static TagNormalizationResult? ApplyToTag(IEnumerable<TagNormalizationRule>? rules, AudioTagData tag)
@@ -427,7 +428,8 @@ public static class TagNormalization
     }
 
     /// <summary>
-    /// 更新工作区里的普通字段。year / track / disc 只接受可解析的非负整数结果（0 表示未设置 / 清空），
+    /// 更新工作区里的普通字段。year 接受合法年份/日期字符串或清空（含 "0"）；
+    /// track / disc 只接受可解析的非负整数结果（0 表示未设置 / 清空），
     /// 解析失败或为负数时保留原值；文本字段允许被清空。
     /// </summary>
     private static bool TryUpdateField(string key, string transformed, Dictionary<string, string> workingFields)
@@ -461,6 +463,22 @@ public static class TagNormalization
             return true;
         }
 
+        if (string.Equals(key, TagFieldKeys.Year, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!TryNormalizeYearField(transformed, out var normalizedYear))
+            {
+                return false;
+            }
+
+            if (string.Equals(workingFields[key], normalizedYear, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            workingFields[key] = normalizedYear;
+            return true;
+        }
+
         if (IsNumericField(key))
         {
             if (!int.TryParse(transformed.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
@@ -488,9 +506,40 @@ public static class TagNormalization
         return true;
     }
 
+    private static bool TryNormalizeYearField(string transformed, out string normalized)
+    {
+        var trimmed = transformed.Trim();
+        if (trimmed.Length == 0)
+        {
+            normalized = string.Empty;
+            return true;
+        }
+
+        if (trimmed == "0")
+        {
+            normalized = "0";
+            return true;
+        }
+
+        if (trimmed.Length >= 4 &&
+            char.IsAsciiDigit(trimmed[0]) &&
+            char.IsAsciiDigit(trimmed[1]) &&
+            char.IsAsciiDigit(trimmed[2]) &&
+            char.IsAsciiDigit(trimmed[3]) &&
+            (trimmed.Length == 4 || !char.IsAsciiDigit(trimmed[4])) &&
+            int.TryParse(trimmed.AsSpan(0, 4), NumberStyles.None, CultureInfo.InvariantCulture, out var year) &&
+            year > 0)
+        {
+            normalized = trimmed;
+            return true;
+        }
+
+        normalized = string.Empty;
+        return false;
+    }
+
     private static bool IsNumericField(string key) =>
-        string.Equals(key, TagFieldKeys.Year, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(key, TagFieldKeys.TrackNumber, StringComparison.OrdinalIgnoreCase)
+        string.Equals(key, TagFieldKeys.TrackNumber, StringComparison.OrdinalIgnoreCase)
         || string.Equals(key, TagFieldKeys.DiscNumber, StringComparison.OrdinalIgnoreCase);
 
     private static PatternEntry GetPatternEntry(string pattern) =>

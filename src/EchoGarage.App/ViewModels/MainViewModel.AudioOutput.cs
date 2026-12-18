@@ -19,6 +19,7 @@ public sealed partial class MainViewModel
     /// <summary>当前音量记忆上下文（设备端点 ID + 模式，ADR-033）；变化时才从记忆加载显示音量。</summary>
     private string? _volumeContextKey;
     private bool _suppressThemeApply;
+    private int _deviceRefreshVersion;
 
     public ObservableCollection<AudioDeviceInfo> Devices { get; }
 
@@ -310,11 +311,38 @@ public sealed partial class MainViewModel
     // Audio output
     // =====================================================================
 
-    public void RefreshDevices()
+    public void RefreshDevices() => _ = RefreshDevicesAsync();
+
+    private async Task RefreshDevicesAsync()
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        var version = Interlocked.Increment(ref _deviceRefreshVersion);
         try
         {
-            ApplyOutputDevices(_host.Player.GetOutputDevices(), changes: null, announce: false);
+            var devices = await Task.Run(() => _host.Player.GetOutputDevices());
+            if (_isDisposed || version != Volatile.Read(ref _deviceRefreshVersion))
+            {
+                return;
+            }
+
+            if (_dispatcher.CheckAccess())
+            {
+                ApplyOutputDevices(devices, changes: null, announce: false);
+            }
+            else
+            {
+                await _dispatcher.InvokeAsync(() =>
+                {
+                    if (!_isDisposed && version == Volatile.Read(ref _deviceRefreshVersion))
+                    {
+                        ApplyOutputDevices(devices, changes: null, announce: false);
+                    }
+                }, DispatcherPriority.Background);
+            }
         }
         catch (Exception ex)
         {
@@ -336,7 +364,16 @@ public sealed partial class MainViewModel
         try
         {
             _dispatcher.BeginInvoke(
-                new Action(() => ApplyOutputDevices(e.Devices, e.Changes, announce: !e.IsInitialSnapshot)),
+                new Action(() =>
+                {
+                    if (_isDisposed)
+                    {
+                        return;
+                    }
+
+                    Interlocked.Increment(ref _deviceRefreshVersion);
+                    ApplyOutputDevices(e.Devices, e.Changes, announce: !e.IsInitialSnapshot);
+                }),
                 DispatcherPriority.Background);
         }
         catch (Exception ex)
@@ -571,39 +608,62 @@ public sealed partial class MainViewModel
         try
         {
             await _host.Settings.ImportAsync(path);
-            Settings.ColumnPresets = _host.Settings.Current.ColumnPresets;
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            OnPropertyChanged(nameof(Settings));
+
             Presets.Clear();
-            foreach (var preset in _host.Settings.Current.ColumnPresets)
+            foreach (var preset in Settings.ColumnPresets)
             {
                 Presets.Add(preset);
             }
 
             CurrentLayout = SelectedSource?.Kind == SourceKind.Playlist && SelectedSource.Playlist is not null
                 ? ViewLayoutFactory.Deserialize(SelectedSource.Playlist.ViewLayoutJson)
-                : ViewLayoutFactory.Normalize(_host.Settings.Current.LibraryLayout.Clone());
-            ShowAlbumPanel = _host.Settings.Current.ShowAlbumPanel;
-            // 导入后 Settings.Current 是新的实例；把输出相关字段同步到视图模型持有的实例，
-            // 随后的设备刷新才能按导入的偏好设备重新选择。
-            Settings.OutputDeviceId = _host.Settings.Current.OutputDeviceId;
-            Settings.OutputMode = _host.Settings.Current.OutputMode;
-            Settings.Volume = _host.Settings.Current.Volume;
-            Settings.DeviceVolumes = _host.Settings.Current.DeviceVolumes;
-            Settings.VolumeCeilings = _host.Settings.Current.VolumeCeilings;
-            Settings.Bpm = _host.Settings.Current.Bpm;
+                : ViewLayoutFactory.Normalize(Settings.LibraryLayout.Clone());
+
+            _suppressSettingsWriteBack = true;
+            try
+            {
+                ShowAlbumPanel = Settings.ShowAlbumPanel;
+                PlayMode = Settings.PlaybackMode;
+                IsWaveformMode = Settings.SeekBarMode == SeekBarMode.Waveform;
+            }
+            finally
+            {
+                _suppressSettingsWriteBack = false;
+            }
+
             _host.Bpm.UnloadRuntime();
             RefreshNowPlayingBpmDisplay();
             SyncVolumeCeilingsFromSettings();
             OnPropertyChanged(nameof(VolumeToolTip));
             // 强制接下来的设备刷新按导入的音量记忆重新加载显示音量（ADR-033）。
             _volumeContextKey = null;
-            RefreshDevices();
+            await RefreshDevicesAsync();
+            if (_isDisposed)
+            {
+                return;
+            }
 
             _suppressThemeApply = true;
-            ThemeIndex = (int)_host.Settings.Current.Theme;
-            _suppressThemeApply = false;
-            ThemeManager.Apply(_host.Settings.Current.Theme);
-            RefreshVisualizer();
+            try
+            {
+                ThemeIndex = (int)Settings.Theme;
+            }
+            finally
+            {
+                _suppressThemeApply = false;
+            }
 
+            ThemeManager.Apply(Settings.Theme);
+            RefreshVisualizer();
+            NotifyHotkeysChanged();
+
+            ApplySortAndGrouping();
             LayoutChanged?.Invoke(this, EventArgs.Empty);
             SortChanged?.Invoke(this, EventArgs.Empty);
             SetStatus("配置已导入");

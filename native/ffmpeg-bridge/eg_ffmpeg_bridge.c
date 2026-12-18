@@ -178,6 +178,8 @@ static int ensure_swr(eg_decoder* dec, enum AVSampleFormat in_fmt, int in_rate, 
     if (dec->swr_ctx) {
         swr_free(&dec->swr_ctx);
     }
+    dec->swr_initialized = 0;
+    dec->swr_in_channels = 0;
     av_channel_layout_uninit(&dec->swr_in_layout);
 
     ret = swr_alloc_set_opts2(
@@ -218,15 +220,22 @@ static void reset_swr(eg_decoder* dec) {
 }
 
 static int ensure_leftover_capacity(eg_decoder* dec, int needed_floats) {
+    if (needed_floats <= 0) {
+        return AVERROR(EINVAL);
+    }
+    if (needed_floats > (1 << 28)) {
+        return AVERROR(ENOMEM);
+    }
     if (needed_floats <= dec->leftover_cap_floats) {
         return 0;
     }
     int new_cap = dec->leftover_cap_floats > 0 ? dec->leftover_cap_floats : 8192;
     while (new_cap < needed_floats) {
-        if (new_cap > (1 << 28)) {
-            return AVERROR(ENOMEM);
+        if (new_cap > (1 << 27)) {
+            new_cap = (1 << 28);
+        } else {
+            new_cap *= 2;
         }
-        new_cap *= 2;
     }
     float* new_buf = (float*)av_realloc(dec->leftover, (size_t)new_cap * sizeof(float));
     if (!new_buf) {
@@ -303,19 +312,28 @@ static int convert_frame_to_leftover(eg_decoder* dec, int skip_frames) {
         return ret;
     }
 
+    if (dec->out_channels <= 0) {
+        clear_leftover(dec);
+        return AVERROR(EINVAL);
+    }
+
     int64_t delay = swr_get_delay(dec->swr_ctx, in_rate);
-    int max_out_frames = (int)av_rescale_rnd(
-        delay + f->nb_samples,
+    int64_t max_out_frames = av_rescale_rnd(
+        delay + (int64_t)f->nb_samples,
         dec->out_sample_rate,
         in_rate,
         AV_ROUND_UP);
-    if (max_out_frames <= 0) {
+    if (max_out_frames == 0) {
         clear_leftover(dec);
         return 0;
     }
+    if (max_out_frames < 0 || max_out_frames > ((int64_t)(1 << 28)) / dec->out_channels) {
+        clear_leftover(dec);
+        return AVERROR(ENOMEM);
+    }
 
-    int needed_floats = max_out_frames * dec->out_channels;
-    ret = ensure_leftover_capacity(dec, needed_floats);
+    int64_t needed_floats = max_out_frames * (int64_t)dec->out_channels;
+    ret = ensure_leftover_capacity(dec, (int)needed_floats);
     if (ret < 0) {
         return ret;
     }
@@ -324,7 +342,7 @@ static int convert_frame_to_leftover(eg_decoder* dec, int skip_frames) {
     int converted_frames = swr_convert(
         dec->swr_ctx,
         out_planes,
-        max_out_frames,
+        (int)max_out_frames,
         (const uint8_t**)f->extended_data,
         f->nb_samples);
     if (converted_frames < 0) {
@@ -359,6 +377,8 @@ static void decoder_destroy(eg_decoder* dec) {
     if (dec->swr_ctx) {
         swr_free(&dec->swr_ctx);
     }
+    dec->swr_initialized = 0;
+    dec->swr_in_channels = 0;
     av_channel_layout_uninit(&dec->swr_in_layout);
     av_channel_layout_uninit(&dec->out_ch_layout);
     if (dec->dec_ctx) {
@@ -411,9 +431,14 @@ static int seek_stream_to_start(eg_decoder* dec) {
     if (ret < 0) {
         ret = avformat_seek_file(dec->fmt_ctx, dec->stream_index, INT64_MIN, dec->base_pts, dec->base_pts, AVSEEK_FLAG_BACKWARD);
     }
-    if (ret < 0 && dec->fmt_ctx->pb) {
+    if (ret < 0 &&
+        dec->fmt_ctx->pb &&
+        (ret == AVERROR(ENOSYS) ||
+         (dec->fmt_ctx->iformat &&
+          (dec->fmt_ctx->iformat->flags & (AVFMT_NOBINSEARCH | AVFMT_NOGENSEARCH)) ==
+              (AVFMT_NOBINSEARCH | AVFMT_NOGENSEARCH)))) {
         if (avio_seek(dec->fmt_ctx->pb, 0, SEEK_SET) >= 0) {
-            ret = 0;
+            ret = avformat_flush(dec->fmt_ctx);
         }
     }
     avcodec_flush_buffers(dec->dec_ctx);
@@ -727,7 +752,6 @@ EG_API int eg_decoder_seek_frame(
         target_frame = dec->total_frames;
     }
 
-    dec->has_seeked = 1;
     clear_leftover(dec);
 
     if (target_frame == 0) {
@@ -736,9 +760,13 @@ EG_API int eg_decoder_seek_frame(
             write_av_err(err_buf, err_buf_len, "Failed to seek audio stream to start", ret);
             return ret;
         }
+        /* Keep has_seeked cleared so first-frame PTS at stream start can still calibrate base_pts. */
+        dec->has_seeked = 0;
         dec->current_frame = 0;
         return 0;
     }
+
+    dec->has_seeked = 1;
 
     /*
      * For lossy MDCT codecs (MP3/AAC/Vorbis/WMA), pull the seek point ~100 ms earlier
@@ -756,6 +784,7 @@ EG_API int eg_decoder_seek_frame(
         dec->time_base);
 
     int tried_from_start = (seek_frame == 0);
+    int at_stream_start = tried_from_start;
     int ret;
     if (tried_from_start) {
         ret = seek_stream_to_start(dec);
@@ -763,6 +792,7 @@ EG_API int eg_decoder_seek_frame(
         ret = av_seek_frame(dec->fmt_ctx, dec->stream_index, seek_pts, AVSEEK_FLAG_BACKWARD);
         if (ret < 0) {
             tried_from_start = 1;
+            at_stream_start = 1;
             ret = seek_stream_to_start(dec);
         } else {
             avcodec_flush_buffers(dec->dec_ctx);
@@ -790,11 +820,35 @@ EG_API int eg_decoder_seek_frame(
             return ret;
         }
         if (!got_frame) {
+            if (!checked_first_frame &&
+                !tried_from_start &&
+                (dec->total_frames <= 0 || target_frame < dec->total_frames)) {
+                tried_from_start = 1;
+                checked_first_frame = 1;
+                at_stream_start = 1;
+                ret = seek_stream_to_start(dec);
+                if (ret < 0) {
+                    write_av_err(err_buf, err_buf_len, "Fallback seek to start failed", ret);
+                    return ret;
+                }
+                cursor_frame = 0;
+                continue;
+            }
             dec->current_frame = target_frame;
             return 0;
         }
 
         int64_t pts = dec->frame->best_effort_timestamp;
+        if (at_stream_start) {
+            at_stream_start = 0;
+            if (!dec->has_observed_first_pts) {
+                if (pts != AV_NOPTS_VALUE) {
+                    dec->base_pts = pts;
+                }
+                dec->has_observed_first_pts = 1;
+            }
+        }
+
         int64_t frame_start;
         if (pts != AV_NOPTS_VALUE) {
             frame_start = av_rescale_q(
@@ -815,6 +869,7 @@ EG_API int eg_decoder_seek_frame(
             if (!tried_from_start && frame_start > target_frame + 1) {
                 av_frame_unref(dec->frame);
                 tried_from_start = 1;
+                at_stream_start = 1;
                 ret = seek_stream_to_start(dec);
                 if (ret < 0) {
                     write_av_err(err_buf, err_buf_len, "Fallback seek to start failed", ret);

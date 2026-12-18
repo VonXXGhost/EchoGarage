@@ -53,23 +53,23 @@ public static class SmartFieldCatalog
 
     public static string FieldLabel(string key) => Find(key)?.Label ?? key;
 
-    public static string OperatorLabel(string op) => op switch
+    public static string OperatorLabel(string op) => (op ?? string.Empty).Trim().ToLowerInvariant() switch
     {
         "contains" => "包含",
-        "notContains" => "不包含",
+        "notcontains" => "不包含",
         "equals" => "等于",
-        "notEquals" => "不等于",
-        "startsWith" => "开头是",
-        "endsWith" => "结尾是",
+        "notequals" => "不等于",
+        "startswith" => "开头是",
+        "endswith" => "结尾是",
         "regex" => "匹配正则",
-        "notRegex" => "不匹配正则",
-        "greaterThan" => "大于",
-        "lessThan" => "小于",
-        "greaterOrEqual" => "大于等于",
-        "lessOrEqual" => "小于等于",
-        "isEmpty" => "为空",
-        "isNotEmpty" => "不为空",
-        _ => op
+        "notregex" => "不匹配正则",
+        "greaterthan" => "大于",
+        "lessthan" => "小于",
+        "greaterorequal" => "大于等于",
+        "lessorequal" => "小于等于",
+        "isempty" => "为空",
+        "isnotempty" => "不为空",
+        _ => op ?? string.Empty
     };
 }
 
@@ -113,6 +113,11 @@ public static class SmartQueryBuilder
             var index = 0;
             foreach (var rule in definition.Rules)
             {
+                if (rule is null)
+                {
+                    continue;
+                }
+
                 var clause = BuildRule(rule, index, parameters);
                 if (clause is not null)
                 {
@@ -139,7 +144,7 @@ public static class SmartQueryBuilder
             return null;
         }
 
-        var op = rule.Operator;
+        var op = (rule.Operator ?? string.Empty).Trim().ToLowerInvariant();
         if (!field.Operators.Contains(op, StringComparer.OrdinalIgnoreCase))
         {
             return null;
@@ -151,30 +156,30 @@ public static class SmartQueryBuilder
             var parameter = $"@r{index}";
             switch (op)
             {
-                case "isEmpty":
+                case "isempty":
                     return $"{column} = ''";
-                case "isNotEmpty":
+                case "isnotempty":
                     return $"{column} <> ''";
                 case "contains":
                     parameters[parameter] = $"%{PathUtil.EscapeLike(rule.Value ?? string.Empty)}%";
                     return $"{column} LIKE {parameter} ESCAPE '\\'";
-                case "notContains":
+                case "notcontains":
                     parameters[parameter] = $"%{PathUtil.EscapeLike(rule.Value ?? string.Empty)}%";
                     return $"{column} NOT LIKE {parameter} ESCAPE '\\'";
-                case "startsWith":
+                case "startswith":
                     parameters[parameter] = $"{PathUtil.EscapeLike(rule.Value ?? string.Empty)}%";
                     return $"{column} LIKE {parameter} ESCAPE '\\'";
-                case "endsWith":
+                case "endswith":
                     parameters[parameter] = $"%{PathUtil.EscapeLike(rule.Value ?? string.Empty)}";
                     return $"{column} LIKE {parameter} ESCAPE '\\'";
                 case "equals":
                     parameters[parameter] = rule.Value ?? string.Empty;
                     return $"{column} = {parameter} COLLATE NOCASE";
-                case "notEquals":
+                case "notequals":
                     parameters[parameter] = rule.Value ?? string.Empty;
                     return $"{column} <> {parameter} COLLATE NOCASE";
                 case "regex":
-                case "notRegex":
+                case "notregex":
                     // 无效/空白正则在生成 SQL 前就被跳过（与数值解析失败一致），
                     // 绝不能让无法编译的模式进入 SQLite 查询。
                     if (!SmartRegex.TryCompile(rule.Value, out _))
@@ -207,11 +212,11 @@ public static class SmartQueryBuilder
         return op switch
         {
             "equals" => $"{numberColumn} = {numberParameter}",
-            "notEquals" => $"{numberColumn} <> {numberParameter}",
-            "greaterThan" => $"{numberColumn} > {numberParameter}",
-            "lessThan" => $"{numberColumn} < {numberParameter}",
-            "greaterOrEqual" => $"{numberColumn} >= {numberParameter}",
-            "lessOrEqual" => $"{numberColumn} <= {numberParameter}",
+            "notequals" => $"{numberColumn} <> {numberParameter}",
+            "greaterthan" => $"{numberColumn} > {numberParameter}",
+            "lessthan" => $"{numberColumn} < {numberParameter}",
+            "greaterorequal" => $"{numberColumn} >= {numberParameter}",
+            "lessorequal" => $"{numberColumn} <= {numberParameter}",
             _ => null
         };
     }
@@ -227,8 +232,8 @@ public static class SmartRegex
     /// <summary>单次匹配的超时上限：病态模式最多拖慢这一行，不会中断查询。</summary>
     public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(250);
 
-    /// <summary>忽略大小写（与 SQLite LIKE 的缺省大小写不敏感语义接近），与文化无关。</summary>
-    public const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    /// <summary>忽略大小写（与 SQLite LIKE 的缺省大小写不敏感语义接近），与文化无关，并预编译以加速匹配。</summary>
+    public const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
 
     public static bool TryCompile(string? pattern, out Regex? regex)
     {

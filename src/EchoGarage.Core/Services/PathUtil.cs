@@ -106,4 +106,44 @@ public static class PathUtil
 
     public static string EscapeLike(string value) =>
         value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
+    /// <summary>
+    /// Resolves <paramref name="path"/> against <paramref name="baseDirectory"/>, anchoring
+    /// root-relative (<c>\dir\file</c>) and drive-relative (<c>D:file</c>) paths on
+    /// <paramref name="baseDirectory"/>'s root instead of the process working directory.
+    /// </summary>
+    internal static string ResolveAgainstBase(string path, string baseDirectory)
+    {
+        if (System.IO.Path.IsPathFullyQualified(path))
+        {
+            return path;
+        }
+
+        if (System.IO.Path.IsPathRooted(path))
+        {
+            if (path[0] is '\\' or '/')
+            {
+                var root = System.IO.Path.GetPathRoot(baseDirectory);
+                if (!string.IsNullOrEmpty(root))
+                {
+                    return System.IO.Path.Combine(root, path.TrimStart('\\', '/'));
+                }
+            }
+            else if (path.Length >= 2 && path[1] == ':')
+            {
+                var root = System.IO.Path.GetPathRoot(baseDirectory);
+                if (!string.IsNullOrEmpty(root) &&
+                    root.Length >= 2 &&
+                    root[1] == ':' &&
+                    char.ToUpperInvariant(root[0]) == char.ToUpperInvariant(path[0]))
+                {
+                    return System.IO.Path.Combine(baseDirectory, path[2..]);
+                }
+
+                return System.IO.Path.Combine($"{path[0]}:\\", path[2..]);
+            }
+        }
+
+        return System.IO.Path.Combine(baseDirectory, path);
+    }
 }

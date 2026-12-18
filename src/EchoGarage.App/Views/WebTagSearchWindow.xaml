@@ -129,6 +129,15 @@
                 </DataTrigger>
             </Style.Triggers>
         </Style>
+
+        <!-- 忙碌期间禁用来源 / 专辑分组下拉框，避免并发请求覆盖当前步骤状态 -->
+        <Style x:Key="BusyDisabledComboBox" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsBusy}" Value="True">
+                    <Setter Property="IsEnabled" Value="False" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
     </views:ThemedWindow.Resources>
 
     <Grid Margin="18">
@@ -168,6 +177,7 @@
                         <TextBlock Text="要搜索的专辑" Foreground="{DynamicResource TextSecondaryBrush}"
                                    VerticalAlignment="Center" Margin="0,0,8,0" />
                         <ComboBox Width="460" Height="30" VerticalContentAlignment="Center"
+                                  Style="{StaticResource BusyDisabledComboBox}"
                                   ItemsSource="{Binding AlbumGroups}" DisplayMemberPath="Display"
                                   SelectedItem="{Binding SelectedAlbumGroup, Mode=TwoWay}"
                                   ToolTip="选中歌曲来自多张专辑时，一次只处理一个专辑组；切换分组会重新填充关键词与本地文件" />
@@ -188,6 +198,7 @@
                 <TextBlock Grid.Column="0" Text="来源" Foreground="{DynamicResource TextSecondaryBrush}"
                            VerticalAlignment="Center" Margin="0,0,8,0" />
                 <ComboBox Grid.Column="1" Width="190" Height="30" VerticalContentAlignment="Center"
+                          Style="{StaticResource BusyDisabledComboBox}"
                           ItemsSource="{Binding Sources}" DisplayMemberPath="DisplayName"
                           SelectedItem="{Binding SelectedSource, Mode=TwoWay}"
                           ToolTip="标签来源，可在设置中启用多个来源" />
@@ -612,6 +623,15 @@
                                   PreviewMouseMove="OnLocalGridPreviewMouseMove"
                                   PreviewMouseLeftButtonUp="OnLocalGridPreviewMouseLeftButtonUp"
                                   DragOver="OnLocalGridDragOver" Drop="OnLocalGridDrop">
+                            <DataGrid.RowStyle>
+                                <Style TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsMissing}" Value="True">
+                                            <Setter Property="Opacity" Value="0.55" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </DataGrid.RowStyle>
                             <DataGrid.Columns>
                                 <DataGridTemplateColumn Width="Auto">
                                     <DataGridTemplateColumn.CellTemplate>

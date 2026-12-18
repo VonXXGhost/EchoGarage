@@ -29,17 +29,21 @@ public sealed class AppleMusicHtmlParser
     /// <summary>站点根地址，用于补全相对链接。</summary>
     public const string PageBaseUrl = "https://music.apple.com";
 
+    private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromSeconds(2);
+
     private static readonly Regex SerializedDataRegex = new(
         "<script[^>]*id=[\"']serialized-server-data[\"'][^>]*>(?<json>.*?)</script>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled,
+        RegexMatchTimeout);
 
     private static readonly Regex JsonLdScriptRegex = new(
         "<script[^>]*type=[\"']application/ld\\+json[\"'][^>]*>(?<json>.*?)</script>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled,
+        RegexMatchTimeout);
 
-    private static readonly Regex YearRegex = new(@"(?<!\d)(?:19|20)\d{2}(?!\d)", RegexOptions.Compiled);
+    private static readonly Regex YearRegex = new(@"(?<!\d)(?:19|20)\d{2}(?!\d)", RegexOptions.Compiled, RegexMatchTimeout);
 
-    private static readonly Regex YearOnlyRegex = new(@"^\s*\d{4}\s*年?\s*$", RegexOptions.Compiled);
+    private static readonly Regex YearOnlyRegex = new(@"^\s*\d{4}\s*年?\s*$", RegexOptions.Compiled, RegexMatchTimeout);
 
     private readonly IAppLogger _logger;
 
@@ -384,7 +388,17 @@ public sealed class AppleMusicHtmlParser
             throw new WebTagSourceException($"Apple Music {pageLabel}内容为空，请稍后再试。");
         }
 
-        var match = SerializedDataRegex.Match(html);
+        Match match;
+        try
+        {
+            match = SerializedDataRegex.Match(html);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            _logger.Warn($"Apple Music {pageLabel}匹配 serialized-server-data 超时。");
+            throw StructureError(pageLabel, "serialized-server-data 匹配超时");
+        }
+
         if (!match.Success)
         {
             _logger.Warn($"Apple Music {pageLabel}未找到 serialized-server-data。");
@@ -662,31 +676,38 @@ public sealed class AppleMusicHtmlParser
             return null;
         }
 
-        foreach (Match match in JsonLdScriptRegex.Matches(html))
+        try
         {
-            try
+            foreach (Match match in JsonLdScriptRegex.Matches(html))
             {
-                using var document = JsonDocument.Parse(match.Groups["json"].Value);
-                var nodes = new List<JsonElement>();
-                CollectJsonLdNodes(document.RootElement, nodes);
-                foreach (var node in nodes)
+                try
                 {
-                    if (!IsMusicAlbumNode(node))
+                    using var document = JsonDocument.Parse(match.Groups["json"].Value);
+                    var nodes = new List<JsonElement>();
+                    CollectJsonLdNodes(document.RootElement, nodes);
+                    foreach (var node in nodes)
                     {
-                        continue;
-                    }
+                        if (!IsMusicAlbumNode(node))
+                        {
+                            continue;
+                        }
 
-                    var name = ReadText(GetPropertyOrNull(node, "name"));
-                    var artist = ReadText(GetPropertyOrNull(node, "byArtist"));
-                    var datePublished = ReadText(GetPropertyOrNull(node, "datePublished"));
-                    var genre = GetFirstText(GetPropertyOrNull(node, "genre"));
-                    return new JsonLdAlbumInfo(name, artist, datePublished, genre);
+                        var name = ReadText(GetPropertyOrNull(node, "name"));
+                        var artist = ReadText(GetPropertyOrNull(node, "byArtist"));
+                        var datePublished = ReadText(GetPropertyOrNull(node, "datePublished"));
+                        var genre = GetFirstText(GetPropertyOrNull(node, "genre"));
+                        return new JsonLdAlbumInfo(name, artist, datePublished, genre);
+                    }
+                }
+                catch (JsonException)
+                {
+                    // 单个 JSON-LD 块损坏不影响 serialized-server-data 解析。
                 }
             }
-            catch (JsonException)
-            {
-                // 单个 JSON-LD 块损坏不影响 serialized-server-data 解析。
-            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // JSON-LD 正则超时不应中断 serialized-server-data 解析。
         }
 
         return null;
@@ -811,7 +832,7 @@ public sealed class AppleMusicHtmlParser
         }
 
         var text = quaternaryTitle.Trim();
-        var separator = text.IndexOf('·');
+        var separator = text.IndexOfAny(['\u00B7', '\u30FB']);
         if (separator >= 0)
         {
             var genre = text[..separator].Trim();

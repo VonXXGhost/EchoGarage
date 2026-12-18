@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using EchoGarage.Core.Abstractions;
 using Microsoft.Win32;
 
@@ -19,8 +20,11 @@ public sealed class FileAssociationService
     public const string DefaultApplicationName = "EchoGarage.exe";
     public const string DefaultDisplayName = "EchoGarage";
 
+    private const uint ShcneAssocChanged = 0x08000000;
+    private const uint ShcnfIdList = 0x0000;
+
     public static readonly IReadOnlyList<string> AudioExtensions =
-        [".mp3", ".flac", ".wav", ".m4a", ".aac", ".aiff", ".wma", ".mp4", ".ogg", ".opus", ".ape"];
+        [".mp3", ".flac", ".wav", ".m4a", ".aac", ".aiff", ".aif", ".wma", ".mp4", ".ogg", ".opus", ".ape"];
 
     private readonly IRegistryStore _store;
     private readonly IAppLogger? _logger;
@@ -174,6 +178,7 @@ public sealed class FileAssociationService
                 $"（{string.Join(", ", result.FailedExtensions)}）。");
         }
 
+        NotifyShellAssociationChanged();
         return result;
     }
 
@@ -250,8 +255,30 @@ public sealed class FileAssociationService
                 $"残留格式={string.Join(", ", lockedExtensions)}）。");
         }
 
+        NotifyShellAssociationChanged();
         return result;
     }
+
+    /// <summary>通知资源管理器与系统默认应用刷新文件关联缓存（仅针对真实注册表后端）。</summary>
+    private void NotifyShellAssociationChanged()
+    {
+        if (_store is not WindowsRegistryStore)
+        {
+            return;
+        }
+
+        try
+        {
+            SHChangeNotify(ShcneAssocChanged, ShcnfIdList, IntPtr.Zero, IntPtr.Zero);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug($"文件关联：通知 Shell 刷新失败（{ex.Message}）。");
+        }
+    }
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
 
     /// <summary>值不存在时直接视为“无需清理”，避免只读键产生假失败。</summary>
     private void RemoveValueIfPresent(string keyPath, string? valueName, string label)

@@ -14,6 +14,7 @@ public sealed class TagSuggestionService : ITagSuggestionService
     private readonly ILibraryRepository _repository;
     private readonly IAppLogger _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _stateLock = new();
 
     private TagSuggestionValues? _cached;
     private long _generation;
@@ -26,20 +27,28 @@ public sealed class TagSuggestionService : ITagSuggestionService
 
     public async Task<TagSuggestionValues> GetAsync(CancellationToken cancellationToken = default)
     {
-        if (Volatile.Read(ref _cached) is { } cached)
+        lock (_stateLock)
         {
-            return cached;
+            if (_cached is not null)
+            {
+                return _cached;
+            }
         }
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _cached) is { } cachedInside)
+            long generation;
+            lock (_stateLock)
             {
-                return cachedInside;
+                if (_cached is not null)
+                {
+                    return _cached;
+                }
+
+                generation = _generation;
             }
 
-            var generation = Volatile.Read(ref _generation);
             try
             {
                 var values = await _repository
@@ -47,9 +56,12 @@ public sealed class TagSuggestionService : ITagSuggestionService
                     .ConfigureAwait(false);
 
                 // 查询期间可能刚好发生了 Invalidate（例如扫描完成），此时不要把旧快照写回缓存。
-                if (Volatile.Read(ref _generation) == generation)
+                lock (_stateLock)
                 {
-                    Volatile.Write(ref _cached, values);
+                    if (_generation == generation)
+                    {
+                        _cached = values;
+                    }
                 }
 
                 _logger.Debug(
@@ -79,7 +91,10 @@ public sealed class TagSuggestionService : ITagSuggestionService
 
     public void Invalidate()
     {
-        Interlocked.Increment(ref _generation);
-        Volatile.Write(ref _cached, null);
+        lock (_stateLock)
+        {
+            _generation++;
+            _cached = null;
+        }
     }
 }

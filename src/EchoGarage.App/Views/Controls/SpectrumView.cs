@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
@@ -79,6 +80,7 @@ public sealed class SpectrumView : FrameworkElement
     private Window? _hostWindow;
     private double _dpi = 1;
     private bool _inlineSnapshotActive;
+    private bool _snapshotPending;
 
     public SpectrumView()
     {
@@ -250,6 +252,20 @@ public sealed class SpectrumView : FrameworkElement
 
     private void PushSnapshot()
     {
+        if (_session is null || _snapshotPending)
+        {
+            return;
+        }
+
+        // 主题切换等场景会同步连续触发 5 个画刷依赖属性变更；合并到同一帧一次推送，
+        // 避免向渲染线程重复投递 5 次快照与静态层重建。首次 Attach 仍保持立即推送。
+        _snapshotPending = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(FlushSnapshot));
+    }
+
+    private void FlushSnapshot()
+    {
+        _snapshotPending = false;
         _session?.PostConfig(BuildSnapshot());
     }
 

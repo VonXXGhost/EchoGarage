@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -21,12 +22,14 @@ public sealed class SharedAudioFileReader : ISampleAudioReader
     public SharedAudioFileReader(string path)
     {
         var extension = Path.GetExtension(path).ToLowerInvariant();
+        Exception? nativeFallbackError = null;
         if (extension is ".wav" or ".aiff" or ".aif")
         {
-            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            FileStream? stream = null;
             WaveStream? reader = null;
             try
             {
+                stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 reader = extension == ".wav"
                     ? new WaveFileReader(stream)
                     : new AiffFileReader(stream);
@@ -44,31 +47,33 @@ public sealed class SharedAudioFileReader : ISampleAudioReader
                     : "AIFF 原生解码（AiffFileReader）";
                 return;
             }
+            catch (Exception ex) when (
+                ex is NotSupportedException or InvalidDataException or FormatException ||
+                (reader is not null && ex is ArgumentException or InvalidOperationException))
+            {
+                // 与 MediaDecoder.OpenCore 对齐：原生读取器不支持的特殊 WAV/AIFF 子格式（如 64-bit float、
+                // RF64、AIFF-C、ADPCM/A-Law 等）释放句柄后回退到内置 FFmpeg 解码器。
+                DisposeQuietly(reader);
+                DisposeQuietly(stream);
+                nativeFallbackError = ex;
+            }
             catch
             {
-                try
-                {
-                    reader?.Dispose();
-                }
-                catch
-                {
-                    // Ignore dispose errors during failed construction.
-                }
-
-                try
-                {
-                    stream.Dispose();
-                }
-                catch
-                {
-                    // Ignore dispose errors during failed construction.
-                }
-
+                DisposeQuietly(reader);
+                DisposeQuietly(stream);
                 throw;
             }
         }
 
-        _ffmpegReader = new FfmpegAudioReader(path);
+        try
+        {
+            _ffmpegReader = new FfmpegAudioReader(path);
+        }
+        catch when (nativeFallbackError is NotSupportedException)
+        {
+            ExceptionDispatchInfo.Capture(nativeFallbackError).Throw();
+        }
+
         _provider = _ffmpegReader;
         DecoderName = _ffmpegReader.DecoderName;
     }
@@ -124,18 +129,20 @@ public sealed class SharedAudioFileReader : ISampleAudioReader
             return;
         }
 
-        try
+        DisposeQuietly(_waveReader);
+        DisposeQuietly(_stream);
+    }
+
+    private static void DisposeQuietly(IDisposable? disposable)
+    {
+        if (disposable is null)
         {
-            _waveReader?.Dispose();
-        }
-        catch
-        {
-            // Ignore dispose errors.
+            return;
         }
 
         try
         {
-            _stream?.Dispose();
+            disposable.Dispose();
         }
         catch
         {

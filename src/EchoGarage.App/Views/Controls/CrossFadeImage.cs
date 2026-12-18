@@ -35,6 +35,7 @@ public sealed class CrossFadeImage : Grid
     private readonly Image _previousImage;
     private readonly Image _currentImage;
     private bool _isTransitioning;
+    private bool _isFadingOut;
     private int _transitionVersion;
 
     public CrossFadeImage()
@@ -68,13 +69,25 @@ public sealed class CrossFadeImage : Grid
         return layer;
     }
 
+    internal ImageSource? CurrentLayerSource => _currentImage.Source;
+
+    internal ImageSource? PreviousLayerSource => _previousImage.Source;
+
+    internal bool IsTransitioning => _isTransitioning;
+
     private static void OnSourceChanged(DependencyObject dependencyObject, DependencyPropertyChangedEventArgs e) =>
         ((CrossFadeImage)dependencyObject).ApplySource((ImageSource?)e.NewValue);
 
     private void ApplySource(ImageSource? source)
     {
-        // 上一次过渡可能还没结束（快速连续切歌）：先快进到终点（当前图完全不透明），
-        // 否则新的淡入会从上一次的半透明中间态开始，旧图透出来形成叠影。
+        var duration = EffectiveDuration;
+        ApplySourceCore(source, animate: IsVisible && duration > TimeSpan.Zero, duration);
+    }
+
+    internal void ApplySourceCore(ImageSource? source, bool animate, TimeSpan duration)
+    {
+        // 上一次过渡可能还没结束（快速连续切歌）：先快进到终点（当前图完全不透明或已淡出清空），
+        // 否则新的淡入会从上一次的半透明中间态开始，旧图透出来形成叠影或闪现。
         if (_isTransitioning)
         {
             FinishTransition();
@@ -86,7 +99,7 @@ public sealed class CrossFadeImage : Grid
             return;
         }
 
-        if (!IsVisible || EffectiveDuration == TimeSpan.Zero)
+        if (!animate || duration <= TimeSpan.Zero)
         {
             _previousImage.BeginAnimation(OpacityProperty, null);
             _previousImage.Opacity = 1;
@@ -99,7 +112,7 @@ public sealed class CrossFadeImage : Grid
 
         if (source is null)
         {
-            FadeOutCurrent();
+            FadeOutCurrent(duration);
             return;
         }
 
@@ -108,13 +121,12 @@ public sealed class CrossFadeImage : Grid
         var fadeOutPrevious = previous is not null && HasDifferentAspectRatio(previous, source);
         _previousImage.Source = previous;
         _currentImage.Source = source;
-        FadeInCurrent(fadeOutPrevious);
+        FadeInCurrent(fadeOutPrevious, duration);
     }
 
-    private void FadeInCurrent(bool fadeOutPrevious)
+    private void FadeInCurrent(bool fadeOutPrevious, TimeSpan duration)
     {
-        var duration = EffectiveDuration;
-        if (duration == TimeSpan.Zero)
+        if (duration <= TimeSpan.Zero)
         {
             _currentImage.Opacity = 1;
             _previousImage.BeginAnimation(OpacityProperty, null);
@@ -123,6 +135,7 @@ public sealed class CrossFadeImage : Grid
             return;
         }
 
+        _isFadingOut = false;
         if (fadeOutPrevious)
         {
             _previousImage.Opacity = 1;
@@ -148,10 +161,9 @@ public sealed class CrossFadeImage : Grid
         });
     }
 
-    private void FadeOutCurrent()
+    private void FadeOutCurrent(TimeSpan duration)
     {
-        var duration = EffectiveDuration;
-        if (duration == TimeSpan.Zero)
+        if (duration <= TimeSpan.Zero)
         {
             _currentImage.Source = null;
             _previousImage.BeginAnimation(OpacityProperty, null);
@@ -164,10 +176,12 @@ public sealed class CrossFadeImage : Grid
         _previousImage.BeginAnimation(OpacityProperty, null);
         _previousImage.Opacity = 1;
         _previousImage.Source = null;
+        _isFadingOut = true;
         AnimateCurrentOpacity(from: 1d, to: 0d, duration, onCompleted: () =>
         {
-            // 动画结束后再清空 Source，避免淡出中途硬切到占位符。
+            // 动画结束后先清空 Source 再移除不透明度动画，避免淡出终点闪现旧图。
             _currentImage.Source = null;
+            _isFadingOut = false;
         });
     }
 
@@ -193,18 +207,26 @@ public sealed class CrossFadeImage : Grid
                 return;
             }
 
-            _currentImage.BeginAnimation(OpacityProperty, null);
             _isTransitioning = false;
             onCompleted();
+            _currentImage.BeginAnimation(OpacityProperty, null);
         };
         _currentImage.BeginAnimation(OpacityProperty, animation);
     }
 
-    private void FinishTransition()
+    internal void FinishTransition()
     {
         _transitionVersion++;
+        if (_isFadingOut)
+        {
+            // 淡出到 null 的过渡被打断：先清掉 Source 再恢复 Opacity，防止旧封面以 100% 不透明度闪现。
+            _currentImage.Source = null;
+            _isFadingOut = false;
+        }
+
         _currentImage.BeginAnimation(OpacityProperty, null);
         _currentImage.Opacity = 1;
+        _previousImage.Source = null;
         _previousImage.BeginAnimation(OpacityProperty, null);
         _previousImage.Opacity = 1;
         _isTransitioning = false;
@@ -231,6 +253,11 @@ public sealed class CrossFadeImage : Grid
     {
         get
         {
+            if (!SystemParameters.ClientAreaAnimation)
+            {
+                return TimeSpan.Zero;
+            }
+
             var duration = TransitionDuration;
             if (duration <= TimeSpan.Zero)
             {

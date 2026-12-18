@@ -72,6 +72,11 @@
                   SelectionUnit="FullRow"
                   HeadersVisibility="Column"
                   EnableRowVirtualization="True">
+            <DataGrid.RowStyle>
+                <Style TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+                    <Setter Property="ToolTip" Value="{Binding RowToolTip}" />
+                </Style>
+            </DataGrid.RowStyle>
             <DataGrid.Columns>
                 <DataGridTextColumn Header="源文件" Width="*" MinWidth="150" Binding="{Binding SourceName}">
                     <DataGridTextColumn.ElementStyle>

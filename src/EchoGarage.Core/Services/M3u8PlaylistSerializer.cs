@@ -10,6 +10,10 @@ namespace EchoGarage.Core.Services;
 public static class M3u8PlaylistSerializer
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(
+        encoderShouldEmitUTF8Identifier: false,
+        throwOnInvalidBytes: true);
+    private static int _codePagesRegistered;
 
     /// <summary>
     /// 把曲目列表序列化为 M3U8 文本。指定 <paramref name="baseDirectory"/> 时尽量输出相对路径
@@ -121,9 +125,9 @@ public static class M3u8PlaylistSerializer
                 continue;
             }
 
-            if (!Path.IsPathRooted(line) && normalizedBase is not null)
+            if (normalizedBase is not null && !Path.IsPathFullyQualified(line))
             {
-                line = Path.Combine(normalizedBase, line);
+                line = PathUtil.ResolveAgainstBase(line, normalizedBase);
             }
 
             var resolved = PathUtil.TryNormalize(line, out var normalized) ? normalized : line;
@@ -136,13 +140,171 @@ public static class M3u8PlaylistSerializer
         return result;
     }
 
-    /// <summary>从磁盘读取 M3U8 文件并基于文件所在目录解析相对路径。</summary>
+    /// <summary>从磁盘读取 M3U8 / M3U 文件（兼容 UTF-8/UTF-16 BOM 与常见 ANSI/CJK 编码）并基于文件所在目录解析相对路径。</summary>
     public static IReadOnlyList<string> ReadFile(string filePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         var fullPath = Path.GetFullPath(filePath);
-        var content = File.ReadAllText(fullPath, Encoding.UTF8);
+        var bytes = File.ReadAllBytes(fullPath);
+        var content = DecodeFileBytes(bytes);
         return Parse(content, Path.GetDirectoryName(fullPath));
+    }
+
+    internal static string DecodeFileBytes(byte[] bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        }
+
+        if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+        {
+            return Encoding.UTF32.GetString(bytes, 4, bytes.Length - 4);
+        }
+
+        if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+        {
+            return new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetString(bytes, 4, bytes.Length - 4);
+        }
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        }
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        }
+
+        try
+        {
+            return StrictUtf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            return DecodeLegacyBytes(bytes);
+        }
+    }
+
+    private static string DecodeLegacyBytes(byte[] bytes)
+    {
+        TryEnsureCodePagesRegistered();
+
+        var sjis = TryDecodeStrict(bytes, 932);
+        var gbk = TryDecodeStrict(bytes, 936);
+
+        if (sjis is not null && gbk is not null)
+        {
+            var sjisScore = ScoreLegacyCandidate(sjis, isShiftJis: true);
+            var gbkScore = ScoreLegacyCandidate(gbk, isShiftJis: false);
+            return sjisScore > gbkScore ? sjis : gbk;
+        }
+
+        if (sjis is not null)
+        {
+            return sjis;
+        }
+
+        if (gbk is not null)
+        {
+            return gbk;
+        }
+
+        foreach (var codePage in new[] { 950, 1252 })
+        {
+            var candidate = TryDecodeStrict(bytes, codePage);
+            if (candidate is not null)
+            {
+                return candidate;
+            }
+        }
+
+        return Encoding.Latin1.GetString(bytes);
+    }
+
+    private static void TryEnsureCodePagesRegistered()
+    {
+        if (Interlocked.Exchange(ref _codePagesRegistered, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var providerType = Type.GetType(
+                "System.Text.CodePagesEncodingProvider, System.Text.Encoding.CodePages",
+                throwOnError: false);
+            if (providerType?.GetProperty("Instance")?.GetValue(null) is EncodingProvider provider)
+            {
+                Encoding.RegisterProvider(provider);
+            }
+        }
+        catch
+        {
+            // 若运行环境未加载 CodePages 提供程序，退化到内置 Latin1 兜底。
+        }
+    }
+
+    private static string? TryDecodeStrict(byte[] bytes, int codePage)
+    {
+        try
+        {
+            var encoding = Encoding.GetEncoding(
+                codePage,
+                EncoderFallback.ExceptionFallback,
+                DecoderFallback.ExceptionFallback);
+            return encoding.GetString(bytes);
+        }
+        catch (Exception ex) when (ex is DecoderFallbackException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static int ScoreLegacyCandidate(string text, bool isShiftJis)
+    {
+        var score = 0;
+        foreach (var c in text)
+        {
+            if (c < 0x80)
+            {
+                if (c < 0x20 && c is not '\r' and not '\n' and not '\t')
+                {
+                    score -= 6;
+                }
+
+                continue;
+            }
+
+            if (c is >= '\u3040' and <= '\u30FF')
+            {
+                score += isShiftJis ? 6 : 1;
+            }
+            else if (c is >= '\uFF61' and <= '\uFF9F')
+            {
+                score -= 8;
+            }
+            else if (c is >= '\u4E00' and <= '\u9FFF')
+            {
+                score += 2;
+            }
+            else if (c is >= '\u3000' and <= '\u303F' or >= '\uFF01' and <= '\uFF5E')
+            {
+                score += 1;
+            }
+            else if (c is >= '\uE000' and <= '\uF8FF' or '\uFFFD')
+            {
+                score -= 6;
+            }
+        }
+
+        return score;
     }
 
     private static string SanitizeExtInf(string? value)

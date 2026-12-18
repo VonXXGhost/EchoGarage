@@ -1,3 +1,5 @@
+using System.Windows.Data;
+
 namespace EchoGarage.App.ViewModels;
 
 public sealed partial class MainViewModel
@@ -29,7 +31,7 @@ public sealed partial class MainViewModel
 
         try
         {
-            await InvalidateAndReloadCoverAsync(coverKey, affected);
+            await InvalidateAndReloadCoverAsync(coverKey, affected, reloadGroupCovers: true);
             _host.Logger.Info($"Cover cache refreshed (row): key={coverKey}, rows={affected.Count}");
             SetStatus(affected.Any(r => r.CoverImage is not null)
                 ? "已刷新歌曲封面缓存。"
@@ -52,7 +54,7 @@ public sealed partial class MainViewModel
 
         var groupKey = groupAnchor.AlbumGroupKey;
         var groupRows = Tracks
-            .Where(r => string.Equals(r.AlbumGroupKey, groupKey, StringComparison.Ordinal))
+            .Where(r => string.Equals(r.AlbumGroupKey, groupKey, StringComparison.OrdinalIgnoreCase))
             .ToList();
         if (groupRows.Count == 0)
         {
@@ -83,10 +85,11 @@ public sealed partial class MainViewModel
 
                 // Even when no row is currently realized we must still invalidate the key: the
                 // group header itself is loaded from the same disk / memory cache.
-                await InvalidateAndReloadCoverAsync(coverKey, reloadRows);
+                await InvalidateAndReloadCoverAsync(coverKey, reloadRows, reloadGroupCovers: false);
             }
 
             groupAnchor.GroupCoverImage = null;
+            UntrackVisibleGroupCover(groupAnchor);
             await LoadGroupCoverAsync(groupAnchor, force: true);
 
             _host.Logger.Info(
@@ -104,12 +107,22 @@ public sealed partial class MainViewModel
 
     private async Task InvalidateAndReloadCoverAsync(
         string coverKey,
-        IReadOnlyList<TrackRowViewModel> rows)
+        IReadOnlyList<TrackRowViewModel> rows,
+        bool reloadGroupCovers = true)
     {
         // 磁盘缓存（FileCoverCache）与内存解码缓存（CoverImageService）是两层独立的缓存，
         // 必须同时失效，否则只删一层仍会立刻从另一层拿到旧图。
         _host.Covers?.Invalidate(coverKey);
         _host.CoverImages.Invalidate(coverKey);
+
+        // 忘掉所有共享同一封面键曲目的柔光取色缓存，防止切换到同专辑其它曲目时沿用旧图配色。
+        foreach (var candidate in Tracks)
+        {
+            if (string.Equals(candidate.Track.CoverKey, coverKey, StringComparison.Ordinal))
+            {
+                _host.NowPlayingGlow.Forget(BuildGlowCacheKey(candidate.Track));
+            }
+        }
 
         var nowPlaying = CurrentRow;
         if (nowPlaying is not null
@@ -125,6 +138,57 @@ public sealed partial class MainViewModel
         foreach (var row in rows)
         {
             await LoadRowCoverAsync(row, force: true);
+        }
+
+        if (reloadGroupCovers)
+        {
+            await ReloadAffectedGroupCoversAsync(new HashSet<string>(StringComparer.Ordinal) { coverKey }, null);
+        }
+    }
+
+    private async Task ReloadAffectedGroupCoversAsync(
+        HashSet<string> affectedCoverKeys,
+        HashSet<string>? affectedPaths)
+    {
+        var groupAnchors = new HashSet<TrackRowViewModel>();
+        foreach (var candidate in Tracks)
+        {
+            if (candidate.GroupCoverImage is not null &&
+                ((!string.IsNullOrWhiteSpace(candidate.Track.CoverKey) && affectedCoverKeys.Contains(candidate.Track.CoverKey)) ||
+                 (affectedPaths is not null && affectedPaths.Contains(candidate.Track.Path))))
+            {
+                groupAnchors.Add(candidate);
+            }
+        }
+
+        if (_groupedTracksView.Groups is { Count: > 0 } groups)
+        {
+            foreach (var item in groups)
+            {
+                if (item is not CollectionViewGroup group)
+                {
+                    continue;
+                }
+
+                var anchor = group.Items.OfType<TrackRowViewModel>().FirstOrDefault();
+                if (anchor is null)
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(anchor.Track.CoverKey) && affectedCoverKeys.Contains(anchor.Track.CoverKey)) ||
+                    (affectedPaths is not null && affectedPaths.Contains(anchor.Track.Path)))
+                {
+                    groupAnchors.Add(anchor);
+                }
+            }
+        }
+
+        foreach (var anchor in groupAnchors)
+        {
+            anchor.GroupCoverImage = null;
+            UntrackVisibleGroupCover(anchor);
+            await LoadGroupCoverAsync(anchor, force: true);
         }
     }
 }

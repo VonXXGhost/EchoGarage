@@ -25,7 +25,7 @@ public sealed class CueTrack
     public string? Isrc { get; init; }
     /// <summary>Absolute path of the audio file this track lives in.</summary>
     public required string FilePath { get; init; }
-    /// <summary>INDEX 00 / PREGAP start, if the sheet declares one.</summary>
+    /// <summary>INDEX 00 start offset inside <see cref="FilePath"/>, if the sheet declares one.</summary>
     public TimeSpan? PregapStart { get; init; }
     /// <summary>INDEX 01 start; playback and duration calculations start here.</summary>
     public required TimeSpan Start { get; init; }

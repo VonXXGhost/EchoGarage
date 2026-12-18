@@ -16,6 +16,9 @@ public sealed class WebTagHttpClientFactory
     /// <summary>单次请求的整体超时（秒）。</summary>
     public const int RequestTimeoutSeconds = 20;
 
+    /// <summary>单次请求（含响应头与正文读取）的整体超时。</summary>
+    public static TimeSpan RequestTimeout => TimeSpan.FromSeconds(RequestTimeoutSeconds);
+
     /// <summary>常见桌面浏览器 UA，避免 Apple Music 返回简化页面。</summary>
     public const string BrowserUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -60,6 +63,7 @@ public sealed class WebTagHttpClientFactory
                 var customProxyUrl = settings?.CustomProxyUrl ?? string.Empty;
                 if (!NetworkSettings.TryNormalizeProxyUrl(customProxyUrl, out var normalizedProxyUrl))
                 {
+                    handler.Dispose();
                     throw new ArgumentException(
                         $"自定义代理地址无效：\"{customProxyUrl}\"。请输入形如 http://127.0.0.1:7890 的 HTTP/HTTPS 代理。",
                         nameof(settings));

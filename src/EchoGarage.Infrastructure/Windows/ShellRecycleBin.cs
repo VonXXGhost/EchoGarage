@@ -4,20 +4,51 @@ using EchoGarage.Core.Abstractions;
 namespace EchoGarage.Infrastructure.Windows;
 
 /// <summary>
-/// 用 Shell 的 SHFileOperation(FO_DELETE + FOF_ALLOWUNDO) 把文件移到回收站（ADR-021）。
-/// 不引入额外依赖；失败时返回 false，调用方不会退化成永久删除。
+/// 用 Shell COM 接口 <c>IFileOperation</c> + <c>FOFX_RECYCLEONDELETE</c> 把文件移到回收站（ADR-021）。
+/// 相比旧式 <c>SHFileOperation</c>，<c>FOFX_RECYCLEONDELETE</c> 在回收站不可用/禁用/超限时明确失败，
+/// 绝不静默退化成永久删除；同时在调用前显式拒绝 UNC 与非固定驱动器路径，并保证在 STA 线程执行。
 /// </summary>
 public sealed class ShellRecycleBin : IRecycleBin
 {
-    private const uint FoDelete = 0x0003;
-    private const ushort FofSilent = 0x0004;
-    private const ushort FofNoConfirmation = 0x0010;
-    private const ushort FofAllowUndo = 0x0040;
-    private const ushort FofNoErrorUi = 0x0400;
+    private static readonly Guid ClsidFileOperation = new("3ad05575-8857-4850-9277-11b85bdb8e09");
+    private static readonly Guid IidFileOperation = new("947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8");
+    private static readonly Guid IidShellItem = new("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+
+    private const uint ClsctxAll = 0x17;
+    private const uint CoinitApartmentThreaded = 0x2;
+    private const uint CoinitDisableOle1Dde = 0x4;
+    private const int SOk = 0;
+    private const int SFalse = 1;
+    private const int RpcEChangedMode = unchecked((int)0x80010106);
+
+    private const uint FofSilent = 0x0004;
+    private const uint FofNoConfirmation = 0x0010;
+    private const uint FofNoErrorUi = 0x0400;
+    private const uint FofxRecycleOnDelete = 0x00080000;
+    private const uint FofxEarlyFailure = 0x00100000;
+    private const uint FofxAddUndoRecord = 0x20000000;
+
+    private const uint RecycleOperationFlags =
+        FofxRecycleOnDelete |
+        FofxAddUndoRecord |
+        FofNoConfirmation |
+        FofSilent |
+        FofNoErrorUi |
+        FofxEarlyFailure;
 
     private readonly IAppLogger _logger;
+    private readonly Func<string, DriveType>? _driveTypeResolver;
 
-    public ShellRecycleBin(IAppLogger logger) => _logger = logger;
+    public ShellRecycleBin(IAppLogger logger)
+        : this(logger, null)
+    {
+    }
+
+    internal ShellRecycleBin(IAppLogger logger, Func<string, DriveType>? driveTypeResolver)
+    {
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _driveTypeResolver = driveTypeResolver;
+    }
 
     public bool TryDelete(string path)
     {
@@ -26,51 +57,289 @@ public sealed class ShellRecycleBin : IRecycleBin
             return false;
         }
 
-        if (!File.Exists(path))
+        string fullPath;
+        try
         {
-            _logger.Warn($"回收站删除跳过：文件不存在 {path}");
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"回收站删除跳过：路径无效 path={path} error={ex.Message}");
+            return false;
+        }
+
+        if (!IsRecyclablePath(fullPath, out var rejectReason))
+        {
+            _logger.Warn(rejectReason!);
+            return false;
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            _logger.Warn($"回收站删除跳过：文件不存在 {fullPath}");
             return false;
         }
 
         try
         {
-            // pFrom 必须是双 null 结尾的路径列表；string 封送时尾部再加一个 null。
-            var operation = new ShFileOpStruct
-            {
-                wFunc = FoDelete,
-                pFrom = path + "\0",
-                fFlags = (ushort)(FofAllowUndo | FofNoConfirmation | FofSilent | FofNoErrorUi)
-            };
+            return ExecuteOnStaThread(fullPath);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"回收站删除异常 path={fullPath} error={ex.Message}");
+            return false;
+        }
+    }
 
-            var result = SHFileOperation(ref operation);
-            if (result != 0 || operation.fAnyOperationsAborted != 0 || File.Exists(path))
+    private bool IsRecyclablePath(string fullPath, out string? rejectReason)
+    {
+        var pathForDrive = fullPath;
+        if (fullPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            rejectReason = $"回收站删除拒绝：不支持网络/UNC 路径，已中止以防永久删除 {fullPath}";
+            return false;
+        }
+
+        if (fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            if (fullPath.Length >= 6 && char.IsAsciiLetter(fullPath[4]) && fullPath[5] == ':')
             {
-                _logger.Warn($"回收站删除失败 path={path} result=0x{result:X4} aborted={operation.fAnyOperationsAborted}");
+                pathForDrive = fullPath[4..];
+            }
+            else
+            {
+                rejectReason = $"回收站删除拒绝：不支持设备路径，已中止以防永久删除 {fullPath}";
+                return false;
+            }
+        }
+        else if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            rejectReason = $"回收站删除拒绝：不支持网络/UNC 路径，已中止以防永久删除 {fullPath}";
+            return false;
+        }
+
+        var root = Path.GetPathRoot(pathForDrive);
+        if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            rejectReason = $"回收站删除拒绝：无法识别本地驱动器根路径，已中止以防永久删除 {fullPath}";
+            return false;
+        }
+
+        DriveType driveType;
+        try
+        {
+            driveType = _driveTypeResolver is not null
+                ? _driveTypeResolver(root)
+                : new DriveInfo(root).DriveType;
+        }
+        catch (Exception ex)
+        {
+            rejectReason = $"回收站删除拒绝：无法查询驱动器类型 root={root} error={ex.Message}";
+            return false;
+        }
+
+        if (driveType is DriveType.Network or DriveType.Removable or DriveType.CDRom ||
+            driveType != DriveType.Fixed)
+        {
+            rejectReason = $"回收站删除拒绝：驱动器类型 {driveType} 不支持回收站，已中止以防永久删除 {fullPath}";
+            return false;
+        }
+
+        rejectReason = null;
+        return true;
+    }
+
+    private bool ExecuteOnStaThread(string fullPath)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA &&
+            TryExecuteOnCurrentStaThread(fullPath, out var directResult))
+        {
+            return directResult;
+        }
+
+        var result = false;
+        Exception? captured = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                _ = TryExecuteOnCurrentStaThread(fullPath, out result);
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "ShellRecycleBin-STA"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (captured is not null)
+        {
+            throw captured;
+        }
+
+        return result;
+    }
+
+    private bool TryExecuteOnCurrentStaThread(string fullPath, out bool succeeded)
+    {
+        succeeded = false;
+        var coInitHr = CoInitializeEx(IntPtr.Zero, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+        if (coInitHr == RpcEChangedMode)
+        {
+            // 当前线程实际已在 MTA 模式初始化 COM，改由独立 STA 线程执行。
+            return false;
+        }
+
+        if (coInitHr < 0)
+        {
+            _logger.Warn($"回收站删除失败：COM STA 初始化失败 path={fullPath} hr=0x{coInitHr:X8}");
+            return true;
+        }
+
+        var shouldUninitialize = coInitHr is SOk or SFalse;
+        try
+        {
+            succeeded = DeleteViaFileOperation(fullPath);
+            return true;
+        }
+        finally
+        {
+            if (shouldUninitialize)
+            {
+                CoUninitialize();
+            }
+        }
+    }
+
+    private bool DeleteViaFileOperation(string fullPath)
+    {
+        IntPtr shellItem = IntPtr.Zero;
+        IntPtr fileOp = IntPtr.Zero;
+        try
+        {
+            var parsingPath = fullPath.StartsWith(@"\\?\", StringComparison.Ordinal) && fullPath.Length < 260
+                ? fullPath[4..]
+                : fullPath;
+
+            var iidShellItem = IidShellItem;
+            var hr = SHCreateItemFromParsingName(parsingPath, IntPtr.Zero, ref iidShellItem, out shellItem);
+            if (hr < 0 || shellItem == IntPtr.Zero)
+            {
+                _logger.Warn($"回收站删除失败：SHCreateItemFromParsingName 失败 path={fullPath} hr=0x{hr:X8}");
+                return false;
+            }
+
+            var clsidFileOp = ClsidFileOperation;
+            var iidFileOp = IidFileOperation;
+            hr = CoCreateInstance(ref clsidFileOp, IntPtr.Zero, ClsctxAll, ref iidFileOp, out fileOp);
+            if (hr < 0 || fileOp == IntPtr.Zero)
+            {
+                _logger.Warn($"回收站删除失败：创建 IFileOperation 失败 path={fullPath} hr=0x{hr:X8}");
+                return false;
+            }
+
+            hr = InvokeSetOperationFlags(fileOp, RecycleOperationFlags);
+            if (hr < 0)
+            {
+                _logger.Warn($"回收站删除失败：SetOperationFlags 失败 path={fullPath} hr=0x{hr:X8}");
+                return false;
+            }
+
+            hr = InvokeDeleteItem(fileOp, shellItem, IntPtr.Zero);
+            if (hr < 0)
+            {
+                _logger.Warn($"回收站删除失败：DeleteItem 失败 path={fullPath} hr=0x{hr:X8}");
+                return false;
+            }
+
+            hr = InvokePerformOperations(fileOp);
+            if (hr < 0)
+            {
+                _logger.Warn($"回收站删除失败：PerformOperations 失败 path={fullPath} hr=0x{hr:X8}");
+                return false;
+            }
+
+            var abortedHr = InvokeGetAnyOperationsAborted(fileOp, out var aborted);
+            if (abortedHr < 0 || aborted != 0 || File.Exists(fullPath))
+            {
+                _logger.Warn(
+                    $"回收站删除失败 path={fullPath} abortedHr=0x{abortedHr:X8} aborted={aborted} stillExists={File.Exists(fullPath)}");
                 return false;
             }
 
             return true;
         }
-        catch (Exception ex)
+        finally
         {
-            _logger.Warn($"回收站删除异常 path={path} error={ex.Message}");
-            return false;
+            ReleaseCom(ref fileOp);
+            ReleaseCom(ref shellItem);
         }
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct ShFileOpStruct
+    private static unsafe int InvokeSetOperationFlags(IntPtr fileOp, uint flags)
     {
-        public IntPtr hwnd;
-        public uint wFunc;
-        [MarshalAs(UnmanagedType.LPWStr)] public string pFrom;
-        [MarshalAs(UnmanagedType.LPWStr)] public string? pTo;
-        public ushort fFlags;
-        public int fAnyOperationsAborted;
-        public IntPtr hNameMappings;
-        [MarshalAs(UnmanagedType.LPWStr)] public string? lpszProgressTitle;
+        var vtable = *(nint**)fileOp;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, int>)vtable[5];
+        return fn(fileOp, flags);
     }
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern int SHFileOperation(ref ShFileOpStruct lpFileOp);
+    private static unsafe int InvokeDeleteItem(IntPtr fileOp, IntPtr shellItem, IntPtr sink)
+    {
+        var vtable = *(nint**)fileOp;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)vtable[18];
+        return fn(fileOp, shellItem, sink);
+    }
+
+    private static unsafe int InvokePerformOperations(IntPtr fileOp)
+    {
+        var vtable = *(nint**)fileOp;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtable[21];
+        return fn(fileOp);
+    }
+
+    private static unsafe int InvokeGetAnyOperationsAborted(IntPtr fileOp, out int aborted)
+    {
+        var vtable = *(nint**)fileOp;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int*, int>)vtable[22];
+        int value = 0;
+        var hr = fn(fileOp, &value);
+        aborted = value;
+        return hr;
+    }
+
+    private static void ReleaseCom(ref IntPtr comPtr)
+    {
+        if (comPtr != IntPtr.Zero)
+        {
+            Marshal.Release(comPtr);
+            comPtr = IntPtr.Zero;
+        }
+    }
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern void CoUninitialize();
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern int CoCreateInstance(
+        ref Guid rclsid,
+        IntPtr pUnkOuter,
+        uint dwClsContext,
+        ref Guid riid,
+        out IntPtr ppv);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHCreateItemFromParsingName(
+        [MarshalAs(UnmanagedType.LPWStr)] string pszPath,
+        IntPtr pbc,
+        ref Guid riid,
+        out IntPtr ppv);
 }

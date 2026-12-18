@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics;
 using EchoGarage.Core.Models;
 
 namespace EchoGarage.Core.Services;
@@ -75,6 +76,9 @@ public sealed class LoudnessMeter
         0.0332031250000, -0.0196533203125, 0.0109863281250, 0.0017089843750,
     ];
 
+    /// <summary>按抽头打包的 4 相 SIMD 系数向量：每抽头 4 个 double（Phase 0..3），供 AVX2 一次并行计算 4 相。</summary>
+    private static readonly Vector256<double>[] TruePeakPhaseVectors = BuildTruePeakPhaseVectors();
+
     private readonly int _sampleRate;
     private readonly int _channels;
     private readonly double[] _channelWeights;
@@ -104,7 +108,7 @@ public sealed class LoudnessMeter
     /// <summary>最近 30 个 hop 的每声道平方和环形缓冲（同时供 400 ms 块与 3 s 短时窗使用）。</summary>
     private readonly double[][] _hopHistory;
 
-    /// <summary>真峰值滤波器每声道的最近 12 个原始采样（环形缓冲）。</summary>
+    /// <summary>真峰值滤波器每声道的最近 12 个原始采样（24 元素镜像缓冲，读窗口连续无回绕分支）。</summary>
     private readonly double[][] _truePeakHistory;
 
     /// <summary>积分响度的门限块能量：每个 100 ms 步进一个 Σ G_i·z_ij（能量域，不含 -0.691 偏移）。</summary>
@@ -196,8 +200,10 @@ public sealed class LoudnessMeter
         _truePeakHistory = new double[_channels][];
         for (var channel = 0; channel < _channels; channel++)
         {
-            _truePeakHistory[channel] = new double[TruePeakTaps];
+            _truePeakHistory[channel] = new double[TruePeakTaps * 2];
         }
+
+        _truePeakWriteIndex = TruePeakTaps - 1;
     }
 
     /// <summary>已处理的帧数（样本数 / 声道数）。</summary>
@@ -273,6 +279,11 @@ public sealed class LoudnessMeter
             for (var channel = 0; channel < _channels; channel++)
             {
                 var sample = (double)interleavedSamples[offset++];
+                if (!double.IsFinite(sample))
+                {
+                    sample = 0.0;
+                }
+
                 var magnitude = Math.Abs(sample);
                 if (magnitude > _samplePeak)
                 {
@@ -300,10 +311,9 @@ public sealed class LoudnessMeter
 
             if (_enableTruePeak)
             {
-                _truePeakWriteIndex++;
-                if (_truePeakWriteIndex == TruePeakTaps)
+                if (--_truePeakWriteIndex < 0)
                 {
-                    _truePeakWriteIndex = 0;
+                    _truePeakWriteIndex = TruePeakTaps - 1;
                 }
             }
 
@@ -533,38 +543,69 @@ public sealed class LoudnessMeter
         return _hopHistory[index];
     }
 
-    /// <summary>真峰值：把原始 PCM 采样推入 12 抽头历史，按 ITU 4 相各算 12-tap FIR 并取绝对值最大。</summary>
+    /// <summary>真峰值：把原始 PCM 采样写入 24 元素镜像历史，按 ITU 4 相并行计算 12-tap FIR 并取绝对值最大。</summary>
     private void UpdateTruePeak(int channel, double sample)
     {
         var history = _truePeakHistory[channel];
         var index = _truePeakWriteIndex;
         history[index] = sample;
+        history[index + TruePeakTaps] = sample;
 
-        var phase0 = 0.0;
-        var phase1 = 0.0;
-        var phase2 = 0.0;
-        var phase3 = 0.0;
-        for (var tap = 0; tap < TruePeakTaps; tap++)
+        ReadOnlySpan<double> window = history.AsSpan(index, TruePeakTaps);
+        double magnitude;
+        if (Vector256.IsHardwareAccelerated)
         {
-            var value = history[index];
-            if (--index < 0)
+            var acc = Vector256<double>.Zero;
+            ReadOnlySpan<Vector256<double>> coeffs = TruePeakPhaseVectors;
+            for (var tap = 0; tap < TruePeakTaps; tap++)
             {
-                index = TruePeakTaps - 1;
+                acc += coeffs[tap] * Vector256.Create(window[tap]);
             }
 
-            phase0 += TruePeakPhase0[tap] * value;
-            phase1 += TruePeakPhase1[tap] * value;
-            phase2 += TruePeakPhase2[tap] * value;
-            phase3 += TruePeakPhase3[tap] * value;
+            var abs = Vector256.Abs(acc);
+            magnitude = Math.Max(
+                Math.Max(abs.GetElement(0), abs.GetElement(1)),
+                Math.Max(abs.GetElement(2), abs.GetElement(3)));
+        }
+        else
+        {
+            var phase0 = 0.0;
+            var phase1 = 0.0;
+            var phase2 = 0.0;
+            var phase3 = 0.0;
+            for (var tap = 0; tap < TruePeakTaps; tap++)
+            {
+                var value = window[tap];
+                phase0 += TruePeakPhase0[tap] * value;
+                phase1 += TruePeakPhase1[tap] * value;
+                phase2 += TruePeakPhase2[tap] * value;
+                phase3 += TruePeakPhase3[tap] * value;
+            }
+
+            magnitude = Math.Max(
+                Math.Max(Math.Abs(phase0), Math.Abs(phase1)),
+                Math.Max(Math.Abs(phase2), Math.Abs(phase3)));
         }
 
-        var magnitude = Math.Max(
-            Math.Max(Math.Abs(phase0), Math.Abs(phase1)),
-            Math.Max(Math.Abs(phase2), Math.Abs(phase3)));
         if (magnitude > _truePeak)
         {
             _truePeak = magnitude;
         }
+    }
+
+    private static Vector256<double>[] BuildTruePeakPhaseVectors()
+    {
+        var vectors = new Vector256<double>[TruePeakTaps];
+        for (var tap = 0; tap < TruePeakTaps; tap++)
+        {
+            vectors[tap] = Vector256.Create(
+                TruePeakPhase0[tap],
+                TruePeakPhase1[tap],
+                TruePeakPhase2[tap],
+                TruePeakPhase3[tap]);
+        }
+
+        return vectors;
     }
 
     /// <summary>把过小的 biquad 状态清零，避免连续静音进入 double denormal 区间拖慢运算。</summary>

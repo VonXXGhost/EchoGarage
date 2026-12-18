@@ -151,58 +151,75 @@ public sealed class WebTagService : IWebTagService
             throw new WebTagSourceException("封面地址无效。");
         }
 
-        using var client = _httpClientFactory.Create(_settings.Current?.Network);
-        HttpResponseMessage response;
+        HttpClient client;
         try
         {
-            response = await client
-                .GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                .ConfigureAwait(false);
+            client = _httpClientFactory.Create(_settings.Current?.Network);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
         {
-            _logger.Warn("封面下载超时。");
-            throw new WebTagSourceException("封面下载超时，请稍后再试。");
-        }
-        catch (HttpRequestException exception)
-        {
-            _logger.Warn($"封面下载失败：{exception.Message}");
-            throw new WebTagSourceException("封面下载失败，请检查网络连接或代理设置。", exception);
+            _logger.Warn($"封面下载网络客户端创建失败：{exception.Message}");
+            throw new WebTagSourceException(exception.Message, exception);
         }
 
-        using (response)
+        using (client)
         {
-            if (!response.IsSuccessStatusCode)
+            // 用同一个链接超时令牌同时覆盖响应头与正文下载，避免慢代理或半开连接无限期挂起。
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(WebTagHttpClientFactory.RequestTimeout);
+
+            HttpResponseMessage response;
+            try
             {
-                var statusCode = (int)response.StatusCode;
-                _logger.Warn($"封面下载失败：服务器返回 HTTP {statusCode}。");
-                if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden)
+                response = await client
+                    .GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.Warn("封面下载超时。");
+                throw new WebTagSourceException("封面下载超时，请稍后再试。");
+            }
+            catch (Exception exception) when (exception is HttpRequestException or IOException)
+            {
+                _logger.Warn($"封面下载失败：{exception.Message}");
+                throw new WebTagSourceException("封面下载失败，请检查网络连接或代理设置。", exception);
+            }
+
+            using (response)
+            {
+                if (!response.IsSuccessStatusCode)
                 {
-                    throw new WebTagSourceException(
-                        "Apple Music 请求过于频繁或暂时不可用，请稍后再试。",
-                        response.StatusCode);
+                    var statusCode = (int)response.StatusCode;
+                    _logger.Warn($"封面下载失败：服务器返回 HTTP {statusCode}。");
+                    if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden)
+                    {
+                        throw new WebTagSourceException(
+                            "Apple Music 请求过于频繁或暂时不可用，请稍后再试。",
+                            response.StatusCode);
+                    }
+
+                    throw new WebTagSourceException($"封面下载失败：服务器返回 HTTP {statusCode}。", response.StatusCode);
                 }
 
-                throw new WebTagSourceException($"封面下载失败：服务器返回 HTTP {statusCode}。", response.StatusCode);
-            }
+                var mediaType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
+                if (mediaType is not ("image/jpeg" or "image/png" or "image/webp"))
+                {
+                    _logger.Warn($"封面下载失败：Content-Type 为 {mediaType ?? "(空)"}。");
+                    throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG/WebP 图片。");
+                }
 
-            var mediaType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
-            if (mediaType is not ("image/jpeg" or "image/png" or "image/webp"))
-            {
-                _logger.Warn($"封面下载失败：Content-Type 为 {mediaType ?? "(空)"}。");
-                throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG/WebP 图片。");
-            }
+                var mime = mediaType;
+                var bytes = await ReadCoverBytesAsync(response, timeoutCts.Token, cancellationToken).ConfigureAwait(false);
+                if (!MatchesImageSignature(bytes, mime))
+                {
+                    _logger.Warn($"封面下载失败：文件头与 Content-Type（{mime}）不匹配。");
+                    throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG/WebP 图片。");
+                }
 
-            var mime = mediaType;
-            var bytes = await ReadCoverBytesAsync(response, cancellationToken).ConfigureAwait(false);
-            if (!MatchesImageSignature(bytes, mime))
-            {
-                _logger.Warn($"封面下载失败：文件头与 Content-Type（{mime}）不匹配。");
-                throw new WebTagSourceException("封面响应不是有效的 JPEG/PNG/WebP 图片。");
+                _logger.Info($"封面下载成功：{mime}，{bytes.Length} 字节。");
+                return new WebTagCover(bytes, mime);
             }
-
-            _logger.Info($"封面下载成功：{mime}，{bytes.Length} 字节。");
-            return new WebTagCover(bytes, mime);
         }
     }
 
@@ -246,7 +263,8 @@ public sealed class WebTagService : IWebTagService
 
     private async Task<byte[]> ReadCoverBytesAsync(
         HttpResponseMessage response,
-        CancellationToken cancellationToken)
+        CancellationToken requestToken,
+        CancellationToken callerToken)
     {
         var declaredLength = response.Content.Headers.ContentLength;
         if (declaredLength > MaxCoverBytes)
@@ -255,25 +273,42 @@ public sealed class WebTagService : IWebTagService
             throw new WebTagSourceException("封面响应超过 15 MB 限制，已中止。");
         }
 
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var memory = new MemoryStream(
-            declaredLength is > 0 and <= MaxCoverBytes ? (int)declaredLength.Value : 64 * 1024);
-        var buffer = new byte[64 * 1024];
-        long total = 0;
-        int read;
-        while ((read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
+        try
         {
-            total += read;
-            if (total > MaxCoverBytes)
+            await using var stream = await response.Content.ReadAsStreamAsync(requestToken).ConfigureAwait(false);
+            using var memory = new MemoryStream(
+                declaredLength is > 0 and <= MaxCoverBytes ? (int)declaredLength.Value : 64 * 1024);
+            var buffer = new byte[64 * 1024];
+            long total = 0;
+            int read;
+            while ((read = await stream.ReadAsync(buffer.AsMemory(), requestToken).ConfigureAwait(false)) > 0)
             {
-                _logger.Warn("封面响应超过 15 MB 限制。");
-                throw new WebTagSourceException("封面响应超过 15 MB 限制，已中止。");
+                total += read;
+                if (total > MaxCoverBytes)
+                {
+                    _logger.Warn("封面响应超过 15 MB 限制。");
+                    throw new WebTagSourceException("封面响应超过 15 MB 限制，已中止。");
+                }
+
+                memory.Write(buffer, 0, read);
             }
 
-            memory.Write(buffer, 0, read);
+            return memory.ToArray();
         }
-
-        return memory.ToArray();
+        catch (WebTagSourceException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+        {
+            _logger.Warn("封面下载超时。");
+            throw new WebTagSourceException("封面下载超时，请稍后再试。");
+        }
+        catch (Exception exception) when (exception is IOException or HttpRequestException)
+        {
+            _logger.Warn($"封面下载失败：{exception.Message}");
+            throw new WebTagSourceException("封面下载失败，请检查网络连接或代理设置。", exception);
+        }
     }
 
     private static bool MatchesImageSignature(ReadOnlySpan<byte> bytes, string mime) => mime switch

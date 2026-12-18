@@ -321,9 +321,10 @@
                                           ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
                                           ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" />
                         <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" Focusable="False"
+                               HorizontalOffset="-8" VerticalOffset="-1"
                                IsOpen="{TemplateBinding IsDropDownOpen}" PopupAnimation="Fade">
                             <Grid MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}"
-                                  Margin="0,3,0,0">
+                                  Margin="8,4,14,16">
                                 <Border IsHitTestVisible="False"
                                         Background="{DynamicResource PopupBackgroundBrush}"
                                         CornerRadius="5"
@@ -640,7 +641,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ContextMenu">
-                    <Grid MinWidth="180">
+                    <Grid MinWidth="180" Margin="8,4,14,16">
                         <Border IsHitTestVisible="False"
                                 Background="{DynamicResource PopupBackgroundBrush}"
                                 CornerRadius="6"
@@ -687,9 +688,9 @@
                         <!-- Submenus (e.g. the track context menu's "转换" preset list) need their own
                              popup; without PART_Popup a MenuItem with children can never open. -->
                         <Popup x:Name="PART_Popup" AllowsTransparency="True" Placement="Right"
-                               HorizontalOffset="2" IsOpen="{TemplateBinding IsSubmenuOpen}" Focusable="False"
+                               HorizontalOffset="-6" VerticalOffset="-4" IsOpen="{TemplateBinding IsSubmenuOpen}" Focusable="False"
                                PopupAnimation="Fade">
-                            <Grid MinWidth="200">
+                            <Grid MinWidth="200" Margin="8,4,14,16">
                                 <Border IsHitTestVisible="False"
                                         Background="{DynamicResource PopupBackgroundBrush}"
                                         CornerRadius="6"
@@ -743,9 +744,10 @@
                                               VerticalAlignment="Center" />
                         </Border>
                         <Popup x:Name="PART_Popup" AllowsTransparency="True" Placement="Bottom"
+                               HorizontalOffset="-8" VerticalOffset="-2"
                                IsOpen="{TemplateBinding IsSubmenuOpen}" Focusable="False"
                                PopupAnimation="Fade">
-                            <Grid MinWidth="200" Margin="0,2,0,0">
+                            <Grid MinWidth="200" Margin="8,4,14,16">
                                 <Border IsHitTestVisible="False"
                                         Background="{DynamicResource PopupBackgroundBrush}"
                                         CornerRadius="6"
@@ -894,12 +896,38 @@
              single-line rows airy as well. -->
         <Setter Property="MinHeight" Value="40" />
         <Setter Property="SnapsToDevicePixels" Value="True" />
-        <Setter Property="ToolTip" Value="{Binding RowToolTip}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="DataGridRow">
                     <!-- Bottom border lives on the row (not on cells) so the 1px separator
                          spans the full row width even past the last column. -->
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{DynamicResource RowSeparatorBrush}" BorderThickness="0,0,0,1"
+                            SnapsToDevicePixels="True">
+                        <DataGridCellsPresenter x:Name="PART_CellsPresenter"
+                                                ItemsPanel="{TemplateBinding ItemsPanel}"
+                                                SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{DynamicResource RowHoverBrush}" />
+            </Trigger>
+            <Trigger Property="IsSelected" Value="True">
+                <Setter Property="Background" Value="{DynamicResource RowSelectedBrush}" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- 主窗口曲目列表专用行样式：承载 TrackRowViewModel 的 RowToolTip / IsPlaying / IsMissing，
+         避免所有子窗口 DataGrid 触发不必要的绑定错误。 -->
+    <Style x:Key="TrackGridRowStyle" TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+        <Setter Property="ToolTip" Value="{Binding RowToolTip}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="DataGridRow">
                     <Grid>
                         <Border Background="{TemplateBinding Background}"
                                 BorderBrush="{DynamicResource RowSeparatorBrush}" BorderThickness="0,0,0,1"
@@ -921,12 +949,6 @@
             </Setter.Value>
         </Setter>
         <Style.Triggers>
-            <Trigger Property="IsMouseOver" Value="True">
-                <Setter Property="Background" Value="{DynamicResource RowHoverBrush}" />
-            </Trigger>
-            <Trigger Property="IsSelected" Value="True">
-                <Setter Property="Background" Value="{DynamicResource RowSelectedBrush}" />
-            </Trigger>
             <DataTrigger Binding="{Binding IsPlaying}" Value="True">
                 <Setter Property="Background" Value="{DynamicResource PlayingRowBrush}" />
             </DataTrigger>

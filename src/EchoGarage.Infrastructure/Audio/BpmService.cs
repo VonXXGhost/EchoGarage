@@ -16,6 +16,7 @@ public sealed class BpmService : IBpmService
     private readonly IAppLogger _logger;
     private readonly IMediaResolver? _mediaResolver;
     private readonly SemaphoreSlim _analysisGate = new(1, 1);
+    private int _disposed;
 
     public BpmService(
         IBpmAnalyzer analyzer,
@@ -96,15 +97,24 @@ public sealed class BpmService : IBpmService
             throw new NotSupportedException("CUE 单文件专辑的分轨暂不支持 BPM 测量。");
         }
 
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         await _analysisGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         BpmAnalysisResult result;
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             result = await _analyzer.AnalyzeAsync(normalized, progress, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            _analysisGate.Release();
+            try
+            {
+                _analysisGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 服务在分析进行期间已被释放。
+            }
         }
 
         var (fileSize, modifiedAtUtc) = ReadFileStamp(normalized, 0, null);
@@ -207,8 +217,17 @@ public sealed class BpmService : IBpmService
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         _analyzer.Dispose();
-        _analysisGate.Dispose();
+        // 仅在信号量空闲时立即释放，避免在 MeasureAsync 持锁期间销毁 SemaphoreSlim 引发 ObjectDisposedException。
+        if (_analysisGate.Wait(0))
+        {
+            _analysisGate.Dispose();
+        }
     }
 
     private async Task WriteBpmTagOnlyAsync(string path, double? bpm, CancellationToken cancellationToken)

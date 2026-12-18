@@ -984,7 +984,7 @@ public static class TempoSegmentAnalyzer
 
             if (runEnd > index)
             {
-                var totalRatio = segments[runEnd].Bpm > 1e-6
+                var totalRatio = segments[index].Bpm > 1e-6
                     ? segments[runEnd].Bpm / segments[index].Bpm - 1.0
                     : 0.0;
                 if (Math.Abs(totalRatio) >= GlideMinTotalRatio)

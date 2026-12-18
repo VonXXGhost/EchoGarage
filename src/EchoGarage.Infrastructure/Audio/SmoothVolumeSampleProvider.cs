@@ -44,10 +44,11 @@ public sealed class SmoothVolumeSampleProvider : ISampleProvider
     /// <summary>请求下次读取从 0 增益微淡入到当前目标音量（用于 Play / Seek 恢复）。</summary>
     public void TriggerFadeIn()
     {
-        Volatile.Write(ref _fadeInRequested, 1);
+        // 先清零淡出标记并复位淡出完成事件，再置位淡入请求，避免音频线程在两步之间误将淡入当作淡出完成。
         Volatile.Write(ref _fadingOut, 0);
         Volatile.Write(ref _fadeOutCompleted, 0);
         _fadeOutEvent.Reset();
+        Volatile.Write(ref _fadeInRequested, 1);
     }
 
     /// <summary>开始向 0 增益微淡出（用于 Pause / Seek 暂停前消噪）。</summary>

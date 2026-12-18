@@ -89,6 +89,12 @@ public sealed class SqliteDatabase
         if (version < 7)
         {
             await MigrateToVersion7Async(connection, cancellationToken);
+            version = 7;
+        }
+
+        if (version < 8)
+        {
+            await MigrateToVersion8Async(connection, cancellationToken);
         }
     }
 
@@ -283,6 +289,37 @@ public sealed class SqliteDatabase
 
         await transaction.CommitAsync(cancellationToken);
         _logger.Info("SQLite schema migrated to version 7 (IX_playlist_items_TrackPath).");
+    }
+
+    private async Task MigrateToVersion8Async(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        // ADR-004：为 tracks(IsInLibrary, IsMissing, FolderId) 建立复合索引，加速按文件夹加载曲目与分组计数。
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var columns = await connection.QueryAsync<string>(new CommandDefinition(
+            "SELECT name FROM pragma_table_info('tracks');",
+            transaction: transaction,
+            cancellationToken: cancellationToken));
+        var columnSet = new HashSet<string>(columns, StringComparer.OrdinalIgnoreCase);
+        var hasIndexColumns = columnSet.Contains("IsInLibrary")
+                              && columnSet.Contains("IsMissing")
+                              && columnSet.Contains("FolderId");
+        if (hasIndexColumns)
+        {
+            await connection.ExecuteAsync(new CommandDefinition("""
+                CREATE INDEX IF NOT EXISTS IX_tracks_Library_Folder ON tracks(IsInLibrary, IsMissing, FolderId);
+                PRAGMA user_version = 8;
+                """, transaction: transaction, cancellationToken: cancellationToken));
+        }
+        else
+        {
+            await connection.ExecuteAsync(new CommandDefinition(
+                "PRAGMA user_version = 8;",
+                transaction: transaction,
+                cancellationToken: cancellationToken));
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        _logger.Info("SQLite schema migrated to version 8 (IX_tracks_Library_Folder).");
     }
 
     public async Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken = default)

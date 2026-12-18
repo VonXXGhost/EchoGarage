@@ -50,8 +50,12 @@ public static class MelSpectrogramMath
     /// <summary>
     /// 提取整段 22,050 Hz 单声道音频的 Log-Mel 频谱图，返回行优先展平数组 <c>[frame * 128 + mel]</c>。
     /// </summary>
-    public static (float[] Data, int FrameCount) Compute(ReadOnlySpan<float> mono22kSamples)
+    public static (float[] Data, int FrameCount) Compute(
+        ReadOnlySpan<float> mono22kSamples,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         var n = mono22kSamples.Length;
         if (n == 0)
         {
@@ -63,15 +67,33 @@ public static class MelSpectrogramMath
         var re = new double[FftSize];
         var im = new double[FftSize];
         var mag = new double[NumFreqBins];
+        var window = PeriodicHannWindow;
 
         for (var frame = 0; frame < frameCount; frame++)
         {
-            var centerStart = frame * HopLength - HalfFft;
-            for (var i = 0; i < FftSize; i++)
+            if ((frame & 63) == 0)
             {
-                var sampleIndex = ReflectIndex(centerStart + i, n);
-                re[i] = mono22kSamples[sampleIndex] * PeriodicHannWindow[i];
-                im[i] = 0.0;
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var centerStart = frame * HopLength - HalfFft;
+            if (centerStart >= 0 && centerStart + FftSize <= n)
+            {
+                var slice = mono22kSamples.Slice(centerStart, FftSize);
+                for (var i = 0; i < FftSize; i++)
+                {
+                    re[i] = slice[i] * window[i];
+                    im[i] = 0.0;
+                }
+            }
+            else
+            {
+                for (var i = 0; i < FftSize; i++)
+                {
+                    var sampleIndex = ReflectIndex(centerStart + i, n);
+                    re[i] = mono22kSamples[sampleIndex] * window[i];
+                    im[i] = 0.0;
+                }
             }
 
             FftInPlace(re, im);

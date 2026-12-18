@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using EchoGarage.Core.Abstractions;
 using NAudio.Wave;
@@ -36,12 +37,14 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
     private readonly AutoResetEvent _decodeWakeEvent = new(false);
     private readonly ManualResetEventSlim _initialReadyEvent = new(false);
+    private readonly ManualResetEventSlim _renderStoppedEvent = new(false);
     private readonly Thread _decodeThread;
 
     private int _readPos;
     private int _writePos;
     private int _count;
     private bool _sourceEof;
+    private Exception? _decodeException;
     private int _mode = ModePlaying;
 
     private int _seekGeneration;
@@ -56,6 +59,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     private int _mmcssInitialized;
     private IntPtr _mmcssHandle;
     private int _mmcssThreadId;
+    private volatile bool _threadStarted;
+    private volatile bool _renderStopRequested;
     private volatile bool _decodeThreadExited;
     private volatile bool _disposed;
     private int _waitHandlesDisposed;
@@ -71,7 +76,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         IAppLogger? logger = null,
         int bufferMilliseconds = 500,
         int prebufferMilliseconds = 60,
-        bool enableMmcss = false)
+        bool enableMmcss = false,
+        bool startImmediately = true)
     {
         _sourceFactory = sourceFactory ?? throw new ArgumentNullException(nameof(sourceFactory));
         _seekSource = seekSource ?? throw new ArgumentNullException(nameof(seekSource));
@@ -104,7 +110,55 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             Name = "EchoGarage.AudioDecode",
             Priority = ThreadPriority.AboveNormal
         };
-        _decodeThread.Start();
+
+        if (startImmediately)
+        {
+            Start();
+        }
+    }
+
+    /// <summary>启动后台预解码线程（配合 <c>startImmediately: false</c> 在 WASAPI Init 成功后延迟启动）。</summary>
+    public void Start()
+    {
+        lock (_bufferGate)
+        {
+            if (_disposed || _threadStarted)
+            {
+                return;
+            }
+
+            _threadStarted = true;
+            _decodeThread.Start();
+        }
+    }
+
+    /// <summary>
+    /// 通知 WASAPI 渲染线程在下一次 <see cref="Read"/> 回调中主动注销 MMCSS 并返回 0，
+    /// 使 <c>WasapiOut.PlayThread</c> 自然退出而不泄漏 MMCSS 槽位。
+    /// </summary>
+    public void RequestRenderStop()
+    {
+        _renderStopRequested = true;
+    }
+
+    /// <summary>
+    /// 等待渲染线程完成 MMCSS 注销；若未注册 MMCSS 或已完成则立即返回 true。
+    /// </summary>
+    public bool WaitForRenderStop(int timeoutMilliseconds)
+    {
+        if (!_enableMmcss || Volatile.Read(ref _mmcssHandle) == IntPtr.Zero)
+        {
+            return true;
+        }
+
+        try
+        {
+            return _renderStoppedEvent.Wait(Math.Max(0, timeoutMilliseconds));
+        }
+        catch (ObjectDisposedException)
+        {
+            return true;
+        }
     }
 
     public WaveFormat WaveFormat { get; }
@@ -125,17 +179,26 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     /// <summary>累计发生的欠载次数（仅测试或诊断观测）。</summary>
     public long UnderrunCount => Interlocked.Read(ref _underrunCount);
 
-    /// <summary>后台解码线程是否已安全退出。</summary>
-    public bool IsDecodeThreadStopped => _decodeThreadExited || !_decodeThread.IsAlive;
+    /// <summary>后台解码线程是否已安全退出（含从未启动的情形）。</summary>
+    public bool IsDecodeThreadStopped => _decodeThreadExited || !_threadStarted || !_decodeThread.IsAlive;
 
     /// <summary>等待开播前的首批预缓冲解码就绪，避免刚启动就遇到首帧欠载。</summary>
-    public bool WaitForInitialPrebuffer(int timeoutMilliseconds = 200) =>
-        _initialReadyEvent.Wait(Math.Max(0, timeoutMilliseconds));
+    public bool WaitForInitialPrebuffer(int timeoutMilliseconds = 200)
+    {
+        try
+        {
+            return _initialReadyEvent.Wait(Math.Max(0, timeoutMilliseconds));
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>等待后台解码线程退出（用于异常卡死后的延迟清理）。</summary>
     public bool WaitForDecodeThreadExit(TimeSpan timeout)
     {
-        if (IsDecodeThreadStopped)
+        if (!_threadStarted || IsDecodeThreadStopped)
         {
             return true;
         }
@@ -175,6 +238,22 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                 return;
             }
 
+            if (_decodeException is not null || (_threadStarted && _decodeThreadExited))
+            {
+                // 后台解码线程已因致命异常退出，不可再停留在 ModeSeeking 无限输出静音。
+                _decodeException ??= new IOException("音频解码线程已意外退出。");
+                _sourceEof = true;
+                _readPos = 0;
+                _writePos = 0;
+                _count = 0;
+                _anchorTime = clamped;
+                _playedFrames = 0;
+                _seekRequestedTimestamp = 0;
+                _resumeAfterSeek = resumeAfterSeek;
+                _mode = resumeAfterSeek ? ModePlaying : ModePaused;
+                return;
+            }
+
             _mode = ModeSeeking;
             _seekGeneration++;
             _pendingSeekTarget = clamped;
@@ -188,11 +267,18 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             _playedFrames = 0;
         }
 
-        _decodeWakeEvent.Set();
+        TryWakeDecoder();
     }
 
     public int Read(float[] buffer, int offset, int count)
     {
+        if (_disposed || _renderStopRequested)
+        {
+            RevertMmcssIfOnRenderThread();
+            TrySetEvent(_renderStoppedEvent);
+            return 0;
+        }
+
         EnsureRenderThreadPriority();
 
         var requested = count - (count % _channels);
@@ -203,81 +289,119 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
         int toCopy;
         bool eofAfterCopy;
+        bool hasDecodeException;
         bool shouldWake;
+        Exception? fatalException = null;
         TimeSpan? stalledSeekTarget = null;
         double stalledSeekSeconds = 0;
         int stalledSeekGen = 0;
         lock (_bufferGate)
         {
-            if (_disposed)
+            if (_disposed || _renderStopRequested)
             {
                 RevertMmcssIfOnRenderThread();
+                TrySetEvent(_renderStoppedEvent);
                 return 0;
             }
 
             if (_mode != ModePlaying)
             {
-                if (_mode == ModeSeeking &&
-                    _seekRequestedTimestamp > 0 &&
-                    _seekStallLoggedGeneration != _seekGeneration)
+                if (_mode == ModeSeeking && (_decodeException is not null || (_threadStarted && _decodeThreadExited)))
                 {
-                    var elapsedSeconds = Stopwatch.GetElapsedTime(_seekRequestedTimestamp).TotalSeconds;
-                    if (elapsedSeconds >= SeekStallWarningSeconds)
+                    fatalException = _decodeException ?? new IOException("音频解码线程已意外退出。");
+                }
+                else
+                {
+                    if (_mode == ModeSeeking &&
+                        _seekRequestedTimestamp > 0 &&
+                        _seekStallLoggedGeneration != _seekGeneration)
                     {
-                        _seekStallLoggedGeneration = _seekGeneration;
-                        stalledSeekTarget = _pendingSeekTarget;
-                        stalledSeekSeconds = elapsedSeconds;
-                        stalledSeekGen = _seekGeneration;
+                        var elapsedSeconds = Stopwatch.GetElapsedTime(_seekRequestedTimestamp).TotalSeconds;
+                        if (elapsedSeconds >= SeekStallWarningSeconds)
+                        {
+                            _seekStallLoggedGeneration = _seekGeneration;
+                            stalledSeekTarget = _pendingSeekTarget;
+                            stalledSeekSeconds = elapsedSeconds;
+                            stalledSeekGen = _seekGeneration;
+                        }
                     }
-                }
 
-                ClearSamples(buffer, offset, count);
-                if (stalledSeekTarget is not null && _logger is not null)
-                {
-                    var targetText = stalledSeekTarget.Value;
-                    var seconds = stalledSeekSeconds;
-                    var gen = stalledSeekGen;
-                    ThreadPool.UnsafeQueueUserWorkItem(_ =>
-                        _logger.Warn(
-                            $"Audio seek stalled for {seconds:F1}s (target={targetText:mm\\:ss\\.fff}, gen={gen}); " +
-                            "decode thread has not returned from decoder Read()."),
-                        state: null);
-                }
+                    ClearSamples(buffer, offset, count);
+                    if (stalledSeekTarget is not null && _logger is not null)
+                    {
+                        var targetText = stalledSeekTarget.Value;
+                        var seconds = stalledSeekSeconds;
+                        var gen = stalledSeekGen;
+                        ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                            _logger.Warn(
+                                $"Audio seek stalled for {seconds:F1}s (target={targetText:mm\\:ss\\.fff}, gen={gen}); " +
+                                "decode thread has not returned from decoder Read()."),
+                            state: null);
+                    }
 
-                return count;
+                    return count;
+                }
             }
 
-            if (_count == 0)
+            if (fatalException is not null)
             {
-                if (_sourceEof)
+                toCopy = 0;
+                eofAfterCopy = false;
+                hasDecodeException = true;
+                shouldWake = false;
+            }
+            else if (_count == 0)
+            {
+                if (_decodeException is not null)
+                {
+                    fatalException = _decodeException;
+                    toCopy = 0;
+                    eofAfterCopy = false;
+                    hasDecodeException = true;
+                    shouldWake = false;
+                }
+                else if (_sourceEof)
                 {
                     RevertMmcssIfOnRenderThread();
+                    TrySetEvent(_renderStoppedEvent);
                     return 0;
                 }
-
-                // 临时欠载：补静音维持 WASAPI 硬件时钟不断流，不返回 0 以防误判曲目结束。
-                var underruns = Interlocked.Increment(ref _underrunCount);
-                if (underruns == 1 || underruns % 50 == 0)
+                else
                 {
-                    _logger?.Debug($"Audio ring buffer underrun #{underruns}; outputting silence while decode catches up.");
+                    // 临时欠载：补静音维持 WASAPI 硬件时钟不断流，不返回 0 以防误判曲目结束。
+                    var underruns = Interlocked.Increment(ref _underrunCount);
+                    if (underruns == 1 || underruns % 50 == 0)
+                    {
+                        _logger?.Debug($"Audio ring buffer underrun #{underruns}; outputting silence while decode catches up.");
+                    }
+
+                    TryWakeDecoder();
+                    ClearSamples(buffer, offset, count);
+                    return count;
                 }
-
-                _decodeWakeEvent.Set();
-                ClearSamples(buffer, offset, count);
-                return count;
             }
+            else
+            {
+                toCopy = Math.Min(requested, _count);
+                toCopy -= toCopy % _channels;
+                ReadFromRingLocked(buffer, offset, toCopy);
+                _playedFrames += toCopy / _channels;
+                hasDecodeException = _decodeException is not null;
+                eofAfterCopy = _sourceEof && _count == 0;
+                shouldWake = !hasDecodeException && (_ring.Length - _count) >= _chunkSamples;
+            }
+        }
 
-            toCopy = Math.Min(requested, _count);
-            toCopy -= toCopy % _channels;
-            ReadFromRingLocked(buffer, offset, toCopy);
-            _playedFrames += toCopy / _channels;
-            eofAfterCopy = _sourceEof && _count == 0;
-            shouldWake = (_ring.Length - _count) >= _chunkSamples;
+        if (fatalException is not null)
+        {
+            RevertMmcssIfOnRenderThread();
+            TrySetEvent(_renderStoppedEvent);
+            ExceptionDispatchInfo.Capture(fatalException).Throw();
         }
 
         if (shouldWake)
         {
-            _decodeWakeEvent.Set();
+            TryWakeDecoder();
         }
 
         if (toCopy > 0)
@@ -289,12 +413,17 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         {
             if (eofAfterCopy)
             {
-                RevertMmcssIfOnRenderThread();
+                if (!hasDecodeException)
+                {
+                    RevertMmcssIfOnRenderThread();
+                    TrySetEvent(_renderStoppedEvent);
+                }
+
                 return toCopy;
             }
 
             ClearSamples(buffer, offset + toCopy, requested - toCopy);
-            _decodeWakeEvent.Set();
+            TryWakeDecoder();
             return requested;
         }
 
@@ -310,36 +439,34 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
     /// </summary>
     public bool DisposeAndWait(TimeSpan joinTimeout)
     {
-        if (!_disposed)
+        bool wasStarted;
+        lock (_bufferGate)
         {
             _disposed = true;
-            try
-            {
-                _initialReadyEvent.Set();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Ignore if already disposed.
-            }
+            _renderStopRequested = true;
+            wasStarted = _threadStarted;
+        }
 
-            try
-            {
-                _decodeWakeEvent.Set();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Ignore if already disposed.
-            }
+        TrySetEvent(_initialReadyEvent);
+        TrySetEvent(_renderStoppedEvent);
+        try
+        {
+            _decodeWakeEvent.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore if already disposed.
         }
 
         var timeout = joinTimeout < TimeSpan.Zero ? TimeSpan.Zero : joinTimeout;
-        var exited = WaitForDecodeThreadExit(timeout);
+        var exited = !wasStarted || WaitForDecodeThreadExit(timeout);
         if (exited)
         {
             if (Interlocked.Exchange(ref _waitHandlesDisposed, 1) == 0)
             {
                 _decodeWakeEvent.Dispose();
                 _initialReadyEvent.Dispose();
+                _renderStoppedEvent.Dispose();
             }
         }
         else
@@ -455,7 +582,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
                     if (!_disposed)
                     {
-                        _initialReadyEvent.Set();
+                        TrySetEvent(_initialReadyEvent);
                     }
 
                     continue;
@@ -508,14 +635,14 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                     if (decoded <= 0)
                     {
                         _sourceEof = true;
-                        _initialReadyEvent.Set();
+                        TrySetEvent(_initialReadyEvent);
                     }
                     else
                     {
                         WriteToRingLocked(_decodeChunk, 0, decoded);
                         if (_count >= _prebufferSamples)
                         {
-                            _initialReadyEvent.Set();
+                            TrySetEvent(_initialReadyEvent);
                         }
                     }
                 }
@@ -526,6 +653,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             _logger?.Error("Audio decode thread failed", ex);
             lock (_bufferGate)
             {
+                _decodeException ??= ex;
                 _sourceEof = true;
                 _seekRequestedTimestamp = 0;
                 if (_mode == ModeSeeking)
@@ -544,14 +672,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
             if (!_disposed)
             {
-                try
-                {
-                    _initialReadyEvent.Set();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Ignore if already disposed.
-                }
+                TrySetEvent(_initialReadyEvent);
             }
         }
         finally
@@ -624,6 +745,35 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         }
     }
 
+    private void TryWakeDecoder()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            _decodeWakeEvent.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore if already disposed concurrently.
+        }
+    }
+
+    private static void TrySetEvent(ManualResetEventSlim manualEvent)
+    {
+        try
+        {
+            manualEvent.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore if already disposed concurrently.
+        }
+    }
+
     private void EnsureRenderThreadPriority()
     {
         if (!_enableMmcss || Interlocked.Exchange(ref _mmcssInitialized, 1) != 0)
@@ -637,8 +787,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             var handle = AvSetMmThreadCharacteristicsW("Pro Audio", ref taskIndex);
             if (handle != IntPtr.Zero)
             {
-                _mmcssHandle = handle;
-                _mmcssThreadId = Environment.CurrentManagedThreadId;
+                Volatile.Write(ref _mmcssThreadId, Environment.CurrentManagedThreadId);
+                Volatile.Write(ref _mmcssHandle, handle);
                 _logger?.Debug($"Registered WASAPI render thread with MMCSS 'Pro Audio' (taskIndex={taskIndex}).");
                 return;
             }
@@ -661,13 +811,14 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
     private void RevertMmcssIfOnRenderThread()
     {
-        var handle = _mmcssHandle;
-        if (handle == IntPtr.Zero || Environment.CurrentManagedThreadId != _mmcssThreadId)
+        var handle = Volatile.Read(ref _mmcssHandle);
+        if (handle == IntPtr.Zero || Environment.CurrentManagedThreadId != Volatile.Read(ref _mmcssThreadId))
         {
             return;
         }
 
-        _mmcssHandle = IntPtr.Zero;
+        Volatile.Write(ref _mmcssHandle, IntPtr.Zero);
+        Volatile.Write(ref _mmcssInitialized, 0);
         try
         {
             AvRevertMmThreadCharacteristics(handle);

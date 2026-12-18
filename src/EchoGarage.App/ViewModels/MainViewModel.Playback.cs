@@ -17,6 +17,9 @@ public sealed partial class MainViewModel
     private bool _isSeeking;
     private int _consecutiveFailures;
     private List<TrackRowViewModel>? _shuffleOrder;
+    private TrackRowViewModel? _preQueueAnchorRow;
+    private string? _preQueueAnchorPath;
+    private int _preQueueAnchorIndex = -1;
     private readonly PlayQueue _playQueue = new();
     private readonly Dictionary<string, (string Title, string? Artist)> _queuedDisplayInfo =
         new(StringComparer.OrdinalIgnoreCase);
@@ -81,6 +84,11 @@ public sealed partial class MainViewModel
     {
         // A new mode means the previous shuffled round is meaningless. The next "next" rebuilds it.
         _shuffleOrder = null;
+        if (_suppressSettingsWriteBack)
+        {
+            return;
+        }
+
         Settings.PlaybackMode = value;
         QueueSettingsSave();
         SetStatus(value switch
@@ -136,18 +144,25 @@ public sealed partial class MainViewModel
     // Playback
     // =====================================================================
 
-    [RelayCommand]
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task PlayPauseAsync()
     {
         try
         {
-            if (_host.Player.State == AudioPlaybackState.Playing)
+            var state = _host.Player.State;
+            if (state == AudioPlaybackState.Loading)
+            {
+                // Still decoding / opening output for the active request; do not restart from 0:00.
+                return;
+            }
+
+            if (state == AudioPlaybackState.Playing)
             {
                 _host.Player.Pause();
                 return;
             }
 
-            if (_host.Player.State == AudioPlaybackState.Paused)
+            if (state == AudioPlaybackState.Paused)
             {
                 _host.Player.Play();
                 return;
@@ -156,14 +171,14 @@ public sealed partial class MainViewModel
             // Stopped (either by the user or by reaching the end): restart the current track.
             if (CurrentRow is not null && CurrentRow.IsPlayable)
             {
-                await PlayRowAsync(CurrentRow);
+                await PlayRowCoreAsync(CurrentRow);
                 return;
             }
 
             var target = SelectedRow ?? GetPlaybackOrder().FirstOrDefault();
             if (target is not null)
             {
-                await PlayRowAsync(target);
+                await PlayRowCoreAsync(target);
             }
         }
         catch (Exception ex)
@@ -173,10 +188,12 @@ public sealed partial class MainViewModel
         }
     }
 
-    [RelayCommand]
-    private async Task PlayRowAsync(TrackRowViewModel? row)
+    [RelayCommand(AllowConcurrentExecutions = true)]
+    private Task PlayRowAsync(TrackRowViewModel? row) => PlayRowCoreAsync(row, preserveQueueAnchor: false);
+
+    private async Task PlayRowCoreAsync(TrackRowViewModel? row, bool preserveQueueAnchor = false)
     {
-        if (row is null)
+        if (row is null || _isDisposed)
         {
             return;
         }
@@ -187,25 +204,17 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var generation = Interlocked.Increment(ref _playGeneration);
-        var previousCts = _playCts;
-        var playCts = new CancellationTokenSource();
-        _playCts = playCts;
-        if (previousCts is not null)
+        if (!preserveQueueAnchor)
         {
-            try
-            {
-                previousCts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Ignore.
-            }
-            finally
-            {
-                previousCts.Dispose();
-            }
+            ClearPreQueueAnchor();
         }
+
+        var generation = Interlocked.Increment(ref _playGeneration);
+        var playCts = new CancellationTokenSource();
+        var previousCts = Interlocked.Exchange(ref _playCts, playCts);
+        // Never dispose previousCts here: the superseded LoadAsync owns and disposes its own CTS
+        // in finally once it observes cancellation.
+        SafeCancel(previousCts);
 
         if (CurrentRow is not null && !ReferenceEquals(CurrentRow, row))
         {
@@ -225,7 +234,7 @@ public sealed partial class MainViewModel
         CancelWaveformLoad();
         // 波形模式下从切歌那一刻就显示占位动画，覆盖解码 + 分析开始前的空窗，
         // 而不是等 StartWaveformLoad 才亮起来（两者之间通常还有数百毫秒）。
-        if (IsWaveformMode && _host.Media.Exists(row.Track.Path))
+        if (IsWaveformMode && !row.IsMissing)
         {
             IsWaveformLoading = true;
         }
@@ -288,6 +297,11 @@ public sealed partial class MainViewModel
             {
                 await PlayNextAsync();
             }
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _playCts, null, playCts);
+            playCts.Dispose();
         }
     }
 
@@ -404,7 +418,199 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(QueueToolTip));
     }
 
-    [RelayCommand]
+    private void ClearPreQueueAnchor()
+    {
+        _preQueueAnchorRow = null;
+        _preQueueAnchorPath = null;
+        _preQueueAnchorIndex = -1;
+    }
+
+    private void RememberPreQueueAnchorIfNeeded()
+    {
+        if (_preQueueAnchorPath is not null || CurrentRow is null)
+        {
+            return;
+        }
+
+        var order = GetPlaybackOrder();
+        var index = FindRowIndex(order, CurrentRow);
+        if (index >= 0)
+        {
+            _preQueueAnchorRow = order[index];
+            _preQueueAnchorPath = order[index].Track.Path;
+            _preQueueAnchorIndex = index;
+        }
+    }
+
+    private void RemovePathsFromQueue(IEnumerable<string> removedPaths)
+    {
+        var normalizedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in removedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            normalizedSet.Add(PathUtil.TryNormalize(raw, out var normalized) ? normalized : raw.Trim());
+        }
+
+        if (normalizedSet.Count == 0)
+        {
+            return;
+        }
+
+        var changed = false;
+        for (var i = _playQueue.Count - 1; i >= 0; i--)
+        {
+            if (normalizedSet.Contains(_playQueue.Items[i]))
+            {
+                _playQueue.RemoveAt(i);
+                changed = true;
+            }
+        }
+
+        foreach (var key in normalizedSet)
+        {
+            if (_queuedDisplayInfo.Remove(key))
+            {
+                changed = true;
+            }
+
+            if (_queuedTracksByPath.Remove(key))
+            {
+                changed = true;
+            }
+        }
+
+        if (_preQueueAnchorPath is not null && normalizedSet.Contains(_preQueueAnchorPath))
+        {
+            _preQueueAnchorRow = null;
+            _preQueueAnchorPath = null;
+        }
+
+        if (changed)
+        {
+            NotifyQueueChanged();
+        }
+    }
+
+    private void RemapMovedPathInQueue(string oldPath, string newPath)
+    {
+        if (string.IsNullOrWhiteSpace(oldPath) || string.IsNullOrWhiteSpace(newPath))
+        {
+            return;
+        }
+
+        var oldKey = PathUtil.TryNormalize(oldPath, out var normalizedOld) ? normalizedOld : oldPath.Trim();
+        var newKey = PathUtil.TryNormalize(newPath, out var normalizedNew) ? normalizedNew : newPath.Trim();
+        if (string.Equals(oldKey, newKey, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var items = _playQueue.Items.ToList();
+        var replaced = false;
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (string.Equals(items[i], oldKey, StringComparison.OrdinalIgnoreCase))
+            {
+                items[i] = newKey;
+                replaced = true;
+            }
+        }
+
+        if (replaced)
+        {
+            _playQueue.Clear();
+            _playQueue.EnqueueLast(items);
+        }
+
+        if (_queuedDisplayInfo.Remove(oldKey, out var displayInfo))
+        {
+            _queuedDisplayInfo[newKey] = displayInfo;
+            replaced = true;
+        }
+
+        if (_queuedTracksByPath.Remove(oldKey, out var cachedTrack))
+        {
+            var remapped = cachedTrack.Clone();
+            remapped.Path = newKey;
+            _queuedTracksByPath[newKey] = remapped;
+            replaced = true;
+        }
+
+        if (_preQueueAnchorPath is not null &&
+            string.Equals(_preQueueAnchorPath, oldKey, StringComparison.OrdinalIgnoreCase))
+        {
+            _preQueueAnchorPath = newKey;
+            _preQueueAnchorRow = null;
+        }
+
+        if (replaced)
+        {
+            NotifyQueueChanged();
+        }
+    }
+
+    private void UpdateQueuedTrackMetadata(Track updated)
+    {
+        if (string.IsNullOrWhiteSpace(updated.Path))
+        {
+            return;
+        }
+
+        var key = PathUtil.TryNormalize(updated.Path, out var normalized) ? normalized : updated.Path.Trim();
+        var isInQueue = _queuedTracksByPath.ContainsKey(key) ||
+                        _queuedDisplayInfo.ContainsKey(key) ||
+                        _playQueue.Items.Contains(key, StringComparer.OrdinalIgnoreCase);
+        if (!isInQueue)
+        {
+            return;
+        }
+
+        _queuedTracksByPath[key] = updated;
+        _queuedDisplayInfo[key] = (updated.DisplayTitle, updated.Artist);
+        NotifyQueueChanged();
+    }
+
+    private static int FindRowIndex(
+        IReadOnlyList<TrackRowViewModel> rows,
+        TrackRowViewModel? target,
+        string? fallbackPath = null)
+    {
+        if (target is not null)
+        {
+            for (var i = 0; i < rows.Count; i++)
+            {
+                if (ReferenceEquals(rows[i], target))
+                {
+                    return i;
+                }
+            }
+        }
+
+        var path = target?.Track.Path ?? fallbackPath;
+        if (!string.IsNullOrEmpty(path))
+        {
+            for (var i = 0; i < rows.Count; i++)
+            {
+                if (string.Equals(rows[i].Track.Path, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsSameRow(TrackRowViewModel left, TrackRowViewModel? right) =>
+        right is not null &&
+        (ReferenceEquals(left, right) ||
+         string.Equals(left.Track.Path, right.Track.Path, StringComparison.OrdinalIgnoreCase));
+
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task PlayNextAsync()
     {
         while (_playQueue.TryDequeueNext(out var queuedPath))
@@ -421,34 +627,55 @@ public sealed partial class MainViewModel
 
             var targetRow = Tracks.FirstOrDefault(r =>
                 string.Equals(r.Track.Path, queuedPath, StringComparison.OrdinalIgnoreCase));
+            var inCurrentTracks = targetRow is not null;
             if (targetRow is null)
             {
-                var track = cachedTrack ?? await _host.LibraryRepository.GetTrackByPathAsync(queuedPath);
-                if (track is null && _host.Media.Exists(queuedPath))
+                var resolvedTrack = await Task.Run(async () =>
                 {
-                    var physicalPath = _host.Media.ResolvePlayablePath(queuedPath);
-                    track = new Track
+                    var track = cachedTrack ?? await _host.LibraryRepository.GetTrackByPathAsync(queuedPath);
+                    if (track is null && _host.Media.Exists(queuedPath))
                     {
-                        Path = queuedPath,
-                        Title = MediaPath.DisplayFileName(queuedPath),
-                        ModifiedAtUtc = File.GetLastWriteTimeUtc(physicalPath),
-                        FileSize = new FileInfo(physicalPath).Length
-                    };
+                        var physicalPath = _host.Media.ResolvePlayablePath(queuedPath);
+                        track = new Track
+                        {
+                            Path = queuedPath,
+                            Title = MediaPath.DisplayFileName(queuedPath),
+                            ModifiedAtUtc = File.GetLastWriteTimeUtc(physicalPath),
+                            FileSize = new FileInfo(physicalPath).Length
+                        };
+                    }
+
+                    if (track is null || !_host.Media.Exists(track.Path))
+                    {
+                        return null;
+                    }
+
+                    return track;
+                });
+
+                if (_isDisposed)
+                {
+                    return;
                 }
 
-                if (track is null || !_host.Media.Exists(track.Path))
+                if (resolvedTrack is null)
                 {
                     continue;
                 }
 
-                targetRow = new TrackRowViewModel(track, 0);
+                targetRow = new TrackRowViewModel(resolvedTrack, 0);
             }
             else if (targetRow.IsMissing)
             {
                 continue;
             }
 
-            await PlayRowAsync(targetRow);
+            if (!inCurrentTracks)
+            {
+                RememberPreQueueAnchorIfNeeded();
+            }
+
+            await PlayRowCoreAsync(targetRow, preserveQueueAnchor: !inCurrentTracks);
             return;
         }
 
@@ -464,7 +691,19 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var index = CurrentRow is null ? -1 : order.IndexOf(CurrentRow);
+        var index = FindRowIndex(order, CurrentRow);
+        if (index < 0 && (_preQueueAnchorRow is not null || _preQueueAnchorPath is not null || _preQueueAnchorIndex >= 0))
+        {
+            index = FindRowIndex(order, _preQueueAnchorRow, _preQueueAnchorPath);
+            if (index < 0 && _preQueueAnchorIndex >= 0)
+            {
+                // The original anchor track was removed; resume from the item that slid into its slot.
+                index = Math.Min(_preQueueAnchorIndex, order.Count) - 1;
+            }
+
+            ClearPreQueueAnchor();
+        }
+
         if (index < 0 || index + 1 >= order.Count)
         {
             // End of the playable list: there is nothing to continue with, so return to the
@@ -473,13 +712,13 @@ public sealed partial class MainViewModel
             return;
         }
 
-        await PlayRowAsync(order[index + 1]);
+        await PlayRowCoreAsync(order[index + 1]);
     }
 
     /// <summary>
     /// Random playback: walks one shuffled round of the current list. When the round ends a
-    /// fresh round is shuffled (the track that just finished is left out of the first slot so
-    /// it is not repeated immediately), so shuffle keeps playing until the user stops it.
+    /// fresh round is shuffled across all N playable tracks (swapping slot 0 away from the track
+    /// that just finished so it is never repeated back-to-back while staying in the new round).
     /// </summary>
     private async Task PlayNextShuffleAsync()
     {
@@ -494,49 +733,82 @@ public sealed partial class MainViewModel
             _shuffleOrder = ShuffleOrder.BuildRound(playable, CurrentRow);
         }
 
-        var index = CurrentRow is null ? -1 : _shuffleOrder.IndexOf(CurrentRow);
+        var index = FindRowIndex(_shuffleOrder, CurrentRow);
+        if (index < 0 && (_preQueueAnchorRow is not null || _preQueueAnchorPath is not null))
+        {
+            index = FindRowIndex(_shuffleOrder, _preQueueAnchorRow, _preQueueAnchorPath);
+            ClearPreQueueAnchor();
+        }
+
         if (index < 0)
         {
             // The current track is not part of the round (playback was started elsewhere):
             // rebuild the round around it and continue with the rest.
             _shuffleOrder = ShuffleOrder.BuildRound(playable, CurrentRow);
-            index = CurrentRow is null ? -1 : _shuffleOrder.IndexOf(CurrentRow);
+            index = FindRowIndex(_shuffleOrder, CurrentRow);
         }
 
         if (index + 1 < _shuffleOrder.Count)
         {
-            await PlayRowAsync(_shuffleOrder[index + 1]);
+            await PlayRowCoreAsync(_shuffleOrder[index + 1]);
             return;
         }
 
-        var nextRound = _shuffleOrder.Where(r => !ReferenceEquals(r, CurrentRow)).ToList();
-        if (nextRound.Count == 0)
+        if (playable.Count == 1 && IsSameRow(playable[0], CurrentRow))
         {
             // A shuffled round with a single playable track has nothing else to continue with.
             Stop();
             return;
         }
 
-        _shuffleOrder = ShuffleOrder.BuildRound(nextRound, null);
-        await PlayRowAsync(_shuffleOrder[0]);
+        _shuffleOrder = BuildNextShuffleRound(playable, CurrentRow);
+        await PlayRowCoreAsync(_shuffleOrder[0]);
     }
 
-    [RelayCommand]
+    /// <summary>
+    /// Builds the next full shuffled round preserving all <paramref name="playable"/> tracks.
+    /// When more than one track is playable and <paramref name="lastPlayed"/> lands at index 0,
+    /// swaps index 0 with a random slot in <c>[1, count - 1]</c> to avoid back-to-back repeat
+    /// without permanently shrinking subsequent rounds.
+    /// </summary>
+    internal static List<TrackRowViewModel> BuildNextShuffleRound(
+        IReadOnlyList<TrackRowViewModel> playable,
+        TrackRowViewModel? lastPlayed,
+        Random? random = null)
+    {
+        var nextRound = ShuffleOrder.BuildRound(playable, current: null, random);
+        if (nextRound.Count > 1 && lastPlayed is not null && IsSameRow(nextRound[0], lastPlayed))
+        {
+            var rng = random ?? Random.Shared;
+            var swapIndex = rng.Next(1, nextRound.Count);
+            (nextRound[0], nextRound[swapIndex]) = (nextRound[swapIndex], nextRound[0]);
+        }
+
+        return nextRound;
+    }
+
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task PlayPreviousAsync()
     {
         if (PlayMode == PlaybackMode.Shuffle && _shuffleOrder is { } shuffled && CurrentRow is { } current)
         {
-            var shuffleIndex = shuffled.IndexOf(current);
+            var shuffleIndex = FindRowIndex(shuffled, current);
+            if (shuffleIndex < 0 && (_preQueueAnchorRow is not null || _preQueueAnchorPath is not null))
+            {
+                shuffleIndex = FindRowIndex(shuffled, _preQueueAnchorRow, _preQueueAnchorPath);
+                ClearPreQueueAnchor();
+            }
+
             if (shuffleIndex > 0)
             {
-                await PlayRowAsync(shuffled[shuffleIndex - 1]);
+                await PlayRowCoreAsync(shuffled[shuffleIndex - 1]);
                 return;
             }
 
             if (shuffleIndex == 0)
             {
                 // First track of the round: restart it, like sequential mode at the list start.
-                await PlayRowAsync(current);
+                await PlayRowCoreAsync(current);
                 return;
             }
         }
@@ -547,24 +819,31 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var index = CurrentRow is null ? -1 : order.IndexOf(CurrentRow);
+        var index = FindRowIndex(order, CurrentRow);
+        if (index < 0 && (_preQueueAnchorRow is not null || _preQueueAnchorPath is not null))
+        {
+            index = FindRowIndex(order, _preQueueAnchorRow, _preQueueAnchorPath);
+            ClearPreQueueAnchor();
+        }
+
         if (index <= 0)
         {
             if (CurrentRow is not null)
             {
-                await PlayRowAsync(CurrentRow);
+                await PlayRowCoreAsync(CurrentRow);
             }
 
             return;
         }
 
-        await PlayRowAsync(order[index - 1]);
+        await PlayRowCoreAsync(order[index - 1]);
     }
 
     [RelayCommand]
     private void Stop()
     {
         Interlocked.Increment(ref _playGeneration);
+        ClearPreQueueAnchor();
         CancelPlayOps();
         _host.Player.Stop();
         _positionTimer.Stop();
@@ -598,32 +877,40 @@ public sealed partial class MainViewModel
         return view.Cast<TrackRowViewModel>().Where(r => r.IsPlayable).ToList();
     }
 
-    private void CancelPlayOps()
+    private void CancelPlayOps() => CancelCts(ref _playCts);
+
+    private void OnPlayerStateChanged(object? sender, AudioPlaybackStateChangedEventArgs e)
     {
-        var cts = Interlocked.Exchange(ref _playCts, null);
-        if (cts is null)
+        if (_isDisposed)
         {
             return;
         }
 
-        try
-        {
-            cts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Ignore.
-        }
-        finally
-        {
-            cts.Dispose();
-        }
-    }
-
-    private void OnPlayerStateChanged(object? sender, AudioPlaybackStateChangedEventArgs e)
-    {
+        var generation = Volatile.Read(ref _playGeneration);
         _dispatcher.BeginInvoke(new Action(() =>
         {
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            if (e.SessionId != 0 && e.SessionId != _host.Player.PlaybackSessionId)
+            {
+                return;
+            }
+
+            if (generation != Volatile.Read(ref _playGeneration))
+            {
+                return;
+            }
+
+            var currentPath = CurrentRow?.Track.Path;
+            if (!string.IsNullOrEmpty(e.TrackPath) &&
+                !string.Equals(e.TrackPath, currentPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
             switch (e.State)
             {
                 case AudioPlaybackState.Playing:
@@ -635,8 +922,8 @@ public sealed partial class MainViewModel
                     }
                     break;
                 case AudioPlaybackState.Paused:
+                    _positionTimer.Stop();
                     IsPlaying = false;
-                    _positionTimer.Start();
                     break;
                 case AudioPlaybackState.Stopped:
                     _positionTimer.Stop();
@@ -712,19 +999,49 @@ public sealed partial class MainViewModel
 
     private void OnPlaybackEnded(object? sender, EventArgs e)
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        var generation = Volatile.Read(ref _playGeneration);
+        var sessionId = _host.Player.PlaybackSessionId;
+        var endedPath = _host.Player.CurrentTrackPath;
         _dispatcher.BeginInvoke(new Action(async () =>
         {
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            if (sessionId != 0 && sessionId != _host.Player.PlaybackSessionId)
+            {
+                return;
+            }
+
+            if (generation != Volatile.Read(ref _playGeneration))
+            {
+                return;
+            }
+
+            var currentRow = CurrentRow;
+            if (currentRow is null)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(endedPath) &&
+                !string.Equals(endedPath, currentRow.Track.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
             try
             {
-                if (CurrentRow is null)
-                {
-                    return;
-                }
-
                 if (IsRepeatOneEnabled)
                 {
                     // Single-track repeat: a natural end restarts the same track.
-                    await PlayRowAsync(CurrentRow);
+                    await PlayRowCoreAsync(currentRow, preserveQueueAnchor: _preQueueAnchorPath is not null);
                     return;
                 }
 

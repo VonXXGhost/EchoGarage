@@ -50,7 +50,7 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
 
             // 仅把文件名（含扩展名）传给 FFmpeg 作格式探测提示；AVFMT_FLAG_CUSTOM_IO 不会从磁盘打开它。
             var hint = Path.GetFileName(path);
-            var hintBytes = Encoding.UTF8.GetBytes(string.IsNullOrEmpty(hint) ? "audio" : hint + "\0");
+            var hintBytes = Encoding.UTF8.GetBytes((string.IsNullOrEmpty(hint) ? "audio" : hint) + "\0");
             var errBuf = stackalloc byte[ErrorBufferSize];
             FfmpegNative.EgAudioInfo info = default;
             IntPtr handle = IntPtr.Zero;

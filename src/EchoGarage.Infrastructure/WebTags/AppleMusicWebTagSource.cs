@@ -63,7 +63,8 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
         var url = string.Format(CultureInfo.InvariantCulture, SearchUrlFormat, Uri.EscapeDataString(term));
         _logger.Info($"Apple Music 搜索开始：关键词 \"{term}\"。");
 
-        var html = await FetchPageAsync(url, "搜索页", cancellationToken).ConfigureAwait(false);
+        using var client = CreateHttpClient();
+        var html = await FetchPageAsync(client, url, "搜索页", cancellationToken).ConfigureAwait(false);
         var page = _parser.ParseSearchPage(html, Id);
 
         if (page.Albums.Count > 0)
@@ -85,7 +86,7 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var releasePage = await FetchReleasePageAsync(derivedId, cancellationToken).ConfigureAwait(false);
+                var releasePage = await FetchReleasePageAsync(client, derivedId, cancellationToken).ConfigureAwait(false);
                 results.Add(ToSearchItem(derivedId, releasePage));
             }
             catch (WebTagSourceException exception)
@@ -105,7 +106,8 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
             throw new WebTagSourceException($"无法识别的 Apple Music 专辑链接或 ID：{releaseId}");
         }
 
-        var page = await FetchReleasePageAsync(normalizedId, cancellationToken).ConfigureAwait(false);
+        using var client = CreateHttpClient();
+        var page = await FetchReleasePageAsync(client, normalizedId, cancellationToken).ConfigureAwait(false);
         return page.Release;
     }
 
@@ -114,10 +116,32 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
 
     public async Task TestConnectionAsync(CancellationToken cancellationToken)
     {
-        using var client = _httpClientFactory.Create(_settings.Current.Network);
-        using var response = await SendAsync(client, BasePageUrl, "基础页面", cancellationToken).ConfigureAwait(false);
+        using var client = CreateHttpClient();
+        using var timeoutCts = CreateRequestTimeoutCts(cancellationToken);
+        using var response = await SendAsync(client, BasePageUrl, "基础页面", timeoutCts.Token, cancellationToken)
+            .ConfigureAwait(false);
         EnsureSuccess(response, "基础页面");
         _logger.Info("Apple Music 连接测试成功。");
+    }
+
+    private HttpClient CreateHttpClient()
+    {
+        try
+        {
+            return _httpClientFactory.Create(_settings.Current?.Network);
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
+        {
+            _logger.Warn($"Apple Music 网络客户端创建失败：{exception.Message}");
+            throw new WebTagSourceException(exception.Message, exception);
+        }
+    }
+
+    private static CancellationTokenSource CreateRequestTimeoutCts(CancellationToken cancellationToken)
+    {
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linked.CancelAfter(WebTagHttpClientFactory.RequestTimeout);
+        return linked;
     }
 
     private WebTagSearchItem ToSearchItem(string releaseId, AppleMusicReleasePageResult page) => new()
@@ -141,41 +165,50 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
             : null;
 
     private async Task<AppleMusicReleasePageResult> FetchReleasePageAsync(
+        HttpClient client,
         string releaseId,
         CancellationToken cancellationToken)
     {
         var url = AppleMusicHtmlParser.BuildAlbumUrl(releaseId);
-        var html = await FetchPageAsync(url, "专辑页", cancellationToken).ConfigureAwait(false);
+        var html = await FetchPageAsync(client, url, "专辑页", cancellationToken).ConfigureAwait(false);
         return _parser.ParseReleasePage(html, releaseId, Id);
     }
 
-    private async Task<string> FetchPageAsync(string url, string pageLabel, CancellationToken cancellationToken)
+    private async Task<string> FetchPageAsync(
+        HttpClient client,
+        string url,
+        string pageLabel,
+        CancellationToken cancellationToken)
     {
-        using var client = _httpClientFactory.Create(_settings.Current.Network);
-        using var response = await SendAsync(client, url, pageLabel, cancellationToken).ConfigureAwait(false);
+        // 用同一个链接超时令牌同时覆盖响应头与响应体读取，避免慢代理或半开连接无限期挂起。
+        using var timeoutCts = CreateRequestTimeoutCts(cancellationToken);
+        using var response = await SendAsync(client, url, pageLabel, timeoutCts.Token, cancellationToken)
+            .ConfigureAwait(false);
         EnsureSuccess(response, pageLabel);
-        return await ReadContentAsync(response, pageLabel, cancellationToken).ConfigureAwait(false);
+        return await ReadContentAsync(response, url, pageLabel, timeoutCts.Token, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async Task<HttpResponseMessage> SendAsync(
         HttpClient client,
         string url,
         string pageLabel,
-        CancellationToken cancellationToken)
+        CancellationToken requestToken,
+        CancellationToken callerToken)
     {
         try
         {
             return await client
-                .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, requestToken)
                 .ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
         {
             _logger.Warn($"Apple Music 请求超时：{pageLabel}（{url}）。");
             throw new WebTagSourceException(
                 $"Apple Music 请求超时（{WebTagHttpClientFactory.RequestTimeoutSeconds} 秒），请检查网络或代理设置。");
         }
-        catch (HttpRequestException exception)
+        catch (Exception exception) when (exception is HttpRequestException or IOException)
         {
             _logger.Warn($"Apple Music 请求失败：{pageLabel}（{url}）：{exception.Message}");
             throw new WebTagSourceException("无法访问 Apple Music，请检查网络连接或代理设置。", exception);
@@ -203,8 +236,10 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
 
     private async Task<string> ReadContentAsync(
         HttpResponseMessage response,
+        string url,
         string pageLabel,
-        CancellationToken cancellationToken)
+        CancellationToken requestToken,
+        CancellationToken callerToken)
     {
         var content = response.Content;
         var declaredLength = content.Headers.ContentLength;
@@ -214,31 +249,50 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
             throw new WebTagSourceException($"Apple Music {pageLabel}响应超过 20 MB 限制，已中止。");
         }
 
-        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        var buffer = ArrayPool<byte>.Shared.Rent(InitialReadBufferSize);
         try
         {
-            using var memory = new MemoryStream(
-                declaredLength is > 0 and <= int.MaxValue ? (int)declaredLength.Value : InitialReadBufferSize);
-            long total = 0;
-            int read;
-            while ((read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
+            await using var stream = await content.ReadAsStreamAsync(requestToken).ConfigureAwait(false);
+            var buffer = ArrayPool<byte>.Shared.Rent(InitialReadBufferSize);
+            try
             {
-                total += read;
-                if (total > MaxPageBytes)
+                using var memory = new MemoryStream(
+                    declaredLength is > 0 and <= int.MaxValue ? (int)declaredLength.Value : InitialReadBufferSize);
+                long total = 0;
+                int read;
+                while ((read = await stream.ReadAsync(buffer.AsMemory(), requestToken).ConfigureAwait(false)) > 0)
                 {
-                    _logger.Warn($"Apple Music {pageLabel}响应超过 20 MB 限制。");
-                    throw new WebTagSourceException($"Apple Music {pageLabel}响应超过 20 MB 限制，已中止。");
+                    total += read;
+                    if (total > MaxPageBytes)
+                    {
+                        _logger.Warn($"Apple Music {pageLabel}响应超过 20 MB 限制。");
+                        throw new WebTagSourceException($"Apple Music {pageLabel}响应超过 20 MB 限制，已中止。");
+                    }
+
+                    memory.Write(buffer, 0, read);
                 }
 
-                memory.Write(buffer, 0, read);
+                return ResolveEncoding(content.Headers.ContentType)
+                    .GetString(memory.GetBuffer().AsSpan(0, (int)memory.Length));
             }
-
-            return ResolveEncoding(content.Headers.ContentType).GetString(memory.ToArray());
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
-        finally
+        catch (WebTagSourceException)
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            throw;
+        }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+        {
+            _logger.Warn($"Apple Music 读取响应超时：{pageLabel}（{url}）。");
+            throw new WebTagSourceException(
+                $"Apple Music 请求超时（{WebTagHttpClientFactory.RequestTimeoutSeconds} 秒），请检查网络或代理设置。");
+        }
+        catch (Exception exception) when (exception is IOException or HttpRequestException)
+        {
+            _logger.Warn($"Apple Music 读取响应失败：{pageLabel}（{url}）：{exception.Message}");
+            throw new WebTagSourceException("无法访问 Apple Music，请检查网络连接或代理设置。", exception);
         }
     }
 

@@ -140,6 +140,9 @@ public interface ILibraryScanner
         CancellationToken cancellationToken = default);
     Task<IReadOnlyList<Track>> IndexFilesAsync(IEnumerable<string> paths, bool inLibrary,
         IProgress<ScanProgress>? progress = null, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<Track>> IndexFilesAsync(IEnumerable<string> paths, bool inLibrary, long? folderId,
+        IProgress<ScanProgress>? progress = null, CancellationToken cancellationToken = default) =>
+        IndexFilesAsync(paths, inLibrary, progress, cancellationToken);
 }
 
 public interface IFileWatcherService : IDisposable
@@ -174,6 +177,7 @@ public interface IAudioPlayer : IDisposable
     /// </summary>
     bool TryReadPlaybackSnapshot(out AudioPlaybackState state, out TimeSpan position, out TimeSpan duration);
     string? CurrentTrackPath { get; }
+    long PlaybackSessionId => 0;
     double Volume { get; set; }
     string OutputDescription { get; }
 
@@ -227,6 +231,7 @@ public interface IAppLogger
     void Warn(string message);
     void Error(string message, Exception? exception = null);
     void Debug(string message);
+    void Flush(TimeSpan timeout) { }
 }
 
 /// <summary>

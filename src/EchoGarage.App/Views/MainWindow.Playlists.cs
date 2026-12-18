@@ -157,7 +157,15 @@ public partial class MainWindow
             .Where(playlist => playlist is not null)
             .Cast<Playlist>()
             .ToList();
-        await _vm.ReorderPlaylistsAsync(orderedPlaylists);
+        try
+        {
+            await _vm.ReorderPlaylistsAsync(orderedPlaylists);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Reordering playlists failed", ex);
+            _vm.SetStatus($"调整播放列表顺序失败：{ex.Message}");
+        }
     }
 
     /// <summary>

@@ -756,10 +756,12 @@ public sealed class BpmCoreTests
 
         Assert.Equal(6, calc.TapCount);
 
-        // Missed beat (+1.0 s = 2x interval, > 35% outlier) -> resets window to 2 taps
+        // Missed beat (+1.0 s = 2x interval, > 35% outlier) -> resets window to 1 tap (matching timeout reset)
         var outlier = calc.Tap(t + 5 * 0.5 + 1.0);
         Assert.True(outlier.WasReset);
-        Assert.Equal(2, outlier.TapCount);
+        Assert.Equal(1, outlier.TapCount);
+        Assert.Null(outlier.Bpm);
+        Assert.False(outlier.IsStable);
 
         // Long pause (> 2.5 s) -> resets to 1 tap
         var timedOut = calc.Tap(t + 20.0);

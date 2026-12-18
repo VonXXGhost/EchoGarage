@@ -75,6 +75,20 @@ internal static class WasapiOutputDeviceEnumerator
         return false;
     }
 
+    /// <summary>返回当前默认输出端点的 ID；无可用输出设备时返回 null。</summary>
+    public static string? TryGetDefaultRenderDeviceId()
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            return TryGetDefaultDeviceId(enumerator);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static string? TryGetDefaultDeviceId(MMDeviceEnumerator enumerator)
     {
         try

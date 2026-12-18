@@ -37,20 +37,8 @@ public static class ConversionNaming
     };
 
     /// <summary>Expands the template into a relative path (sub-directories allowed) including the extension.</summary>
-    public static string BuildRelativePath(ConversionPreset preset, Track track)
-    {
-        var template = string.IsNullOrWhiteSpace(preset.FileNameTemplate) ? DefaultTemplate : preset.FileNameTemplate;
-        var expanded = ExpandTemplate(template, track);
-        var segments = SplitAndSanitize(expanded);
-        if (segments.Count == 0)
-        {
-            var fallback = SanitizeSegment(GetSourceFileNameStem(track.Path));
-            segments.Add(string.IsNullOrWhiteSpace(fallback) ? "track" : fallback);
-        }
-
-        var relative = string.Join(Path.DirectorySeparatorChar, segments) + GetExtension(preset.Format);
-        return LimitLength(relative);
-    }
+    public static string BuildRelativePath(ConversionPreset preset, Track track) =>
+        BuildRelativePathCore(preset, track, MaxFullPathLength);
 
     /// <summary>Full output path; null when the base folder cannot be determined (e.g. empty custom folder).</summary>
     public static string? TryResolveOutputPath(ConversionPreset preset, Track track)
@@ -66,12 +54,33 @@ public static class ConversionNaming
 
         try
         {
-            return Path.GetFullPath(Path.Combine(baseDirectory, BuildRelativePath(preset, track)));
+            var fullBase = Path.GetFullPath(baseDirectory);
+            var basePrefixLength = fullBase.EndsWith(Path.DirectorySeparatorChar) ||
+                                   fullBase.EndsWith(Path.AltDirectorySeparatorChar)
+                ? fullBase.Length
+                : fullBase.Length + 1;
+            var maxRelativeLength = Math.Max(1, MaxFullPathLength - basePrefixLength);
+            return Path.GetFullPath(Path.Combine(fullBase, BuildRelativePathCore(preset, track, maxRelativeLength)));
         }
         catch
         {
             return null;
         }
+    }
+
+    private static string BuildRelativePathCore(ConversionPreset preset, Track track, int maxLength)
+    {
+        var template = string.IsNullOrWhiteSpace(preset.FileNameTemplate) ? DefaultTemplate : preset.FileNameTemplate;
+        var expanded = ExpandTemplate(template, track);
+        var segments = SplitAndSanitize(expanded);
+        if (segments.Count == 0)
+        {
+            var fallback = SanitizeSegment(GetSourceFileNameStem(track.Path));
+            segments.Add(string.IsNullOrWhiteSpace(fallback) ? "track" : fallback);
+        }
+
+        var relative = string.Join(Path.DirectorySeparatorChar, segments) + GetExtension(preset.Format);
+        return LimitLength(relative, maxLength);
     }
 
     public static string ExpandTemplate(string template, Track track)
@@ -374,9 +383,9 @@ public static class ConversionNaming
         return builder.ToString();
     }
 
-    private static string LimitLength(string relative)
+    private static string LimitLength(string relative, int maxLength)
     {
-        if (relative.Length <= MaxFullPathLength)
+        if (relative.Length <= maxLength)
         {
             return relative;
         }
@@ -384,7 +393,8 @@ public static class ConversionNaming
         var directory = Path.GetDirectoryName(relative) ?? string.Empty;
         var name = Path.GetFileNameWithoutExtension(relative);
         var extension = Path.GetExtension(relative);
-        var budget = MaxFullPathLength - directory.Length - extension.Length - 1;
+        var dirOverhead = directory.Length > 0 ? directory.Length + 1 : 0;
+        var budget = maxLength - dirOverhead - extension.Length;
         if (budget < 1)
         {
             budget = 1;
@@ -393,6 +403,17 @@ public static class ConversionNaming
         if (name.Length > budget)
         {
             name = name[..budget].TrimEnd('.', ' ');
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = "track";
+        }
+
+        var deviceName = name.Contains('.') ? name[..name.IndexOf('.')] : name;
+        if (ReservedDeviceNames.Contains(deviceName))
+        {
+            name = "_" + name;
         }
 
         return Path.Combine(directory, name + extension);

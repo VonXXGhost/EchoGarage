@@ -36,7 +36,6 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
             Year = excluded.Year,
             TrackNumber = excluded.TrackNumber,
             DiscNumber = excluded.DiscNumber,
-            Rating = excluded.Rating,
             DurationMs = excluded.DurationMs,
             Bitrate = excluded.Bitrate,
             SampleRate = excluded.SampleRate,
@@ -92,10 +91,19 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
     public async Task RemoveFolderAsync(long folderId, CancellationToken cancellationToken = default)
     {
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        await connection.ExecuteAsync("DELETE FROM library_folders WHERE Id = @folderId;", new { folderId });
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await connection.ExecuteAsync(new CommandDefinition(
+            "DELETE FROM library_folders WHERE Id = @folderId;",
+            new { folderId },
+            transaction,
+            cancellationToken: cancellationToken));
         // Tracks stay in the DB as "not in library" so playlists referencing them keep working.
-        await connection.ExecuteAsync(
-            "UPDATE tracks SET IsInLibrary = 0, FolderId = NULL WHERE FolderId = @folderId;", new { folderId });
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE tracks SET IsInLibrary = 0, FolderId = NULL WHERE FolderId = @folderId;",
+            new { folderId },
+            transaction,
+            cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
         _logger.Info($"Library folder removed: {folderId}");
     }
 
@@ -138,10 +146,11 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
     public async Task<IReadOnlyList<Track>> GetTracksInDirectoryAsync(string directoryPath, CancellationToken cancellationToken = default)
     {
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        var prefix = PathUtil.EscapeLike(NormalizeDirectory(directoryPath) + "\\") + "%";
-        var rows = await connection.QueryAsync<Track>(
-            $"SELECT {TrackColumns} FROM tracks WHERE FolderId IS NOT NULL AND Path LIKE @prefix ESCAPE '\\';",
-            new { prefix });
+        var (prefixStart, prefixEnd) = GetDirectoryRangeBounds(directoryPath);
+        var rows = await connection.QueryAsync<Track>(new CommandDefinition(
+            $"SELECT {TrackColumns} FROM tracks WHERE FolderId IS NOT NULL AND Path >= @prefixStart AND Path < @prefixEnd;",
+            new { prefixStart, prefixEnd },
+            cancellationToken: cancellationToken));
         return rows.ToList();
     }
 
@@ -245,9 +254,30 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
             return;
         }
 
+        var normalizedPaths = new List<string>(paths.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+
+            var normalized = PathUtil.TryNormalize(path, out var candidate) ? candidate : path;
+            if (seen.Add(normalized))
+            {
+                normalizedPaths.Add(normalized);
+            }
+        }
+
+        if (normalizedPaths.Count == 0)
+        {
+            return;
+        }
+
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        foreach (var batch in paths.Chunk(500))
+        foreach (var batch in normalizedPaths.Chunk(500))
         {
             await connection.ExecuteAsync(new CommandDefinition(
                 "UPDATE tracks SET IsMissing = 1 WHERE Path IN @batch;",
@@ -297,11 +327,12 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
 
     public async Task MarkTracksMissingUnderFolderAsync(string folderPath, CancellationToken cancellationToken = default)
     {
-        var prefix = PathUtil.EscapeLike(NormalizeDirectory(folderPath) + "\\") + "%";
+        var (prefixStart, prefixEnd) = GetDirectoryRangeBounds(folderPath);
         await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        await connection.ExecuteAsync(
-            "UPDATE tracks SET IsMissing = 1 WHERE IsInLibrary = 1 AND Path LIKE @prefix ESCAPE '\\';",
-            new { prefix });
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE tracks SET IsMissing = 1 WHERE IsInLibrary = 1 AND Path >= @prefixStart AND Path < @prefixEnd;",
+            new { prefixStart, prefixEnd },
+            cancellationToken: cancellationToken));
     }
 
     public async Task UpdateFolderScanTimeAsync(long folderId, DateTime scannedAtUtc, CancellationToken cancellationToken = default)
@@ -386,6 +417,14 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
         }
 
         return removed;
+    }
+
+    private static (string Start, string End) GetDirectoryRangeBounds(string directoryPath)
+    {
+        // '\\' (0x5C = 92) 与 ']' (0x5D = 93) 在 ASCII 与 SQLite COLLATE NOCASE 中严格相邻，
+        // 区间 [dir + "\\", dir + "]") 精确匹配该目录下的所有路径并可直接命中 Path 唯一索引。
+        var normalized = NormalizeDirectory(directoryPath);
+        return (normalized + "\\", normalized + "]");
     }
 
     private static string NormalizeDirectory(string path) =>

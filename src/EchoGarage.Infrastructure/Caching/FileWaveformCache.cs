@@ -63,7 +63,7 @@ public sealed class FileWaveformCache : IWaveformCache
     }
 
     /// <summary>缓存目录（Waveforms）。</summary>
-    public string Directory => _directory;
+    public string Directory => Volatile.Read(ref _directory);
 
     /// <summary>缓存容量上限（MB），0 表示不限。默认 256 MB（ADR-015 §7.5）。</summary>
     public int LimitMb { get; set; } = 256;
@@ -81,18 +81,9 @@ public sealed class FileWaveformCache : IWaveformCache
             return null;
         }
 
-        byte[] data;
-        try
+        var data = await TryReadCacheBytesAsync(cachePath, cancellationToken).ConfigureAwait(false);
+        if (data is null)
         {
-            data = await File.ReadAllBytesAsync(cachePath, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            _logger.Warn($"读取波形缓存失败 path={cachePath} error={exception.Message}");
             return null;
         }
 
@@ -125,6 +116,51 @@ public sealed class FileWaveformCache : IWaveformCache
         return peaks;
     }
 
+    private async Task<byte[]?> TryReadCacheBytesAsync(string cachePath, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                await using var stream = new FileStream(
+                    cachePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    bufferSize: 4096,
+                    useAsync: true);
+                using var memory = new MemoryStream(stream.CanSeek ? (int)Math.Min(stream.Length, int.MaxValue) : 0);
+                await stream.CopyToAsync(memory, cancellationToken).ConfigureAwait(false);
+                return memory.ToArray();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 0)
+                {
+                    await Task.Delay(15, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                _logger.Warn($"读取波形缓存失败 path={cachePath} error={exception.Message}");
+                return null;
+            }
+        }
+
+        return null;
+    }
+
     public async Task SaveAsync(string filePath, WaveformPeaks peaks, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(filePath))
@@ -155,15 +191,16 @@ public sealed class FileWaveformCache : IWaveformCache
             return;
         }
 
-        var cachePath = GetCachePath(filePath);
         var data = BuildFile(peaks, source);
 
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            System.IO.Directory.CreateDirectory(_directory);
+            var directory = Volatile.Read(ref _directory);
+            System.IO.Directory.CreateDirectory(directory);
+            var cachePath = GetCachePath(filePath, directory);
 
-            var tempPath = cachePath + ".tmp";
+            var tempPath = $"{cachePath}.{Guid.NewGuid().ToString("N")[..8]}.tmp";
             try
             {
                 await File.WriteAllBytesAsync(tempPath, data, cancellationToken).ConfigureAwait(false);
@@ -179,9 +216,11 @@ public sealed class FileWaveformCache : IWaveformCache
             if (LimitMb > 0 &&
                 (_writesSinceTrim >= TrimWriteInterval || _bytesSinceTrim >= (long)LimitMb * 1024 * 1024 / 10))
             {
-                TrimToLimit(cachePath);
-                _writesSinceTrim = 0;
-                _bytesSinceTrim = 0;
+                if (TryTrimToLimit(cachePath, out _))
+                {
+                    _writesSinceTrim = 0;
+                    _bytesSinceTrim = 0;
+                }
             }
         }
         finally
@@ -205,6 +244,7 @@ public sealed class FileWaveformCache : IWaveformCache
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var directory = Volatile.Read(ref _directory);
             _writesSinceTrim = 0;
             _bytesSinceTrim = 0;
             await Task.Run(
@@ -212,13 +252,13 @@ public sealed class FileWaveformCache : IWaveformCache
                 {
                     try
                     {
-                        if (!System.IO.Directory.Exists(_directory))
+                        if (!System.IO.Directory.Exists(directory))
                         {
                             return;
                         }
 
                         var removed = 0;
-                        foreach (var file in EnumerateCacheFiles())
+                        foreach (var file in EnumerateCacheFiles(directory))
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                             try
@@ -232,7 +272,7 @@ public sealed class FileWaveformCache : IWaveformCache
                             }
                         }
 
-                        _logger.Info($"已清空波形缓存 directory={_directory} files={removed}");
+                        _logger.Info($"已清空波形缓存 directory={directory} files={removed}");
                     }
                     catch (OperationCanceledException)
                     {
@@ -240,7 +280,7 @@ public sealed class FileWaveformCache : IWaveformCache
                     }
                     catch (Exception exception)
                     {
-                        _logger.Warn($"清空波形缓存失败 directory={_directory} error={exception.Message}");
+                        _logger.Warn($"清空波形缓存失败 directory={directory} error={exception.Message}");
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
@@ -251,54 +291,60 @@ public sealed class FileWaveformCache : IWaveformCache
         }
     }
 
-    public Task RelocateAsync(string newRoot, CancellationToken cancellationToken = default)
+    public async Task RelocateAsync(string newRoot, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(newRoot) ||
-            string.Equals(Path.GetFullPath(newRoot), Path.GetFullPath(_directory), StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(newRoot))
         {
-            return Task.CompletedTask;
+            return;
         }
 
-        var oldDirectory = _directory;
-        _directory = newRoot;
-
-        return Task.Run(
-            () =>
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var oldDirectory = Volatile.Read(ref _directory);
+            if (string.Equals(Path.GetFullPath(newRoot), Path.GetFullPath(oldDirectory), StringComparison.OrdinalIgnoreCase))
             {
-                try
+                return;
+            }
+
+            await Task.Run(
+                () =>
                 {
-                    System.IO.Directory.CreateDirectory(_directory);
-                    if (!System.IO.Directory.Exists(oldDirectory))
+                    System.IO.Directory.CreateDirectory(newRoot);
+                    if (System.IO.Directory.Exists(oldDirectory))
                     {
-                        return;
+                        foreach (var source in EnumerateCacheFiles(oldDirectory))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var target = Path.Combine(newRoot, source.Name);
+                            try
+                            {
+                                File.Move(source.FullName, target, overwrite: true);
+                            }
+                            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                            {
+                                _logger.Warn($"迁移波形缓存失败 from={source.FullName} to={target} error={exception.Message}");
+                            }
+                        }
                     }
 
-                    foreach (var source in EnumerateCacheFiles(oldDirectory))
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var target = Path.Combine(_directory, source.Name);
-                        try
-                        {
-                            File.Move(source.FullName, target, overwrite: true);
-                        }
-                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                        {
-                            _logger.Warn($"迁移波形缓存失败 from={source.FullName} to={target} error={exception.Message}");
-                        }
-                    }
-
-                    _logger.Info($"波形缓存目录已迁移 from={oldDirectory} to={_directory}");
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception exception)
-                {
-                    _logger.Warn($"迁移波形缓存目录失败 from={oldDirectory} to={_directory} error={exception.Message}");
-                }
-            },
-            cancellationToken);
+                    Volatile.Write(ref _directory, newRoot);
+                    _logger.Info($"波形缓存目录已迁移 from={oldDirectory} to={newRoot}");
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.Warn($"迁移波形缓存目录失败 from={Volatile.Read(ref _directory)} to={newRoot} error={exception.Message}");
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
     }
 
     /// <summary>按当前上限立即裁剪（不跳过任何文件），返回删除数量。</summary>
@@ -307,9 +353,19 @@ public sealed class FileWaveformCache : IWaveformCache
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var removed = await Task.Run(() => TrimToLimit(null), cancellationToken).ConfigureAwait(false);
-            _writesSinceTrim = 0;
-            _bytesSinceTrim = 0;
+            var (succeeded, removed) = await Task.Run(
+                () =>
+                {
+                    var ok = TryTrimToLimit(null, out var count);
+                    return (ok, count);
+                },
+                cancellationToken).ConfigureAwait(false);
+            if (succeeded)
+            {
+                _writesSinceTrim = 0;
+                _bytesSinceTrim = 0;
+            }
+
             if (removed > 0)
             {
                 _logger.Info($"波形缓存已按上限裁剪 files={removed} limitMb={LimitMb}");
@@ -323,7 +379,7 @@ public sealed class FileWaveformCache : IWaveformCache
         }
         catch (Exception exception)
         {
-            _logger.Warn($"波形缓存裁剪失败 directory={_directory} error={exception.Message}");
+            _logger.Warn($"波形缓存裁剪失败 directory={Volatile.Read(ref _directory)} error={exception.Message}");
             return 0;
         }
         finally
@@ -360,14 +416,15 @@ public sealed class FileWaveformCache : IWaveformCache
     }
 
     /// <summary>源文件路径 → 缓存文件路径（SHA-1 前 20 位十六进制，ADR-015 §7.1）。</summary>
-    private string GetCachePath(string filePath)
+    private string GetCachePath(string filePath, string? directory = null)
     {
-        var normalized = filePath.Trim().ToUpperInvariant();
+        var canonical = PathUtil.TryNormalize(filePath, out var normalizedPath)
+            ? normalizedPath
+            : filePath.Trim();
+        var normalized = canonical.ToUpperInvariant();
         var hash = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(normalized)))[..20].ToLowerInvariant();
-        return Path.Combine(_directory, FilePrefix + hash + FileExtension);
+        return Path.Combine(directory ?? Volatile.Read(ref _directory), FilePrefix + hash + FileExtension);
     }
-
-    private IEnumerable<FileInfo> EnumerateCacheFiles() => EnumerateCacheFiles(_directory);
 
     private IEnumerable<FileInfo> EnumerateCacheFiles(string directory)
     {
@@ -487,29 +544,45 @@ public sealed class FileWaveformCache : IWaveformCache
 
     /// <summary>
     /// 超过上限时按 LastWriteTimeUtc 从旧到新删到 90%。<paramref name="keepPath"/> 非空时跳过该文件
-    /// （刚写入的那首不能被自己挤掉）；返回实际删除数量。
+    /// （刚写入的那首不能被自己挤掉）；返回是否成功完成扫描与实际删除数量。
     /// </summary>
-    private int TrimToLimit(string? keepPath)
+    private bool TryTrimToLimit(string? keepPath, out int removed)
     {
+        removed = 0;
         if (LimitMb <= 0)
         {
-            return 0;
+            return true;
         }
 
+        var directory = Volatile.Read(ref _directory);
         var limitBytes = (long)LimitMb * 1024 * 1024;
         var fullKeepPath = string.IsNullOrWhiteSpace(keepPath) ? null : Path.GetFullPath(keepPath);
         try
         {
-            var files = EnumerateCacheFiles().ToArray();
-            var total = files.Sum(file => file.Length);
+            var entries = new List<(FileInfo Info, long Length, DateTime LastWriteUtc)>();
+            long total = 0;
+            foreach (var file in EnumerateCacheFiles(directory))
+            {
+                try
+                {
+                    var length = file.Length;
+                    var lastWriteUtc = file.LastWriteTimeUtc;
+                    entries.Add((file, length, lastWriteUtc));
+                    total += length;
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    _logger.Debug($"波形缓存统计跳过文件 path={file.FullName} error={exception.Message}");
+                }
+            }
+
             if (total <= limitBytes)
             {
-                return 0;
+                return true;
             }
 
             var target = (long)(limitBytes * TrimTargetRatio);
-            var removed = 0;
-            foreach (var file in files.OrderBy(file => file.LastWriteTimeUtc))
+            foreach (var (file, length, _) in entries.OrderBy(entry => entry.LastWriteUtc))
             {
                 if (total <= target)
                 {
@@ -524,10 +597,13 @@ public sealed class FileWaveformCache : IWaveformCache
 
                 try
                 {
-                    var length = file.Length;
                     file.Delete();
                     total -= length;
                     removed++;
+                }
+                catch (FileNotFoundException)
+                {
+                    total -= length;
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -540,12 +616,12 @@ public sealed class FileWaveformCache : IWaveformCache
                 _logger.Debug($"波形缓存 LRU 清理 files={removed} remainingBytes={total} limitBytes={limitBytes}");
             }
 
-            return removed;
+            return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            _logger.Warn($"波形缓存 LRU 清理失败 directory={_directory} error={exception.Message}");
-            return 0;
+            _logger.Warn($"波形缓存 LRU 清理失败 directory={directory} error={exception.Message}");
+            return false;
         }
     }
 

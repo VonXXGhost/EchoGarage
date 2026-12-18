@@ -14,10 +14,13 @@ namespace EchoGarage.App.Services;
 /// </summary>
 public sealed class ConversionCoordinator
 {
+    private const long ProgressReportIntervalMs = 60;
+
     private readonly AppHost _host;
     private readonly MainViewModel _vm;
     private readonly IDialogService _dialogs;
     private readonly Window _owner;
+    private bool _preparing;
     private bool _running;
     private ConversionProgressWindow? _window;
 
@@ -31,77 +34,89 @@ public sealed class ConversionCoordinator
 
     public async Task ConvertWithPresetAsync(string presetId)
     {
-        if (_running)
+        if (_running || _preparing)
         {
             // 同一时间只允许一个批次；重复触发时把已经在跑的进度窗口带到前台。
             _window?.Activate();
             return;
         }
 
-        var preset = _vm.Settings.ConversionPresets.FirstOrDefault(item => item.Id == presetId);
-        if (preset is null)
+        _preparing = true;
+        ConversionPreset? preset;
+        ConversionPlan plan;
+        List<ConversionResultRowViewModel> rows;
+        List<(ConversionPlanItem Item, ConversionPreset Preset, ConversionResultRowViewModel Row)> initialBatch;
+        try
         {
-            return;
-        }
-
-        var tracks = _vm.SelectedRows.Select(row => row.Track).ToList();
-        if (tracks.Count == 0)
-        {
-            _dialogs.Info("请先在列表中选择要转换的歌曲。");
-            return;
-        }
-
-        var plan = ConversionPlanner.Plan(tracks, preset, File.Exists, _host.Media.ResolvePlayablePath);
-        if (plan.ConflictCount > 0)
-        {
-            var choice = _dialogs.ShowConversionConflict(plan.ConflictCount);
-            switch (choice)
+            preset = _vm.Settings.ConversionPresets.FirstOrDefault(item => item.Id == presetId);
+            if (preset is null)
             {
-                case ConversionConflictChoice.Cancel:
-                    return;
-                case ConversionConflictChoice.OverwriteAll:
-                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Overwrite, File.Exists, _host.Media.ResolvePlayablePath);
-                    break;
-                case ConversionConflictChoice.SkipConflicts:
-                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Skip, File.Exists, _host.Media.ResolvePlayablePath);
-                    break;
-                case ConversionConflictChoice.RenameAll:
-                    ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Rename, File.Exists, _host.Media.ResolvePlayablePath);
-                    break;
+                return;
             }
-        }
 
-        var items = plan.Items.Where(item => !item.Skipped).ToList();
-        if (items.Count == 0)
+            var tracks = _vm.SelectedRows.Select(row => row.Track).ToList();
+            if (tracks.Count == 0)
+            {
+                _dialogs.Info("请先在列表中选择要转换的歌曲。");
+                return;
+            }
+
+            plan = ConversionPlanner.Plan(tracks, preset, File.Exists, _host.Media.ResolvePlayablePath);
+            if (plan.ConflictCount > 0)
+            {
+                var choice = _dialogs.ShowConversionConflict(plan.ConflictCount);
+                switch (choice)
+                {
+                    case ConversionConflictChoice.Cancel:
+                        return;
+                    case ConversionConflictChoice.OverwriteAll:
+                        ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Overwrite, File.Exists, _host.Media.ResolvePlayablePath);
+                        break;
+                    case ConversionConflictChoice.SkipConflicts:
+                        ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Skip, File.Exists, _host.Media.ResolvePlayablePath);
+                        break;
+                    case ConversionConflictChoice.RenameAll:
+                        ConversionPlanner.ApplyConflictPolicy(plan, ConversionConflictPolicy.Rename, File.Exists, _host.Media.ResolvePlayablePath);
+                        break;
+                }
+            }
+
+            var items = plan.Items.Where(item => !item.Skipped).ToList();
+            if (items.Count == 0)
+            {
+                _dialogs.Info("没有可转换的文件。");
+                return;
+            }
+
+            var presetsByPath = await ResolveResamplePresetsAsync(preset, items);
+            if (presetsByPath is null)
+            {
+                _vm.SetStatus("转换已取消。");
+                return;
+            }
+
+            CloseCompletedWindow();
+
+            rows = new List<ConversionResultRowViewModel>(plan.Items.Count);
+            var rowsByItem = new Dictionary<ConversionPlanItem, ConversionResultRowViewModel>();
+            foreach (var planItem in plan.Items)
+            {
+                var row = new ConversionResultRowViewModel(planItem);
+                rows.Add(row);
+                rowsByItem[planItem] = row;
+            }
+
+            initialBatch = items
+                .Select(item => (
+                    Item: item,
+                    Preset: presetsByPath.TryGetValue(item.Track.Path, out var resolvedPreset) ? resolvedPreset : preset,
+                    Row: rowsByItem[item]))
+                .ToList();
+        }
+        finally
         {
-            _dialogs.Info("没有可转换的文件。");
-            return;
+            _preparing = false;
         }
-
-        var presetsByPath = await ResolveResamplePresetsAsync(preset, items);
-        if (presetsByPath is null)
-        {
-            _vm.SetStatus("转换已取消。");
-            return;
-        }
-
-        CloseCompletedWindow();
-
-        var rows = new List<ConversionResultRowViewModel>(plan.Items.Count);
-        var rowsByItem = new Dictionary<ConversionPlanItem, ConversionResultRowViewModel>();
-        foreach (var planItem in plan.Items)
-        {
-            var row = new ConversionResultRowViewModel(planItem);
-            rows.Add(row);
-            rowsByItem[planItem] = row;
-        }
-
-        var initialBatch = items
-            .Select(item => (
-                Item: item,
-                Preset: presetsByPath.TryGetValue(item.Track.Path, out var resolvedPreset) ? resolvedPreset : preset,
-                Row: rowsByItem[item]))
-            .ToList();
 
         var window = new ConversionProgressWindow(preset.Name, rows) { Owner = _owner };
         CancellationTokenSource? batchCts = null;
@@ -113,7 +128,7 @@ public sealed class ConversionCoordinator
         onCancelRequested = (_, _) => batchCts?.Cancel();
         onRetryFailedRequested = async (_, _) =>
         {
-            if (_running || failedItems.Count == 0)
+            if (_running || _preparing || failedItems.Count == 0)
             {
                 return;
             }
@@ -185,6 +200,7 @@ public sealed class ConversionCoordinator
         var results = new List<(ConversionPlanItem Item, ConversionPreset Preset, ConversionResultRowViewModel Row, ConversionResult Result)>(batch.Count);
         var fractions = new double[batch.Count];
         var completedCount = 0;
+        var lastReportTick = 0L;
         var progressGate = new object();
         var parallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
         var cancelled = false;
@@ -205,14 +221,24 @@ public sealed class ConversionCoordinator
                 {
                     double overall;
                     int done;
+                    var shouldDispatch = false;
+                    var now = Environment.TickCount64;
                     lock (progressGate)
                     {
                         fractions[currentIndex] = report.Fraction >= 0 ? Math.Clamp(report.Fraction, 0, 1) : 0;
                         overall = batch.Count > 0 ? fractions.Sum() / batch.Count : 0;
                         done = completedCount;
+                        if (report.Stage == ConversionStage.Done || now - lastReportTick >= ProgressReportIntervalMs)
+                        {
+                            lastReportTick = now;
+                            shouldDispatch = true;
+                        }
                     }
 
-                    window.ReportBatch(done, batch.Count, overall, fileName, report.Stage, report.Detail);
+                    if (shouldDispatch)
+                    {
+                        window.ReportBatch(done, batch.Count, overall, fileName, report.Stage, report.Detail);
+                    }
                 });
 
                 var result = await _host.Converter.ConvertAsync(
@@ -229,6 +255,7 @@ public sealed class ConversionCoordinator
                     completedCount++;
                     doneAfter = completedCount;
                     overallAfter = batch.Count > 0 ? fractions.Sum() / batch.Count : 1.0;
+                    lastReportTick = Environment.TickCount64;
                 }
 
                 _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.ApplyResult(result)));

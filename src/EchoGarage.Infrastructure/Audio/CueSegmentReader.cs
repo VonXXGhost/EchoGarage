@@ -14,6 +14,8 @@ public sealed class CueSegmentReader : ISampleAudioReader
     private readonly ISampleAudioReader _inner;
     private readonly TimeSpan _start;
     private readonly TimeSpan _end;
+    private readonly long _totalFrames;
+    private long _remainingFrames;
     private bool _disposed;
 
     public CueSegmentReader(ISampleAudioReader inner, TimeSpan start, TimeSpan duration)
@@ -27,6 +29,8 @@ public sealed class CueSegmentReader : ISampleAudioReader
             _end = _start;
         }
 
+        _totalFrames = ComputeFrames(_end - _start, inner.WaveFormat.SampleRate);
+        _remainingFrames = _totalFrames;
         _inner.CurrentTime = _start;
     }
 
@@ -47,27 +51,47 @@ public sealed class CueSegmentReader : ISampleAudioReader
         {
             var target = value < TimeSpan.Zero ? TimeSpan.Zero : value > TotalTime ? TotalTime : value;
             _inner.CurrentTime = _start + target;
+            var targetFrames = ComputeFrames(target, WaveFormat.SampleRate);
+            _remainingFrames = Math.Max(0L, _totalFrames - targetFrames);
         }
     }
 
     public int Read(float[] buffer, int offset, int count)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var remaining = TotalTime - CurrentTime;
-        if (remaining <= TimeSpan.Zero)
+        if (_remainingFrames <= 0 || count <= 0)
         {
             return 0;
         }
 
-        var remainingSamples = (long)Math.Ceiling(remaining.TotalSeconds * WaveFormat.SampleRate) *
-                               WaveFormat.Channels;
-        if (remainingSamples <= 0)
-        {
-            return 0;
-        }
-
+        var channels = Math.Max(1, WaveFormat.Channels);
+        var remainingSamples = _remainingFrames > long.MaxValue / channels
+            ? long.MaxValue
+            : _remainingFrames * channels;
         var allowed = (int)Math.Min(count, remainingSamples);
-        return _inner.Read(buffer, offset, allowed);
+        allowed -= allowed % channels;
+        if (allowed <= 0)
+        {
+            return 0;
+        }
+
+        var read = _inner.Read(buffer, offset, allowed);
+        if (read > 0)
+        {
+            _remainingFrames = Math.Max(0L, _remainingFrames - (read / channels));
+        }
+
+        return read;
+    }
+
+    private static long ComputeFrames(TimeSpan span, int sampleRate)
+    {
+        if (span <= TimeSpan.Zero || sampleRate <= 0)
+        {
+            return 0;
+        }
+
+        return (long)Math.Round(span.TotalSeconds * sampleRate, MidpointRounding.AwayFromZero);
     }
 
     public void Dispose()

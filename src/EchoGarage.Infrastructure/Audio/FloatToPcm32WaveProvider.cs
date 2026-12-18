@@ -15,7 +15,7 @@ internal sealed class FloatToPcm32WaveProvider : IWaveProvider
     private readonly int _validBits;
     private readonly int _shift;
     private readonly double _scale;
-    private readonly float[] _samples = new float[2048];
+    private float[] _samples = new float[2048];
     private int _sampleCount;
     private int _sampleIndex;
 
@@ -33,12 +33,22 @@ internal sealed class FloatToPcm32WaveProvider : IWaveProvider
     public int Read(byte[] buffer, int offset, int count)
     {
         var requestedSamples = count / BytesPerSample;
+        if (requestedSamples <= 0)
+        {
+            return 0;
+        }
+
         var written = 0;
         while (written < requestedSamples)
         {
             if (_sampleIndex >= _sampleCount)
             {
-                var want = Math.Min(_samples.Length, requestedSamples - written);
+                var want = requestedSamples - written;
+                if (_samples.Length < want)
+                {
+                    _samples = new float[want];
+                }
+
                 _sampleCount = _source.Read(_samples, 0, want);
                 _sampleIndex = 0;
                 if (_sampleCount <= 0)
@@ -61,6 +71,11 @@ internal sealed class FloatToPcm32WaveProvider : IWaveProvider
 
     private int ToPcm32(float sample)
     {
+        if (!float.IsFinite(sample))
+        {
+            return 0;
+        }
+
         var clamped = Math.Clamp(sample, -1f, 1f);
         var value = (int)Math.Round(clamped * _scale);
         return value << _shift;

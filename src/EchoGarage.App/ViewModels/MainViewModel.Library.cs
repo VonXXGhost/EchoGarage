@@ -11,11 +11,14 @@ namespace EchoGarage.App.ViewModels;
 public sealed partial class MainViewModel
 {
     private readonly DispatcherTimer _watcherTimer;
+    private readonly SemaphoreSlim _librarySyncGate = new(1, 1);
     private readonly HashSet<string> _pendingWatchPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pendingRescanFolders = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pendingDeletedDirChecks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _suppressedWatchPaths = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _scanCts;
+    private bool _isProcessingWatchedChanges;
+    private bool _libraryScanPending;
     private bool _refreshingTracks;
     private DateTime _lastTrackRefreshUtc = DateTime.MinValue;
 
@@ -43,7 +46,7 @@ public sealed partial class MainViewModel
 
         try
         {
-            var existingFolders = await _host.LibraryRepository.GetFoldersAsync();
+            var existingFolders = await Task.Run(() => _host.LibraryRepository.GetFoldersAsync());
             var overlapping = existingFolders.FirstOrDefault(f => PathUtil.FoldersOverlap(f.Path, folder));
             if (overlapping is not null &&
                 !_dialogs.Confirm($"该文件夹与媒体库中已有的目录重叠：\n{overlapping.Path}\n\n重叠会导致同一批文件被重复扫描，仍要添加吗？"))
@@ -51,7 +54,7 @@ public sealed partial class MainViewModel
                 return;
             }
 
-            var added = await _host.LibraryRepository.AddFolderAsync(folder);
+            var added = await Task.Run(() => _host.LibraryRepository.AddFolderAsync(folder));
             await ReloadSourcesAsync();
             var node = Sources.FirstOrDefault(s => s.Kind == SourceKind.Folder && s.Folder?.Id == added.Id);
             if (node is not null)
@@ -59,8 +62,14 @@ public sealed partial class MainViewModel
                 await SelectSourceAsync(node);
             }
 
+            var updatedFolders = await Task.Run(() => _host.LibraryRepository.GetFoldersAsync());
+            if (_isDisposed)
+            {
+                return;
+            }
+
             _host.Watcher.Stop();
-            _host.Watcher.Start(await _host.LibraryRepository.GetFoldersAsync());
+            _host.Watcher.Start(updatedFolders);
             await ScanFolderAsync(added);
         }
         catch (Exception ex)
@@ -78,114 +87,195 @@ public sealed partial class MainViewModel
 
     private async Task ScanLibraryAsync(bool silent, bool repair = false)
     {
-        if (IsScanning)
+        if (_isDisposed || IsScanning || _libraryScanPending)
         {
             return;
         }
 
-        var folders = await _host.LibraryRepository.GetFoldersAsync();
-        if (folders.Count == 0)
-        {
-            if (!silent)
-            {
-                SetStatus("媒体库还没有文件夹，请先添加");
-            }
-
-            return;
-        }
-
-        IsScanning = true;
-        IsBusy = true;
-        if (repair)
-        {
-            SetStatus("正在修复媒体库标签…");
-        }
-
-        _scanCts?.Dispose();
-        _scanCts = new CancellationTokenSource();
-        var token = _scanCts.Token;
+        _libraryScanPending = true;
+        await _librarySyncGate.WaitAsync();
         try
         {
-            var progress = new Progress<ScanProgress>(p =>
+            if (_isDisposed)
             {
-                ScanProgress = p.Percent;
-                if (!string.IsNullOrEmpty(p.CurrentFile))
+                return;
+            }
+
+            var folders = await Task.Run(() => _host.LibraryRepository.GetFoldersAsync());
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            if (folders.Count == 0)
+            {
+                if (!silent)
                 {
-                    SetStatus($"扫描中 {p.Processed}/{p.Total}：{MediaPath.DisplayFileName(p.CurrentFile)}");
+                    SetStatus("媒体库还没有文件夹，请先添加");
                 }
-            });
 
-            var changedTracks = 0;
-            foreach (var folder in folders)
-            {
-                token.ThrowIfCancellationRequested();
-                var result = await _host.Scanner.ScanFolderAsync(folder, progress, token);
-                changedTracks += result.Added + result.Removed;
-                _host.Logger.Info($"Folder scan {folder.Path}: +{result.Added}/-{result.Removed} in {result.Elapsed.TotalSeconds:F1}s");
+                return;
             }
 
-            // 扫描没有实际变化时不要重载列表：重启后的首次扫描通常什么也没变，
-            // 重载会把启动时已经定位好的选中行滚出可视区域（还会白白重建一次列表）。
-            if (changedTracks > 0)
-            {
-                await ReloadSourcesAsync();
-                await RefreshCurrentSourceAsync(preserveSelection: true);
-            }
-            else
-            {
-                _host.Logger.Debug("Library scan found no changes; keeping the current list");
-            }
-
-            SetStatus(repair ? "媒体库标签已修复" : "媒体库扫描完成");
+            IsScanning = true;
+            IsBusy = true;
             if (repair)
             {
-                _host.Logger.Info("Metadata repair scan completed.");
+                SetStatus("正在修复媒体库标签…");
             }
-        }
-        catch (OperationCanceledException)
-        {
-            SetStatus("扫描已取消");
-        }
-        catch (Exception ex)
-        {
-            _host.Logger.Error("Library scan failed", ex);
-            SetStatus($"扫描失败：{ex.Message}");
+
+            var cts = new CancellationTokenSource();
+            var token = cts.Token;
+            SafeCancel(Interlocked.Exchange(ref _scanCts, cts));
+            try
+            {
+                var progress = new Progress<ScanProgress>(p =>
+                {
+                    if (_isDisposed || token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    ScanProgress = p.Percent;
+                    if (!string.IsNullOrEmpty(p.CurrentFile))
+                    {
+                        SetStatus($"扫描中 {p.Processed}/{p.Total}：{MediaPath.DisplayFileName(p.CurrentFile)}");
+                    }
+                });
+
+                var changedTracks = 0;
+                foreach (var folder in folders)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var result = await Task.Run(() => _host.Scanner.ScanFolderAsync(folder, progress, token), token);
+                    changedTracks += result.Added + result.Removed;
+                    _host.Logger.Info($"Folder scan {folder.Path}: +{result.Added}/-{result.Removed} in {result.Elapsed.TotalSeconds:F1}s");
+                }
+
+                if (_isDisposed)
+                {
+                    return;
+                }
+
+                // 扫描没有实际变化时不要重载列表：重启后的首次扫描通常什么也没变，
+                // 重载会把启动时已经定位好的选中行滚出可视区域（还会白白重建一次列表）。
+                if (changedTracks > 0)
+                {
+                    await ReloadSourcesAsync();
+                    await RefreshCurrentSourceAsync(preserveSelection: true);
+                }
+                else
+                {
+                    _host.Logger.Debug("Library scan found no changes; keeping the current list");
+                }
+
+                SetStatus(repair ? "媒体库标签已修复" : "媒体库扫描完成");
+                if (repair)
+                {
+                    _host.Logger.Info("Metadata repair scan completed.");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (!_isDisposed)
+                {
+                    SetStatus("扫描已取消");
+                }
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Error("Library scan failed", ex);
+                if (!_isDisposed)
+                {
+                    SetStatus($"扫描失败：{ex.Message}");
+                }
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _scanCts, null, cts);
+                cts.Dispose();
+                IsScanning = false;
+                IsBusy = false;
+                ScanProgress = 0;
+            }
         }
         finally
         {
-            IsScanning = false;
-            IsBusy = false;
-            ScanProgress = 0;
+            _libraryScanPending = false;
+            _librarySyncGate.Release();
         }
     }
 
     private async Task ScanFolderAsync(LibraryFolder folder)
     {
-        IsScanning = true;
-        var progress = new Progress<ScanProgress>(p =>
+        if (_isDisposed)
         {
-            ScanProgress = p.Percent;
-            if (!string.IsNullOrEmpty(p.CurrentFile))
-            {
-                SetStatus($"导入中 {p.Processed}/{p.Total}");
-            }
-        });
+            return;
+        }
+
+        await _librarySyncGate.WaitAsync();
         try
         {
-            var result = await _host.Scanner.ScanFolderAsync(folder, progress, CancellationToken.None);
-            await ReloadSourcesAsync();
-            await RefreshCurrentSourceAsync(preserveSelection: true);
-            SetStatus($"已导入 {result.Added} 首歌曲（{result.Elapsed.TotalSeconds:F1} 秒）");
-        }
-        catch (Exception ex)
-        {
-            _host.Logger.Error($"Scanning {folder.Path} failed", ex);
-            SetStatus($"扫描失败：{ex.Message}");
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            IsScanning = true;
+            var cts = new CancellationTokenSource();
+            var token = cts.Token;
+            SafeCancel(Interlocked.Exchange(ref _scanCts, cts));
+            var progress = new Progress<ScanProgress>(p =>
+            {
+                if (_isDisposed || token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                ScanProgress = p.Percent;
+                if (!string.IsNullOrEmpty(p.CurrentFile))
+                {
+                    SetStatus($"导入中 {p.Processed}/{p.Total}");
+                }
+            });
+            try
+            {
+                var result = await Task.Run(() => _host.Scanner.ScanFolderAsync(folder, progress, token), token);
+                if (_isDisposed)
+                {
+                    return;
+                }
+
+                await ReloadSourcesAsync();
+                await RefreshCurrentSourceAsync(preserveSelection: true);
+                SetStatus($"已导入 {result.Added} 首歌曲（{result.Elapsed.TotalSeconds:F1} 秒）");
+            }
+            catch (OperationCanceledException)
+            {
+                if (!_isDisposed)
+                {
+                    SetStatus("扫描已取消");
+                }
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Error($"Scanning {folder.Path} failed", ex);
+                if (!_isDisposed)
+                {
+                    SetStatus($"扫描失败：{ex.Message}");
+                }
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _scanCts, null, cts);
+                cts.Dispose();
+                IsScanning = false;
+                ScanProgress = 0;
+            }
         }
         finally
         {
-            IsScanning = false;
-            ScanProgress = 0;
+            _librarySyncGate.Release();
         }
     }
 
@@ -230,6 +320,11 @@ public sealed partial class MainViewModel
 
     private void OnLibraryFileChanged(object? sender, LibraryTrackChangedEventArgs e)
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         lock (_pendingWatchPaths)
         {
             switch (e.Kind)
@@ -260,35 +355,118 @@ public sealed partial class MainViewModel
             }
         }
 
-        _dispatcher.BeginInvoke(new Action(() =>
+        try
         {
-            _watcherTimer.Stop();
-            _watcherTimer.Start();
-        }), DispatcherPriority.Background);
+            _dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_isDisposed)
+                {
+                    return;
+                }
+
+                _watcherTimer.Stop();
+                _watcherTimer.Start();
+            }), DispatcherPriority.Background);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Debug($"Scheduling watcher tick failed: {ex.Message}");
+        }
     }
 
     private void OnWatcherTick(object? sender, EventArgs e)
     {
-        _watcherTimer.Stop();
-        List<string> paths;
-        List<string> rescanFolders;
-        List<string> deletedDirChecks;
-        lock (_pendingWatchPaths)
-        {
-            paths = _pendingWatchPaths.ToList();
-            rescanFolders = _pendingRescanFolders.ToList();
-            deletedDirChecks = _pendingDeletedDirChecks.ToList();
-            _pendingWatchPaths.Clear();
-            _pendingRescanFolders.Clear();
-            _pendingDeletedDirChecks.Clear();
-        }
-
-        if (paths.Count == 0 && rescanFolders.Count == 0 && deletedDirChecks.Count == 0)
+        if (_isDisposed)
         {
             return;
         }
 
-        _ = ProcessWatchedChangesAsync(paths, rescanFolders, deletedDirChecks);
+        _watcherTimer.Stop();
+        if (_isProcessingWatchedChanges)
+        {
+            // Keep newly arrived events coalesced in _pending* sets; the active pass drains them.
+            return;
+        }
+
+        _ = DrainWatchedChangesAsync();
+    }
+
+    private async Task DrainWatchedChangesAsync()
+    {
+        if (_isProcessingWatchedChanges || _isDisposed)
+        {
+            return;
+        }
+
+        _isProcessingWatchedChanges = true;
+        try
+        {
+            while (!_isDisposed)
+            {
+                await _librarySyncGate.WaitAsync();
+                try
+                {
+                    if (_isDisposed)
+                    {
+                        return;
+                    }
+
+                    List<string> paths;
+                    List<string> rescanFolders;
+                    List<string> deletedDirChecks;
+                    lock (_pendingWatchPaths)
+                    {
+                        paths = _pendingWatchPaths.ToList();
+                        rescanFolders = _pendingRescanFolders.ToList();
+                        deletedDirChecks = _pendingDeletedDirChecks.ToList();
+                        _pendingWatchPaths.Clear();
+                        _pendingRescanFolders.Clear();
+                        _pendingDeletedDirChecks.Clear();
+                    }
+
+                    if (paths.Count == 0 && rescanFolders.Count == 0 && deletedDirChecks.Count == 0)
+                    {
+                        return;
+                    }
+
+                    await ProcessWatchedChangesAsync(paths, rescanFolders, deletedDirChecks);
+                }
+                finally
+                {
+                    _librarySyncGate.Release();
+                }
+
+                lock (_pendingWatchPaths)
+                {
+                    if (_pendingWatchPaths.Count == 0 &&
+                        _pendingRescanFolders.Count == 0 &&
+                        _pendingDeletedDirChecks.Count == 0)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _isProcessingWatchedChanges = false;
+            if (!_isDisposed)
+            {
+                var hasPending = false;
+                lock (_pendingWatchPaths)
+                {
+                    hasPending = _pendingWatchPaths.Count > 0 ||
+                                 _pendingRescanFolders.Count > 0 ||
+                                 _pendingDeletedDirChecks.Count > 0;
+                }
+
+                if (hasPending)
+                {
+                    _watcherTimer.Stop();
+                    _watcherTimer.Start();
+                }
+            }
+        }
     }
 
     private async Task ProcessWatchedChangesAsync(
@@ -298,68 +476,49 @@ public sealed partial class MainViewModel
     {
         try
         {
-            var folders = await _host.LibraryRepository.GetFoldersAsync();
-            var foldersToScan = new Dictionary<long, LibraryFolder>();
-            foreach (var rescanPath in rescanPaths)
+            var currentPlayingPath = CurrentRow?.Track.Path;
+            var outcome = await Task.Run(async () =>
             {
-                var folder = folders.FirstOrDefault(f =>
-                    PathUtil.IsUnderFolder(rescanPath, f.Path) ||
-                    string.Equals(rescanPath, f.Path, StringComparison.OrdinalIgnoreCase));
-                if (folder is not null)
+                var folders = await _host.LibraryRepository.GetFoldersAsync();
+                var foldersToScan = new Dictionary<long, LibraryFolder>();
+                foreach (var rescanPath in rescanPaths)
                 {
-                    foldersToScan[folder.Id] = folder;
-                }
-            }
-
-            foreach (var dirPath in deletedDirChecks)
-            {
-                var tracked = await _host.LibraryRepository.GetTracksInDirectoryAsync(dirPath);
-                if (tracked.Count == 0)
-                {
-                    continue;
+                    var folder = folders.FirstOrDefault(f =>
+                        PathUtil.IsUnderFolder(rescanPath, f.Path) ||
+                        string.Equals(rescanPath, f.Path, StringComparison.OrdinalIgnoreCase));
+                    if (folder is not null)
+                    {
+                        foldersToScan[folder.Id] = folder;
+                    }
                 }
 
-                var folder = folders.FirstOrDefault(f =>
-                    PathUtil.IsUnderFolder(dirPath, f.Path) ||
-                    string.Equals(dirPath, f.Path, StringComparison.OrdinalIgnoreCase));
-                if (folder is not null)
+                foreach (var dirPath in deletedDirChecks)
                 {
-                    foldersToScan[folder.Id] = folder;
-                }
-            }
+                    var tracked = await _host.LibraryRepository.GetTracksInDirectoryAsync(dirPath);
+                    if (tracked.Count == 0)
+                    {
+                        continue;
+                    }
 
-            // CUE 变化会影响整张专辑：一个 .cue 文件对应多行，单文件重新索引不够，
-            // 直接重扫所在文件夹（增量扫描会跳过未变化的文件）并让缓存重新解析。
-            foreach (var cuePath in paths.Where(PathUtil.IsCueSheet).Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                _host.CueSheets.Invalidate(cuePath);
-                // 分轨波形的缓存戳来自背后的音频文件，CUE 改动本身不会改变音频时间戳，
-                // 因此这里按轨迹编号主动失效，避免继续显示旧的起止区间。
-                for (var trackNumber = 1; trackNumber <= 99; trackNumber++)
-                {
-                    _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
+                    var folder = folders.FirstOrDefault(f =>
+                        PathUtil.IsUnderFolder(dirPath, f.Path) ||
+                        string.Equals(dirPath, f.Path, StringComparison.OrdinalIgnoreCase));
+                    if (folder is not null)
+                    {
+                        foldersToScan[folder.Id] = folder;
+                    }
                 }
 
-                var cueFolder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(cuePath, f.Path));
-                if (cueFolder is not null)
-                {
-                    foldersToScan[cueFolder.Id] = cueFolder;
-                }
-            }
+                var affectedCueSheets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            // 被 CUE 引用的音频文件变化（重新编码 / 替换 / 删除）同样影响整张专辑。
-            // 监听器不能把它当作独立音频索引，否则会出现重复行；改为让对应 CUE 重新解析并重扫文件夹。
-            foreach (var path in paths.Where(p => !PathUtil.IsCueSheet(p)))
-            {
-                var referencedBy = _host.CueSheets.FindCueSheetsForAudio(path);
-                if (referencedBy.Count == 0)
+                // CUE 变化会影响整张专辑：一个 .cue 文件对应多行，单文件重新索引不够，
+                // 直接重扫所在文件夹（增量扫描会跳过未变化的文件）并让缓存重新解析。
+                foreach (var cuePath in paths.Where(PathUtil.IsCueSheet).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    continue;
-                }
-
-                foreach (var cuePath in referencedBy)
-                {
+                    affectedCueSheets.Add(cuePath);
                     _host.CueSheets.Invalidate(cuePath);
+                    // 分轨波形的缓存戳来自背后的音频文件，CUE 改动本身不会改变音频时间戳，
+                    // 因此这里按轨迹编号主动失效，避免继续显示旧的起止区间。
                     for (var trackNumber = 1; trackNumber <= 99; trackNumber++)
                     {
                         _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
@@ -371,83 +530,201 @@ public sealed partial class MainViewModel
                         foldersToScan[cueFolder.Id] = cueFolder;
                     }
                 }
-            }
 
-            var changed = false;
-            var changeCount = 0;
-            foreach (var folder in foldersToScan.Values)
-            {
-                var result = await _host.Scanner.ScanFolderAsync(folder);
-                changeCount += result.Added + result.Updated + result.Removed;
-                changed = true;
-            }
-
-            foreach (var path in paths)
-            {
-                if (PathUtil.IsCueSheet(path))
+                // 被 CUE 引用的音频文件变化（重新编码 / 替换 / 删除）同样影响整张专辑。
+                // 监听器不能把它当作独立音频索引，否则会出现重复行；改为让对应 CUE 重新解析并重扫文件夹。
+                var cueReferencedAudioPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var path in paths.Where(p => !PathUtil.IsCueSheet(p)))
                 {
-                    // 已在上面的文件夹重扫中处理。
-                    continue;
-                }
-
-                if (_host.CueSheets.IsAudioReferencedByCue(path))
-                {
-                    // 属于某张 CUE 专辑的音频：上面已经通过重扫处理，不能按独立文件索引。
-                    continue;
-                }
-
-                if (foldersToScan.Values.Any(f => PathUtil.IsUnderFolder(path, f.Path)))
-                {
-                    continue;
-                }
-
-                var existing = await _host.LibraryRepository.GetTrackByPathAsync(path);
-                _host.Covers?.Invalidate(existing?.CoverKey);
-                _host.CoverImages.Invalidate(existing?.CoverKey);
-                _host.Waveforms.Invalidate(path);
-
-                if (_host.Media.Exists(path))
-                {
-                    var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(path, f.Path));
-                    if (folder is null)
+                    var referencedBy = _host.CueSheets.FindCueSheetsForAudio(path);
+                    if (referencedBy.Count == 0)
                     {
                         continue;
                     }
 
-                    var updated = await _host.Scanner.IndexFileAsync(path, inLibrary: true, folder.Id);
-                    if (updated is not null)
+                    cueReferencedAudioPaths.Add(path);
+                    foreach (var cuePath in referencedBy)
                     {
-                        _host.Covers?.Invalidate(updated.CoverKey);
-                        _host.CoverImages.Invalidate(updated.CoverKey);
-                        if (CurrentRow is { } current &&
-                            string.Equals(current.Track.Path, path, StringComparison.OrdinalIgnoreCase))
+                        affectedCueSheets.Add(cuePath);
+                        _host.CueSheets.Invalidate(cuePath);
+                        for (var trackNumber = 1; trackNumber <= 99; trackNumber++)
                         {
-                            current.UpdateTrack(updated);
-                            UpdateNowPlayingMetadata(current);
-                            BeginNowPlayingCoverLoad(updated);
-                            BeginNowPlayingBpmLoad(updated);
+                            _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
+                        }
+
+                        var cueFolder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(cuePath, f.Path));
+                        if (cueFolder is not null)
+                        {
+                            foldersToScan[cueFolder.Id] = cueFolder;
+                        }
+                    }
+                }
+
+                // 失效受影响 CUE 专辑的封面缓存（例如关联 FLAC 内嵌封面或目录封面随外部修改变化）。
+                if (affectedCueSheets.Count > 0)
+                {
+                    var cueCoverKeys = new HashSet<string>(StringComparer.Ordinal);
+                    var cueDirectories = affectedCueSheets
+                        .Select(System.IO.Path.GetDirectoryName)
+                        .Where(d => !string.IsNullOrWhiteSpace(d))
+                        .Distinct(StringComparer.OrdinalIgnoreCase);
+                    foreach (var dir in cueDirectories)
+                    {
+                        var dirTracks = await _host.LibraryRepository.GetTracksInDirectoryAsync(dir!);
+                        foreach (var track in dirTracks)
+                        {
+                            if (MediaPath.IsCuePath(track.Path) &&
+                                affectedCueSheets.Contains(MediaPath.GetContainerPath(track.Path)) &&
+                                !string.IsNullOrWhiteSpace(track.CoverKey))
+                            {
+                                cueCoverKeys.Add(track.CoverKey);
+                            }
                         }
                     }
 
-                    changed = true;
-                    changeCount++;
+                    foreach (var coverKey in cueCoverKeys)
+                    {
+                        _host.Covers?.Invalidate(coverKey);
+                        _host.CoverImages.Invalidate(coverKey);
+                    }
                 }
-                else
+
+                var changed = false;
+                var changeCount = 0;
+                var updatedTracks = new List<Track>();
+                var missingPaths = new List<string>();
+                var invalidatedGlowKeys = new List<string>();
+
+                foreach (var folder in foldersToScan.Values)
                 {
-                    await _host.LibraryRepository.MarkTrackMissingAsync(path);
+                    var result = await _host.Scanner.ScanFolderAsync(folder);
+                    // Added already counts added+updated rows in LibraryScanner; adding Updated
+                    // would double-count every indexed track.
+                    changeCount += result.Added + result.Removed;
                     changed = true;
-                    changeCount++;
+                }
+
+                foreach (var path in paths)
+                {
+                    if (PathUtil.IsCueSheet(path))
+                    {
+                        // 已在上面的文件夹重扫中处理。
+                        continue;
+                    }
+
+                    if (cueReferencedAudioPaths.Contains(path) || _host.CueSheets.IsAudioReferencedByCue(path))
+                    {
+                        // 属于某张 CUE 专辑的音频：上面已经通过重扫处理，不能按独立文件索引。
+                        continue;
+                    }
+
+                    if (foldersToScan.Values.Any(f => PathUtil.IsUnderFolder(path, f.Path)))
+                    {
+                        continue;
+                    }
+
+                    var existing = await _host.LibraryRepository.GetTrackByPathAsync(path);
+                    if (existing is not null)
+                    {
+                        invalidatedGlowKeys.Add(BuildGlowCacheKey(existing));
+                    }
+
+                    _host.Covers?.Invalidate(existing?.CoverKey);
+                    _host.CoverImages.Invalidate(existing?.CoverKey);
+                    _host.Waveforms.Invalidate(path);
+
+                    if (_host.Media.Exists(path))
+                    {
+                        var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(path, f.Path));
+                        if (folder is null)
+                        {
+                            continue;
+                        }
+
+                        var updated = await _host.Scanner.IndexFileAsync(path, inLibrary: true, folder.Id);
+                        if (updated is not null)
+                        {
+                            _host.Covers?.Invalidate(updated.CoverKey);
+                            _host.CoverImages.Invalidate(updated.CoverKey);
+                            updatedTracks.Add(updated);
+                        }
+
+                        changed = true;
+                        changeCount++;
+                    }
+                    else
+                    {
+                        await _host.LibraryRepository.MarkTrackMissingAsync(path);
+                        missingPaths.Add(path);
+                        changed = true;
+                        changeCount++;
+                    }
+                }
+
+                Track? refreshedCurrentCue = null;
+                if (!string.IsNullOrEmpty(currentPlayingPath) &&
+                    MediaPath.IsCuePath(currentPlayingPath) &&
+                    affectedCueSheets.Contains(MediaPath.GetContainerPath(currentPlayingPath)))
+                {
+                    refreshedCurrentCue = await _host.LibraryRepository.GetTrackByPathAsync(currentPlayingPath);
+                    if (refreshedCurrentCue is not null)
+                    {
+                        _host.Covers?.Invalidate(refreshedCurrentCue.CoverKey);
+                        _host.CoverImages.Invalidate(refreshedCurrentCue.CoverKey);
+                    }
+                }
+
+                return (changed, changeCount, updatedTracks, missingPaths, invalidatedGlowKeys, refreshedCurrentCue);
+            });
+
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            foreach (var glowKey in outcome.invalidatedGlowKeys)
+            {
+                _host.NowPlayingGlow.Forget(glowKey);
+            }
+
+            if (outcome.missingPaths.Count > 0)
+            {
+                RemovePathsFromQueue(outcome.missingPaths);
+            }
+
+            foreach (var updated in outcome.updatedTracks)
+            {
+                UpdateQueuedTrackMetadata(updated);
+                if (CurrentRow is { } current &&
+                    string.Equals(current.Track.Path, updated.Path, StringComparison.OrdinalIgnoreCase))
+                {
+                    _host.NowPlayingGlow.Forget(BuildGlowCacheKey(current.Track));
+                    current.UpdateTrack(updated);
+                    UpdateNowPlayingMetadata(current);
+                    BeginNowPlayingCoverLoad(updated);
+                    BeginNowPlayingBpmLoad(updated);
                 }
             }
 
-            if (changed)
+            if (outcome.refreshedCurrentCue is { } refreshedCue &&
+                CurrentRow is { } currentCueRow &&
+                string.Equals(currentCueRow.Track.Path, refreshedCue.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                _host.NowPlayingGlow.Forget(BuildGlowCacheKey(currentCueRow.Track));
+                currentCueRow.UpdateTrack(refreshedCue);
+                UpdateNowPlayingMetadata(currentCueRow);
+                BeginNowPlayingCoverLoad(refreshedCue);
+                BeginNowPlayingBpmLoad(refreshedCue);
+            }
+
+            if (outcome.changed)
             {
                 _host.TagSuggestions.Invalidate();
                 await ReloadSourcesAsync();
                 await RefreshCurrentSourceAsync(preserveSelection: true);
-                _host.Logger.Info($"Library synchronized after external change(s): {changeCount} item(s).");
-                SetStatus(changeCount > 0
-                    ? $"媒体库已同步：{changeCount} 个文件变化"
+                _host.Logger.Info($"Library synchronized after external change(s): {outcome.changeCount} item(s).");
+                SetStatus(outcome.changeCount > 0
+                    ? $"媒体库已同步：{outcome.changeCount} 个文件变化"
                     : "媒体库已重新同步");
             }
         }
@@ -459,47 +736,86 @@ public sealed partial class MainViewModel
 
     public async Task RefreshCurrentSourceAsync(bool preserveSelection = false)
     {
-        if (SelectedSource is null)
+        if (SelectedSource is null || _isDisposed)
         {
             return;
         }
 
-        var selectedRowPath = preserveSelection ? SelectedRow?.Track.Path : null;
-        var selectedPaths = preserveSelection
-            ? Tracks.Where(t => IsRowSelected(t)).Select(t => t.Track.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : null;
-        // SelectedRow is normally also flagged in SelectedRows, but startup restoration assigns
-        // it directly before the controls have synchronized, so preserve it explicitly.
-        if (selectedPaths is not null && selectedRowPath is not null)
+        await _selectionGate.WaitAsync();
+        try
         {
-            selectedPaths.Add(selectedRowPath);
-        }
-
-        var source = SelectedSource;
-        var loadStopwatch = Stopwatch.StartNew();
-        var tracks = await LoadTracksForSourceAsync(source);
-        var databaseMilliseconds = loadStopwatch.Elapsed.TotalMilliseconds;
-
-        // The user may have switched to another source while the rows were loading; applying the
-        // old rows now would overwrite the newly selected list.
-        if (!IsSameSource(source, SelectedSource))
-        {
-            return;
-        }
-
-        await ApplyTracksAsync(tracks, source, databaseMilliseconds: databaseMilliseconds);
-        if (selectedPaths is { Count: > 0 })
-        {
-            foreach (var row in Tracks.Where(r => selectedPaths.Contains(r.Track.Path)))
+            if (_isDisposed || SelectedSource is null)
             {
-                row.IsSelected = true;
+                return;
+            }
+
+            var source = SelectedSource;
+            var loadVersion = Interlocked.Increment(ref _sourceLoadVersion);
+
+            var selectedRowPath = preserveSelection ? SelectedRow?.Track.Path : null;
+            var selectedPaths = preserveSelection
+                ? Tracks.Where(t => IsRowSelected(t)).Select(t => t.Track.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : null;
+            // SelectedRow is normally also flagged in SelectedRows, but startup restoration assigns
+            // it directly before the controls have synchronized, so preserve it explicitly.
+            if (selectedPaths is not null && selectedRowPath is not null)
+            {
+                selectedPaths.Add(selectedRowPath);
+            }
+
+            var loadStopwatch = Stopwatch.StartNew();
+            var tracks = await Task.Run(() => LoadTracksForSourceAsync(source));
+            var databaseMilliseconds = loadStopwatch.Elapsed.TotalMilliseconds;
+
+            // The user may have switched to another source while the rows were loading; applying the
+            // old rows now would overwrite the newly selected list.
+            if (_isDisposed ||
+                loadVersion != Volatile.Read(ref _sourceLoadVersion) ||
+                !IsSameSource(source, SelectedSource))
+            {
+                return;
+            }
+
+            var applied = await ApplyTracksAsync(
+                tracks,
+                source,
+                databaseMilliseconds: databaseMilliseconds,
+                expectedLoadVersion: loadVersion);
+            if (!applied || _isDisposed)
+            {
+                return;
+            }
+
+            var restoredAny = false;
+            if (selectedPaths is { Count: > 0 })
+            {
+                foreach (var row in Tracks.Where(r => selectedPaths.Contains(r.Track.Path)))
+                {
+                    row.IsSelected = true;
+                    SelectedRows.Add(row);
+                    restoredAny = true;
+                }
+            }
+
+            if (selectedRowPath is not null)
+            {
+                SelectedRow = Tracks.FirstOrDefault(r =>
+                    string.Equals(r.Track.Path, selectedRowPath, StringComparison.OrdinalIgnoreCase));
+                if (SelectedRow is not null && SelectedRows.Add(SelectedRow))
+                {
+                    SelectedRow.IsSelected = true;
+                    restoredAny = true;
+                }
+            }
+
+            if (preserveSelection && (restoredAny || SelectedRow is not null))
+            {
+                SelectedRowsRestored?.Invoke(this, EventArgs.Empty);
             }
         }
-
-        if (selectedRowPath is not null)
+        finally
         {
-            SelectedRow = Tracks.FirstOrDefault(r =>
-                string.Equals(r.Track.Path, selectedRowPath, StringComparison.OrdinalIgnoreCase));
+            _selectionGate.Release();
         }
     }
 
@@ -523,18 +839,39 @@ public sealed partial class MainViewModel
             return;
         }
 
+        var watcherRunning = _host.Watcher.IsRunning;
+        var source = SelectedSource;
+        // Skip tracks inside library folders when FileSystemWatcher is actively watching them:
+        // scanning thousands of watched library rows with FileInfo on every Alt-Tab or playlist
+        // switch causes unnecessary disk I/O. Focus on external (non-library) playlist tracks.
+        var rows = watcherRunning
+            ? Tracks.Where(r => !r.Track.IsInLibrary).ToList()
+            : Tracks.ToList();
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
         _refreshingTracks = true;
         _lastTrackRefreshUtc = now;
         try
         {
-            var source = SelectedSource;
-            var rows = Tracks.ToList();
             // FileInfo lookups and tag reads must not block the UI thread for large playlists.
             var changed = await Task.Run(async () =>
             {
                 var count = 0;
+                // Cache FileInfo stamps per CUE sheet and referenced audio path so a 15-track CUE
+                // album stats its .cue and audio container only once instead of 15 times.
+                var cueFileStampCache = new Dictionary<string, (bool Exists, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
+                var audioFileStampCache = new Dictionary<string, (bool Exists, long Length, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
+
                 foreach (var row in rows)
                 {
+                    if (_isDisposed)
+                    {
+                        break;
+                    }
+
                     var track = row.Track;
                     long fileSize;
                     DateTime modifiedAtUtc;
@@ -548,25 +885,49 @@ public sealed partial class MainViewModel
                             continue;
                         }
 
-                        try
+                        var containerPath = MediaPath.GetContainerPath(track.Path);
+                        if (!cueFileStampCache.TryGetValue(containerPath, out var cueStamp))
                         {
-                            var audioInfo = new FileInfo(container.AudioPath);
-                            var cueInfo = new FileInfo(MediaPath.GetContainerPath(track.Path));
-                            if (!audioInfo.Exists || !cueInfo.Exists)
+                            try
                             {
-                                continue;
+                                var cueInfo = new FileInfo(containerPath);
+                                cueStamp = (cueInfo.Exists, cueInfo.Exists ? cueInfo.LastWriteTimeUtc : DateTime.MinValue);
+                            }
+                            catch
+                            {
+                                cueStamp = (false, DateTime.MinValue);
                             }
 
-                            fileSize = audioInfo.Length;
-                            modifiedAtUtc = audioInfo.LastWriteTimeUtc > cueInfo.LastWriteTimeUtc
-                                ? audioInfo.LastWriteTimeUtc
-                                : cueInfo.LastWriteTimeUtc;
-                            cueMetadataChanged = HasCueMetadataChanged(track, container);
+                            cueFileStampCache[containerPath] = cueStamp;
                         }
-                        catch
+
+                        if (!audioFileStampCache.TryGetValue(container.AudioPath, out var audioStamp))
+                        {
+                            try
+                            {
+                                var audioInfo = new FileInfo(container.AudioPath);
+                                audioStamp = audioInfo.Exists
+                                    ? (true, audioInfo.Length, audioInfo.LastWriteTimeUtc)
+                                    : (false, 0, DateTime.MinValue);
+                            }
+                            catch
+                            {
+                                audioStamp = (false, 0, DateTime.MinValue);
+                            }
+
+                            audioFileStampCache[container.AudioPath] = audioStamp;
+                        }
+
+                        if (!audioStamp.Exists || !cueStamp.Exists)
                         {
                             continue;
                         }
+
+                        fileSize = audioStamp.Length;
+                        modifiedAtUtc = audioStamp.LastWriteUtc > cueStamp.LastWriteUtc
+                            ? audioStamp.LastWriteUtc
+                            : cueStamp.LastWriteUtc;
+                        cueMetadataChanged = HasCueMetadataChanged(track, container);
                     }
                     else
                     {
@@ -596,12 +957,19 @@ public sealed partial class MainViewModel
 
                     try
                     {
-                        if (MediaPath.IsCuePath(track.Path))
+                        _host.NowPlayingGlow.Forget(BuildGlowCacheKey(track));
+                        _host.Covers?.Invalidate(track.CoverKey);
+                        _host.CoverImages.Invalidate(track.CoverKey);
+                        _host.Waveforms.Invalidate(track.Path);
+
+                        var updated = await _host.Scanner.IndexFileAsync(track.Path, track.IsInLibrary, track.FolderId);
+                        if (updated is not null &&
+                            !string.Equals(updated.CoverKey, track.CoverKey, StringComparison.Ordinal))
                         {
-                            _host.Waveforms.Invalidate(track.Path);
+                            _host.Covers?.Invalidate(updated.CoverKey);
+                            _host.CoverImages.Invalidate(updated.CoverKey);
                         }
 
-                        await _host.Scanner.IndexFileAsync(track.Path, track.IsInLibrary, track.FolderId);
                         count++;
                     }
                     catch (Exception ex)
@@ -613,7 +981,7 @@ public sealed partial class MainViewModel
                 return count;
             });
 
-            if (changed > 0 && IsSameSource(source, SelectedSource))
+            if (!_isDisposed && changed > 0 && IsSameSource(source, SelectedSource))
             {
                 await RefreshCurrentSourceAsync(preserveSelection: true);
                 _host.Logger.Info($"Refreshed metadata for {changed} track(s) from disk.");
@@ -670,25 +1038,128 @@ public sealed partial class MainViewModel
         var isCurrentPlaylist = SelectedSource?.Kind == SourceKind.Playlist && SelectedSource.Playlist is not null;
         var targetPlaylist = isCurrentPlaylist
             ? SelectedSource!.Playlist
-            : await _host.PlaylistRepository.GetDefaultPlaylistAsync();
+            : await Task.Run(() => _host.PlaylistRepository.GetDefaultPlaylistAsync());
         if (targetPlaylist is null)
         {
             SetStatus("找不到默认播放列表");
             return;
         }
 
-        IReadOnlyList<string> files;
-        var skippedExisting = 0;
-        if (skipExisting)
+        var rawPaths = paths.ToList();
+        var (files, skippedExisting) = await Task.Run(async () =>
         {
-            var existingPaths = await _host.PlaylistRepository.GetPlaylistItemPathsAsync(targetPlaylist.Id);
-            var filtered = PlaylistImportFilter.FilterNewAudioPaths(paths, existingPaths);
-            files = filtered.PathsToAdd;
-            skippedExisting = filtered.SkippedExistingCount;
-        }
-        else
+            var existingPaths = skipExisting
+                ? await _host.PlaylistRepository.GetPlaylistItemPathsAsync(targetPlaylist.Id)
+                : Array.Empty<string>();
+
+            var batchCueAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var existingCueAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var cueTracksCache = new Dictionary<string, IReadOnlyList<EchoGarage.Infrastructure.Cue.ResolvedCueTrack>>(
+                StringComparer.OrdinalIgnoreCase);
+
+            IReadOnlyList<EchoGarage.Infrastructure.Cue.ResolvedCueTrack> LoadCueCached(string cuePath)
+            {
+                if (!cueTracksCache.TryGetValue(cuePath, out var loaded))
+                {
+                    loaded = _host.CueSheets.LoadTracks(cuePath);
+                    cueTracksCache[cuePath] = loaded;
+                }
+
+                return loaded;
+            }
+
+            // Collect audio files already covered by CUE tracks in the target playlist so dragging
+            // a CUE-covered .flac does not create a duplicate standalone entry.
+            if (skipExisting)
+            {
+                var existingCueSheets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var existingPath in existingPaths)
+                {
+                    if (MediaPath.TryParseCuePath(existingPath, out var existingCuePath, out _))
+                    {
+                        existingCueSheets.Add(existingCuePath);
+                    }
+                }
+
+                foreach (var cuePath in existingCueSheets)
+                {
+                    foreach (var cueTrack in LoadCueCached(cuePath))
+                    {
+                        existingCueAudio.Add(cueTrack.AudioPath);
+                    }
+                }
+            }
+
+            // Pre-normalize candidate paths and expand any dropped .cue sheets into <cue>|cue:NN
+            // storage paths so re-dragging a .cue deduplicates against existing playlist entries
+            // before indexing.
+            var normalizedCandidates = new List<string>(rawPaths.Count);
+            foreach (var raw in rawPaths)
+            {
+                if (string.IsNullOrWhiteSpace(raw) || !PathUtil.TryNormalize(raw, out var normalized))
+                {
+                    continue;
+                }
+
+                if (!PathUtil.IsSupportedAudio(normalized))
+                {
+                    continue;
+                }
+
+                normalizedCandidates.Add(normalized);
+                if (PathUtil.IsCueSheet(normalized))
+                {
+                    foreach (var cueTrack in LoadCueCached(normalized))
+                    {
+                        batchCueAudio.Add(cueTrack.AudioPath);
+                    }
+                }
+            }
+
+            var expandedCandidates = new List<string>(normalizedCandidates.Count);
+            var skippedCoveredAudio = 0;
+            var seenCoveredAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var candidate in normalizedCandidates)
+            {
+                if (PathUtil.IsCueSheet(candidate))
+                {
+                    foreach (var cueTrack in LoadCueCached(candidate))
+                    {
+                        expandedCandidates.Add(cueTrack.StoragePath);
+                    }
+
+                    continue;
+                }
+
+                if (!MediaPath.IsCuePath(candidate))
+                {
+                    if (batchCueAudio.Contains(candidate))
+                    {
+                        // Covered by a .cue sheet in the same drop batch; skip standalone duplicate.
+                        continue;
+                    }
+
+                    if (skipExisting && existingCueAudio.Contains(candidate))
+                    {
+                        if (seenCoveredAudio.Add(candidate))
+                        {
+                            skippedCoveredAudio++;
+                        }
+
+                        continue;
+                    }
+                }
+
+                expandedCandidates.Add(candidate);
+            }
+
+            var filtered = PlaylistImportFilter.FilterNewAudioPaths(expandedCandidates, existingPaths);
+            return (filtered.PathsToAdd, filtered.SkippedExistingCount + skippedCoveredAudio);
+        });
+
+        if (_isDisposed)
         {
-            files = PlaylistImportFilter.FilterNewAudioPaths(paths, []).PathsToAdd;
+            return;
         }
 
         if (files.Count == 0)
@@ -705,8 +1176,8 @@ public sealed partial class MainViewModel
         SetStatus($"正在导入 {files.Count} 个文件…");
         var indexed = await IndexFilesAsync(files);
 
-        var addedCount = await _host.PlaylistRepository.AddPlaylistItemsAsync(
-            targetPlaylist.Id, indexed, skipExisting: skipExisting);
+        var addedCount = await Task.Run(() =>
+            _host.PlaylistRepository.AddPlaylistItemsAsync(targetPlaylist.Id, indexed, skipExisting: skipExisting));
 
         // 若并发导入导致部分曲目在写库事务内再次被去重，也计入忽略数，保持状态提示准确。
         if (skipExisting && indexed.Count > addedCount)
@@ -761,34 +1232,53 @@ public sealed partial class MainViewModel
 
     private async Task<IReadOnlyList<Track>> IndexFilesAsync(IReadOnlyList<string> files)
     {
-        var folders = await _host.LibraryRepository.GetFoldersAsync();
-        var libraryFiles = new List<string>();
-        var externalFiles = new List<string>();
-        foreach (var file in files)
+        return await Task.Run(async () =>
         {
-            var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(file, f.Path));
-            if (folder is null)
+            var folders = await _host.LibraryRepository.GetFoldersAsync();
+            var libraryFilesByFolder = new Dictionary<long, List<string>>();
+            var externalFiles = new List<string>();
+            foreach (var file in files)
             {
-                externalFiles.Add(file);
+                // Prefer the deepest matching library folder when overlapping folders exist.
+                LibraryFolder? matchedFolder = null;
+                foreach (var folder in folders)
+                {
+                    if (PathUtil.IsUnderFolder(file, folder.Path) &&
+                        (matchedFolder is null || folder.Path.Length > matchedFolder.Path.Length))
+                    {
+                        matchedFolder = folder;
+                    }
+                }
+
+                if (matchedFolder is null)
+                {
+                    externalFiles.Add(file);
+                }
+                else
+                {
+                    if (!libraryFilesByFolder.TryGetValue(matchedFolder.Id, out var bucket))
+                    {
+                        bucket = [];
+                        libraryFilesByFolder[matchedFolder.Id] = bucket;
+                    }
+
+                    bucket.Add(file);
+                }
             }
-            else
+
+            var result = new List<Track>();
+            foreach (var (folderId, folderFiles) in libraryFilesByFolder)
             {
-                libraryFiles.Add(file);
+                result.AddRange(await _host.Scanner.IndexFilesAsync(folderFiles, inLibrary: true, folderId: folderId));
             }
-        }
 
-        var result = new List<Track>();
-        if (libraryFiles.Count > 0)
-        {
-            result.AddRange(await _host.Scanner.IndexFilesAsync(libraryFiles, inLibrary: true));
-        }
+            if (externalFiles.Count > 0)
+            {
+                result.AddRange(await _host.Scanner.IndexFilesAsync(externalFiles, inLibrary: false, folderId: null));
+            }
 
-        if (externalFiles.Count > 0)
-        {
-            result.AddRange(await _host.Scanner.IndexFilesAsync(externalFiles, inLibrary: false));
-        }
-
-        return result;
+            return (IReadOnlyList<Track>)result;
+        });
     }
 
     public async Task HandleExternalFilesAsync(IReadOnlyList<string> paths)
@@ -802,7 +1292,7 @@ public sealed partial class MainViewModel
 
         try
         {
-            var defaultPlaylist = await _host.PlaylistRepository.GetDefaultPlaylistAsync();
+            var defaultPlaylist = await Task.Run(() => _host.PlaylistRepository.GetDefaultPlaylistAsync());
             if (defaultPlaylist is null)
             {
                 SetStatus("找不到默认播放列表");
@@ -811,8 +1301,11 @@ public sealed partial class MainViewModel
 
             var indexed = await IndexFilesAsync(files);
             var t1 = stopwatch.ElapsedMilliseconds;
-            await _host.PlaylistRepository.ClearPlaylistAsync(defaultPlaylist.Id);
-            await _host.PlaylistRepository.AddPlaylistItemsAsync(defaultPlaylist.Id, indexed);
+            await Task.Run(async () =>
+            {
+                await _host.PlaylistRepository.ClearPlaylistAsync(defaultPlaylist.Id);
+                await _host.PlaylistRepository.AddPlaylistItemsAsync(defaultPlaylist.Id, indexed);
+            });
             var t2 = stopwatch.ElapsedMilliseconds;
             await ReloadSourcesAsync();
             var t3 = stopwatch.ElapsedMilliseconds;
@@ -858,6 +1351,11 @@ public sealed partial class MainViewModel
         }
 
         var items = Tracks.Where(t => SelectedRows.Contains(t)).ToList();
+        if (items.Count == 0 && SelectedRow is not null && Tracks.Contains(SelectedRow))
+        {
+            items.Add(SelectedRow);
+        }
+
         if (items.Count == 0)
         {
             return;
@@ -866,7 +1364,7 @@ public sealed partial class MainViewModel
         var ids = items.Select(i => i.Track.PlaylistItemId).Where(id => id > 0).ToList();
         if (ids.Count > 0)
         {
-            await _host.PlaylistRepository.RemovePlaylistItemsAsync(ids);
+            await Task.Run(() => _host.PlaylistRepository.RemovePlaylistItemsAsync(ids));
         }
 
         await RefreshCurrentSourceAsync();
@@ -877,9 +1375,11 @@ public sealed partial class MainViewModel
     [RelayCommand]
     private async Task AddSelectedToPlaylistAsync()
     {
-        var playlists = (await _host.PlaylistRepository.GetPlaylistsAsync())
-            .Where(p => !p.IsSmart && p.Id != SelectedSource?.Playlist?.Id)
-            .ToList();
+        var currentPlaylistId = SelectedSource?.Playlist?.Id;
+        var playlists = await Task.Run(async () =>
+            (await _host.PlaylistRepository.GetPlaylistsAsync())
+                .Where(p => !p.IsSmart && p.Id != currentPlaylistId)
+                .ToList());
         if (playlists.Count == 0)
         {
             _dialogs.Info("没有其他普通播放列表，请先新建一个。");
@@ -903,7 +1403,8 @@ public sealed partial class MainViewModel
             return;
         }
 
-        await _host.PlaylistRepository.AddPlaylistItemsAsync(playlistId.Value, selected.Select(t => t.Track).ToList());
+        var selectedTracks = selected.Select(t => t.Track).ToList();
+        await Task.Run(() => _host.PlaylistRepository.AddPlaylistItemsAsync(playlistId.Value, selectedTracks));
         await ReloadSourcesAsync();
         SetStatus($"已添加 {selected.Count} 首歌曲到播放列表");
     }
@@ -950,14 +1451,54 @@ public sealed partial class MainViewModel
         var tracks = rows.Select(r => r.Track).ToList();
         try
         {
-            var tags = await Task.Run(() => tracks.Select(track => _host.TagService.Read(track.Path)).ToList());
-            var edit = _dialogs.EditTags(tracks, tags);
+            var (readableRows, readableTracks, tags, readFailures) = await Task.Run(() =>
+            {
+                var okRows = new List<TrackRowViewModel>(rows.Count);
+                var okTracks = new List<Track>(rows.Count);
+                var okTags = new List<AudioTagData>(rows.Count);
+                var failed = new List<string>();
+                for (var i = 0; i < rows.Count; i++)
+                {
+                    var track = tracks[i];
+                    try
+                    {
+                        okTags.Add(_host.TagService.Read(track.Path));
+                        okRows.Add(rows[i]);
+                        okTracks.Add(track);
+                    }
+                    catch (Exception ex)
+                    {
+                        _host.Logger.Warn($"Tag read failed for {track.Path}: {ex.Message}");
+                        failed.Add($"{System.IO.Path.GetFileName(track.Path)}：{ex.Message}");
+                    }
+                }
+
+                return (okRows, okTracks, okTags, failed);
+            });
+
+            if (readableRows.Count == 0)
+            {
+                _dialogs.Error("无法读取所选文件的标签：\n" + string.Join("\n", readFailures.Take(5)));
+                return;
+            }
+
+            if (readFailures.Count > 0)
+            {
+                SetStatus($"已跳过 {readFailures.Count} 个无法读取标签的文件");
+            }
+
+            var edit = _dialogs.EditTags(readableTracks, tags);
             if (edit is null)
             {
                 return;
             }
 
-            await ApplyTagEditsAsync(rows, tags, rows.Select(_ => edit).ToList(), "标签");
+            await ApplyTagEditsAsync(
+                readableRows,
+                tags,
+                readableRows.Select(_ => edit).ToList(),
+                "标签",
+                readFailures);
         }
         catch (Exception ex)
         {
@@ -1051,13 +1592,42 @@ public sealed partial class MainViewModel
                 return;
             }
 
-            var tags = await Task.Run(() =>
-                planned.Select(p => _host.TagService.Read(p.Row.Track.Path)).ToList());
+            var (readableRows, tags, readableEdits, readFailures) = await Task.Run(() =>
+            {
+                var okRows = new List<TrackRowViewModel>(planned.Count);
+                var okTags = new List<AudioTagData>(planned.Count);
+                var okEdits = new List<TagBatchEdit>(planned.Count);
+                var failed = new List<string>();
+                foreach (var item in planned)
+                {
+                    try
+                    {
+                        okTags.Add(_host.TagService.Read(item.Row.Track.Path));
+                        okRows.Add(item.Row);
+                        okEdits.Add(item.Edit);
+                    }
+                    catch (Exception ex)
+                    {
+                        _host.Logger.Warn($"Web tag pre-read failed for {item.Row.Track.Path}: {ex.Message}");
+                        failed.Add($"{System.IO.Path.GetFileName(item.Row.Track.Path)}：{ex.Message}");
+                    }
+                }
+
+                return (okRows, okTags, okEdits, failed);
+            });
+
+            if (readableRows.Count == 0)
+            {
+                _dialogs.Error("无法读取待写入文件的当前标签：\n" + string.Join("\n", readFailures.Take(5)));
+                return;
+            }
+
             await ApplyTagEditsAsync(
-                planned.Select(p => p.Row).ToList(),
+                readableRows,
                 tags,
-                planned.Select(p => p.Edit).ToList(),
-                "Web 标签");
+                readableEdits,
+                "Web 标签",
+                readFailures);
         }
         catch (Exception ex)
         {
@@ -1203,43 +1773,97 @@ public sealed partial class MainViewModel
         IReadOnlyList<TrackRowViewModel> rows,
         IReadOnlyList<AudioTagData> tags,
         IReadOnlyList<TagBatchEdit> edits,
-        string operation)
+        string operation,
+        IReadOnlyList<string>? initialFailures = null)
     {
         var saved = 0;
-        var failures = new List<string>();
+        var failures = initialFailures is { Count: > 0 } ? new List<string>(initialFailures) : new List<string>();
         if (RejectCueTagEditing(rows, "标签"))
         {
             return 0;
         }
 
+        var affectedCoverKeys = new HashSet<string>(StringComparer.Ordinal);
+        var updatedRows = new List<TrackRowViewModel>(rows.Count);
+        var updatedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sortOrGroupChanged = false;
+        var groupedView = IsGroupedViewActive;
+        var layout = CurrentLayout;
+        var roundId3Bpm = Settings.Bpm.RoundId3BpmToInteger;
+        (TrackRowViewModel Row, Track Updated, string OldGlowKey)? updatedCurrent = null;
+
         for (var i = 0; i < rows.Count; i++)
         {
             var target = rows[i];
+            var beforeTrack = target.Track;
             try
             {
                 var model = TagBatchEditor.CreateEdit(tags[i], edits[i]);
-                model.RoundId3BpmToInteger = Settings.Bpm.RoundId3BpmToInteger;
-                var oldCover = target.Track.CoverKey;
-                SuppressWatchPath(target.Track.Path);
-                await Task.Run(() => _host.TagService.Write(target.Track.Path, model));
-                if (model.BpmChanged)
+                model.RoundId3BpmToInteger = roundId3Bpm;
+                var oldCover = beforeTrack.CoverKey;
+                var path = beforeTrack.Path;
+                var isInLibrary = beforeTrack.IsInLibrary;
+                var folderId = beforeTrack.FolderId;
+
+                SuppressWatchPath(path);
+                var updated = await Task.Run(async () =>
                 {
-                    await _host.BpmCache.ClearManualAsync(target.Track.Path);
-                }
-                var updated = await _host.Scanner.IndexFileAsync(target.Track.Path, target.Track.IsInLibrary, target.Track.FolderId);
+                    try
+                    {
+                        _host.TagService.Write(path, model);
+                    }
+                    finally
+                    {
+                        // Refresh suppression AFTER the write finishes so slow disks / NAS do not
+                        // trigger a redundant watcher re-index right after we already indexed it.
+                        SuppressWatchPath(path);
+                    }
+
+                    if (model.BpmChanged)
+                    {
+                        await _host.BpmCache.ClearManualAsync(path);
+                    }
+
+                    return await _host.Scanner.IndexFileAsync(path, isInLibrary, folderId);
+                });
+
                 if (updated is not null)
                 {
-                    target.UpdateTrack(updated);
-                    _host.Covers?.Invalidate(oldCover);
-                    _host.Covers?.Invalidate(updated.CoverKey);
-                    _host.CoverImages.Invalidate(oldCover);
-                    _host.CoverImages.Invalidate(updated.CoverKey);
-                    await LoadRowCoverAsync(target, force: true);
-                    if (ReferenceEquals(CurrentRow, target))
+                    if (!string.IsNullOrWhiteSpace(oldCover))
                     {
-                        UpdateNowPlayingMetadata(target);
-                        BeginNowPlayingCoverLoad(updated);
-                        BeginNowPlayingBpmLoad(updated);
+                        affectedCoverKeys.Add(oldCover);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(updated.CoverKey))
+                    {
+                        affectedCoverKeys.Add(updated.CoverKey);
+                    }
+
+                    if (HasSortOrGroupFieldChanged(beforeTrack, updated, layout, groupedView))
+                    {
+                        sortOrGroupChanged = true;
+                    }
+
+                    var oldGlowKey = CurrentRow is { } currentBefore &&
+                                     string.Equals(currentBefore.Track.Path, updated.Path, StringComparison.OrdinalIgnoreCase)
+                        ? BuildGlowCacheKey(currentBefore.Track)
+                        : BuildGlowCacheKey(beforeTrack);
+
+                    target.UpdateTrack(updated);
+                    SyncUpdatedTrackInVisibleRows(updated, target);
+                    UpdateQueuedTrackMetadata(updated);
+                    updatedRows.Add(target);
+                    updatedPaths.Add(updated.Path);
+
+                    if (CurrentRow is { } current &&
+                        string.Equals(current.Track.Path, updated.Path, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!ReferenceEquals(current, target))
+                        {
+                            current.UpdateTrack(updated);
+                        }
+
+                        updatedCurrent = (current, updated, oldGlowKey);
                     }
                 }
 
@@ -1247,12 +1871,67 @@ public sealed partial class MainViewModel
             }
             catch (Exception ex)
             {
-                _host.Logger.Error($"Tag edit failed for {target.Track.Path}", ex);
-                failures.Add($"{System.IO.Path.GetFileName(target.Track.Path)}：{ex.Message}");
+                _host.Logger.Error($"Tag edit failed for {beforeTrack.Path}", ex);
+                failures.Add($"{System.IO.Path.GetFileName(beforeTrack.Path)}：{ex.Message}");
             }
         }
 
+        // Deduplicated cover & glow invalidations across the whole batch.
+        foreach (var coverKey in affectedCoverKeys)
+        {
+            _host.Covers?.Invalidate(coverKey);
+            _host.CoverImages.Invalidate(coverKey);
+        }
+
+        foreach (var candidate in Tracks)
+        {
+            if ((!string.IsNullOrWhiteSpace(candidate.Track.CoverKey) && affectedCoverKeys.Contains(candidate.Track.CoverKey)) ||
+                updatedPaths.Contains(candidate.Track.Path))
+            {
+                _host.NowPlayingGlow.Forget(BuildGlowCacheKey(candidate.Track));
+            }
+        }
+
+        if (updatedCurrent is { } playing)
+        {
+            _host.NowPlayingGlow.Forget(playing.OldGlowKey);
+            _host.NowPlayingGlow.Forget(BuildGlowCacheKey(playing.Updated));
+            UpdateNowPlayingMetadata(playing.Row);
+            BeginNowPlayingCoverLoad(playing.Updated);
+            BeginNowPlayingBpmLoad(playing.Updated);
+        }
+
         await ReloadSourcesAsync();
+
+        var needsSourceRefresh = saved > 0 &&
+            (SelectedSource?.IsSmart == true || IsFilterActive || sortOrGroupChanged);
+        if (needsSourceRefresh)
+        {
+            await RefreshCurrentSourceAsync(preserveSelection: true);
+        }
+        else if (saved > 0)
+        {
+            var rowsToReload = new HashSet<TrackRowViewModel>(updatedRows);
+            foreach (var candidate in Tracks)
+            {
+                if (updatedPaths.Contains(candidate.Track.Path) ||
+                    (candidate.CoverImage is not null &&
+                     !string.IsNullOrWhiteSpace(candidate.Track.CoverKey) &&
+                     affectedCoverKeys.Contains(candidate.Track.CoverKey)))
+                {
+                    rowsToReload.Add(candidate);
+                }
+            }
+
+            foreach (var rowToReload in rowsToReload)
+            {
+                await LoadRowCoverAsync(rowToReload, force: true);
+            }
+
+            await ReloadAffectedGroupCoversAsync(affectedCoverKeys, updatedPaths);
+            RebuildNowPlayingPlaylist();
+        }
+
         if (failures.Count > 0)
         {
             _dialogs.Error($"{operation}保存完成：成功 {saved} 个，失败 {failures.Count} 个。\n" +
@@ -1266,6 +1945,67 @@ public sealed partial class MainViewModel
         }
 
         return saved;
+    }
+
+    private void SyncUpdatedTrackInVisibleRows(Track updated, TrackRowViewModel? exclude = null)
+    {
+        foreach (var row in Tracks)
+        {
+            if (!ReferenceEquals(row, exclude) &&
+                string.Equals(row.Track.Path, updated.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                row.UpdateTrack(updated);
+            }
+        }
+
+        foreach (var row in NowPlayingPlaylistRows)
+        {
+            if (!ReferenceEquals(row, exclude) &&
+                string.Equals(row.Track.Path, updated.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                row.UpdateTrack(updated);
+            }
+        }
+    }
+
+    private static bool HasSortOrGroupFieldChanged(
+        Track before,
+        Track after,
+        PlaylistViewLayout layout,
+        bool grouped)
+    {
+        if (grouped)
+        {
+            if (!string.Equals(before.Album, after.Album, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(before.AlbumArtist, after.AlbumArtist, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (layout.GroupSortByDiscTrack &&
+                (before.DiscNumber != after.DiscNumber || before.TrackNumber != after.TrackNumber))
+            {
+                return true;
+            }
+        }
+
+        return layout.SortColumn switch
+        {
+            nameof(TrackRowViewModel.Title) => !string.Equals(before.Title, after.Title, StringComparison.OrdinalIgnoreCase),
+            nameof(TrackRowViewModel.Artist) => !string.Equals(before.Artist, after.Artist, StringComparison.OrdinalIgnoreCase),
+            nameof(TrackRowViewModel.Album) => !string.Equals(before.Album, after.Album, StringComparison.OrdinalIgnoreCase),
+            nameof(TrackRowViewModel.AlbumArtist) => !string.Equals(before.AlbumArtist, after.AlbumArtist, StringComparison.OrdinalIgnoreCase),
+            nameof(TrackRowViewModel.AlbumGroupKey) =>
+                !string.Equals(before.Album, after.Album, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(before.AlbumArtist, after.AlbumArtist, StringComparison.OrdinalIgnoreCase),
+            nameof(TrackRowViewModel.Genre) => !string.Equals(before.Genre, after.Genre, StringComparison.OrdinalIgnoreCase),
+            nameof(TrackRowViewModel.Comment) => !string.Equals(before.Comment, after.Comment, StringComparison.OrdinalIgnoreCase),
+            nameof(TrackRowViewModel.YearSort) => before.Year != after.Year,
+            nameof(TrackRowViewModel.TrackNumberSort) or nameof(TrackRowViewModel.SortIndex) =>
+                before.TrackNumber != after.TrackNumber,
+            nameof(TrackRowViewModel.DiscNumberSort) => before.DiscNumber != after.DiscNumber,
+            _ => false
+        };
     }
 
     // =====================================================================
@@ -1339,24 +2079,58 @@ public sealed partial class MainViewModel
         SetStatus($"正在把 {paths.Count} 个文件移到回收站…");
         try
         {
-            var result = await _host.Files.DeleteToRecycleBinAsync(paths);
+            foreach (var p in paths)
+            {
+                SuppressWatchPath(p);
+            }
+
+            FileOperationResult result;
+            try
+            {
+                result = await _host.Files.DeleteToRecycleBinAsync(paths);
+            }
+            finally
+            {
+                foreach (var p in paths)
+                {
+                    SuppressWatchPath(p);
+                }
+            }
+
             var deleted = result.Items.Where(i => i.Succeeded).Select(i => i.SourcePath).ToList();
             var playlistRemoved = 0;
             if (deleted.Count > 0)
             {
-                await _host.LibraryRepository.MarkTracksMissingAsync(deleted);
-                try
+                await Task.Run(async () =>
                 {
-                    // ADR-021（A1 修订）：删除到回收站是用户确认过的删除，播放列表里的条目也一并移除，
-                    // 避免列表里留下永远无法播放的缺失行。
-                    playlistRemoved = await _host.PlaylistRepository.RemovePlaylistItemsByPathAsync(deleted);
-                }
-                catch (Exception ex)
-                {
-                    // 播放列表清理失败不阻断“已删除文件”状态：文件已经进回收站、曲目行已标记缺失，
-                    // 这里只降级为 WARN，界面刷新与部分失败提示保持原行为。
-                    _host.Logger.Warn($"Removing deleted files from playlists failed: {ex.Message}");
-                }
+                    await _host.LibraryRepository.MarkTracksMissingAsync(deleted);
+                    try
+                    {
+                        // ADR-021（A1 修订）：删除到回收站是用户确认过的删除，播放列表里的条目也一并移除，
+                        // 避免列表里留下永远无法播放的缺失行。
+                        playlistRemoved = await _host.PlaylistRepository.RemovePlaylistItemsByPathAsync(deleted);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 播放列表清理失败不阻断“已删除文件”状态：文件已经进回收站、曲目行已标记缺失，
+                        // 这里只降级为 WARN，界面刷新与部分失败提示保持原行为。
+                        _host.Logger.Warn($"Removing deleted files from playlists failed: {ex.Message}");
+                    }
+
+                    foreach (var path in deleted)
+                    {
+                        _host.Waveforms.Invalidate(path);
+                    }
+
+                    try
+                    {
+                        await _host.BpmCache.DeletePathsAsync(deleted);
+                    }
+                    catch (Exception ex)
+                    {
+                        _host.Logger.Warn($"Removing BPM cache for deleted files failed: {ex.Message}");
+                    }
+                });
 
                 if (playlistRemoved > 0)
                 {
@@ -1364,20 +2138,7 @@ public sealed partial class MainViewModel
                     _host.Logger.Info($"Playlist items removed for deleted files: {playlistRemoved} item(s)");
                 }
 
-                foreach (var path in deleted)
-                {
-                    _host.Waveforms.Invalidate(path);
-                }
-
-                try
-                {
-                    await _host.BpmCache.DeletePathsAsync(deleted);
-                }
-                catch (Exception ex)
-                {
-                    _host.Logger.Warn($"Removing BPM cache for deleted files failed: {ex.Message}");
-                }
-
+                RemovePathsFromQueue(deleted);
                 StopPlaybackIfAffected(deleted);
                 await ReloadSourcesAsync();
                 await RefreshCurrentSourceAsync(preserveSelection: true);
@@ -1460,9 +2221,41 @@ public sealed partial class MainViewModel
         SetStatus($"正在{verb} {paths.Count} 个文件…");
         try
         {
-            var result = move
-                ? await _host.Files.MoveAsync(paths, destination)
-                : await _host.Files.CopyAsync(paths, destination);
+            foreach (var p in paths)
+            {
+                SuppressWatchPath(p);
+                var expectedTarget = System.IO.Path.Combine(destination, System.IO.Path.GetFileName(p));
+                SuppressWatchPath(expectedTarget);
+            }
+
+            FileOperationResult? result = null;
+            try
+            {
+                result = move
+                    ? await _host.Files.MoveAsync(paths, destination)
+                    : await _host.Files.CopyAsync(paths, destination);
+            }
+            finally
+            {
+                foreach (var p in paths)
+                {
+                    SuppressWatchPath(p);
+                    SuppressWatchPath(System.IO.Path.Combine(destination, System.IO.Path.GetFileName(p)));
+                }
+
+                if (result is not null)
+                {
+                    foreach (var item in result.Items)
+                    {
+                        SuppressWatchPath(item.SourcePath);
+                        if (!string.IsNullOrWhiteSpace(item.TargetPath))
+                        {
+                            SuppressWatchPath(item.TargetPath);
+                        }
+                    }
+                }
+            }
+
             await ApplyFileTransferResultAsync(move, result);
 
             if (result.Failed == 0)
@@ -1498,27 +2291,37 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var folders = await _host.LibraryRepository.GetFoldersAsync();
-        var changedPaths = new List<string>(succeeded.Count);
-        foreach (var item in succeeded)
+        var changedPaths = await Task.Run(async () =>
         {
-            var target = item.TargetPath!;
-            changedPaths.Add(item.SourcePath);
-            var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(target, f.Path));
-            if (move)
+            var folders = await _host.LibraryRepository.GetFoldersAsync();
+            var movedSources = new List<string>(succeeded.Count);
+            foreach (var item in succeeded)
             {
-                await _host.LibraryRepository.UpdateTrackPathAsync(item.SourcePath, target, folder?.Id);
-                _host.Waveforms.Invalidate(item.SourcePath);
+                var target = item.TargetPath!;
+                movedSources.Add(item.SourcePath);
+                var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(target, f.Path));
+                if (move)
+                {
+                    await _host.LibraryRepository.UpdateTrackPathAsync(item.SourcePath, target, folder?.Id);
+                    _host.Waveforms.Invalidate(item.SourcePath);
+                }
+                else if (folder is not null)
+                {
+                    // 复制到媒体库文件夹内的文件应当立即被索引；复制到库外则只留文件。
+                    await _host.Scanner.IndexFileAsync(target, inLibrary: true, folder.Id);
+                }
             }
-            else if (folder is not null)
-            {
-                // 复制到媒体库文件夹内的文件应当立即被索引；复制到库外则只留文件。
-                await _host.Scanner.IndexFileAsync(target, inLibrary: true, folder.Id);
-            }
-        }
+
+            return movedSources;
+        });
 
         if (move)
         {
+            foreach (var item in succeeded)
+            {
+                RemapMovedPathInQueue(item.SourcePath, item.TargetPath!);
+            }
+
             StopPlaybackIfAffected(changedPaths);
         }
 
@@ -1659,18 +2462,74 @@ public sealed partial class MainViewModel
 
         try
         {
-            var parsedPaths = await Task.Run(() => M3u8PlaylistSerializer.ReadFile(path));
-            if (parsedPaths.Count == 0)
+            var (parsedCount, existing, missingCount, expandedPaths) = await Task.Run(() =>
+            {
+                var parsedPaths = M3u8PlaylistSerializer.ReadFile(path);
+                if (parsedPaths.Count == 0)
+                {
+                    return (0, new List<string>(), 0, new List<string>());
+                }
+
+                var found = parsedPaths.Where(p => _host.Media.Exists(p)).ToList();
+                var missing = parsedPaths.Count - found.Count;
+                if (found.Count == 0)
+                {
+                    return (parsedPaths.Count, found, missing, new List<string>());
+                }
+
+                var coveredCueAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var cueTracksBySheet = new Dictionary<string, IReadOnlyList<EchoGarage.Infrastructure.Cue.ResolvedCueTrack>>(
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (var cuePath in found.Where(PathUtil.IsCueSheet))
+                {
+                    if (cueTracksBySheet.ContainsKey(cuePath))
+                    {
+                        continue;
+                    }
+
+                    var loaded = _host.CueSheets.LoadTracks(cuePath);
+                    cueTracksBySheet[cuePath] = loaded;
+                    foreach (var cueTrack in loaded)
+                    {
+                        coveredCueAudio.Add(cueTrack.AudioPath);
+                    }
+                }
+
+                var expanded = new List<string>(found.Count);
+                var seenExpanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var itemPath in found)
+                {
+                    if (PathUtil.IsCueSheet(itemPath))
+                    {
+                        if (cueTracksBySheet.TryGetValue(itemPath, out var loaded))
+                        {
+                            foreach (var cueTrack in loaded)
+                            {
+                                if (seenExpanded.Add(cueTrack.StoragePath))
+                                {
+                                    expanded.Add(cueTrack.StoragePath);
+                                }
+                            }
+                        }
+                    }
+                    else if (!coveredCueAudio.Contains(itemPath) && seenExpanded.Add(itemPath))
+                    {
+                        expanded.Add(itemPath);
+                    }
+                }
+
+                return (parsedPaths.Count, found, missing, expanded);
+            });
+
+            if (parsedCount == 0)
             {
                 SetStatus("所选 M3U8 文件中没有有效的歌曲路径");
                 return;
             }
 
-            var existing = parsedPaths.Where(p => _host.Media.Exists(p)).ToList();
-            var missingCount = parsedPaths.Count - existing.Count;
             if (existing.Count == 0)
             {
-                SetStatus($"所选 M3U8 中的 {parsedPaths.Count} 个文件均不存在于磁盘");
+                SetStatus($"所选 M3U8 中的 {parsedCount} 个文件均不存在于磁盘");
                 return;
             }
 
@@ -1687,49 +2546,8 @@ public sealed partial class MainViewModel
                 name = $"{baseName} ({suffix++})";
             }
 
-            var coveredCueAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var cueTracksBySheet = new Dictionary<string, IReadOnlyList<EchoGarage.Infrastructure.Cue.ResolvedCueTrack>>(
-                StringComparer.OrdinalIgnoreCase);
-            foreach (var cuePath in existing.Where(PathUtil.IsCueSheet))
-            {
-                if (cueTracksBySheet.ContainsKey(cuePath))
-                {
-                    continue;
-                }
-
-                var loaded = _host.CueSheets.LoadTracks(cuePath);
-                cueTracksBySheet[cuePath] = loaded;
-                foreach (var cueTrack in loaded)
-                {
-                    coveredCueAudio.Add(cueTrack.AudioPath);
-                }
-            }
-
-            var expandedPaths = new List<string>(existing.Count);
-            var seenExpanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var itemPath in existing)
-            {
-                if (PathUtil.IsCueSheet(itemPath))
-                {
-                    if (cueTracksBySheet.TryGetValue(itemPath, out var loaded))
-                    {
-                        foreach (var cueTrack in loaded)
-                        {
-                            if (seenExpanded.Add(cueTrack.StoragePath))
-                            {
-                                expandedPaths.Add(cueTrack.StoragePath);
-                            }
-                        }
-                    }
-                }
-                else if (!coveredCueAudio.Contains(itemPath) && seenExpanded.Add(itemPath))
-                {
-                    expandedPaths.Add(itemPath);
-                }
-            }
-
             SetStatus($"正在导入 M3U8“{name}”（{expandedPaths.Count} 首）…");
-            var existingByPath = await _host.LibraryRepository.GetTracksByPathsAsync(expandedPaths);
+            var existingByPath = await Task.Run(() => _host.LibraryRepository.GetTracksByPathsAsync(expandedPaths));
             var missingFromDb = expandedPaths.Where(p => !existingByPath.ContainsKey(p)).ToList();
             var indexed = missingFromDb.Count > 0 ? await IndexFilesAsync(missingFromDb) : [];
 
@@ -1751,8 +2569,12 @@ public sealed partial class MainViewModel
                 return;
             }
 
-            var playlist = await _host.PlaylistRepository.CreatePlaylistAsync(name, PlaylistKind.Normal, null);
-            await _host.PlaylistRepository.AddPlaylistItemsAsync(playlist.Id, tracks, skipExisting: true);
+            var playlist = await Task.Run(async () =>
+            {
+                var created = await _host.PlaylistRepository.CreatePlaylistAsync(name, PlaylistKind.Normal, null);
+                await _host.PlaylistRepository.AddPlaylistItemsAsync(created.Id, tracks, skipExisting: true);
+                return created;
+            });
             await ReloadSourcesAsync();
 
             var node = Sources.FirstOrDefault(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlist.Id);
@@ -1786,7 +2608,7 @@ public sealed partial class MainViewModel
                     return;
                 }
 
-                var removed = await _host.PlaylistRepository.RemoveMissingPlaylistItemsAsync(playlist.Id);
+                var removed = await Task.Run(() => _host.PlaylistRepository.RemoveMissingPlaylistItemsAsync(playlist.Id));
                 await ReloadSourcesAsync();
                 await RefreshCurrentSourceAsync();
                 SetStatus(removed == 0 ? "当前播放列表没有失效条目" : $"已清理 {removed} 条失效条目");
@@ -1800,7 +2622,7 @@ public sealed partial class MainViewModel
                 return;
             }
 
-            var purged = await _host.LibraryRepository.PurgeMissingTracksAsync();
+            var purged = await Task.Run(() => _host.LibraryRepository.PurgeMissingTracksAsync());
             _host.TagSuggestions.Invalidate();
             await ReloadSourcesAsync();
             await RefreshCurrentSourceAsync();

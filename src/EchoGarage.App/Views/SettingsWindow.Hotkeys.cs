@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using EchoGarage.App.Controls;
 using EchoGarage.Core.Models;
 
@@ -83,12 +85,19 @@ public partial class SettingsWindow
             return;
         }
 
+        var previousGlobal = row.Global;
         row.Gesture = e.Gesture;
+        if (string.IsNullOrWhiteSpace(e.Gesture))
+        {
+            row.Global = false;
+        }
+
         if (!SaveHotkeys())
         {
             // Keep the UI and the stored rows consistent with the last accepted value.
             button.Gesture = e.PreviousGesture;
             row.Gesture = e.PreviousGesture;
+            row.Global = previousGlobal;
         }
     }
 
@@ -101,7 +110,8 @@ public partial class SettingsWindow
 
         if (checkBox.IsChecked == true && string.IsNullOrWhiteSpace(row.Gesture))
         {
-            checkBox.IsChecked = false;
+            checkBox.SetCurrentValue(ToggleButton.IsCheckedProperty, false);
+            row.Global = false;
             HotkeyStatusText.Text = "请先为该动作绑定快捷键，再勾选“全局”。";
             return;
         }
@@ -117,11 +127,18 @@ public partial class SettingsWindow
             return;
         }
 
+        var previousGlobal = row.Global;
         row.Hotkey = e.Gesture;
+        if (string.IsNullOrWhiteSpace(e.Gesture))
+        {
+            row.Global = false;
+        }
+
         if (!SaveHotkeys())
         {
             button.Gesture = e.PreviousGesture;
             row.Hotkey = e.PreviousGesture;
+            row.Global = previousGlobal;
         }
     }
 
@@ -134,7 +151,7 @@ public partial class SettingsWindow
 
         if (checkBox.IsChecked == true && string.IsNullOrWhiteSpace(row.Hotkey))
         {
-            checkBox.IsChecked = false;
+            checkBox.SetCurrentValue(ToggleButton.IsCheckedProperty, false);
             row.Global = false;
             PresetHotkeyStatusText.Text = "请先为该转换预设绑定快捷键，再勾选“全局”。";
             return;
@@ -159,6 +176,7 @@ public partial class SettingsWindow
             var text = row.Gesture.Trim();
             if (text.Length == 0)
             {
+                row.Global = false;
                 continue;
             }
 
@@ -238,30 +256,86 @@ public partial class SettingsWindow
             : $"已为 {presetConfigured} 个转换预设设置快捷键，其中 {presetGlobal} 个为全局快捷键。";
     }
 
-    private sealed class HotkeyEditRow(HotkeyAction action, string actionLabel, string gesture, bool global)
+    private sealed class HotkeyEditRow(HotkeyAction action, string actionLabel, string gesture, bool global) : INotifyPropertyChanged
     {
+        private string _gesture = gesture;
+        private bool _global = global;
+
         public HotkeyAction Action { get; } = action;
         public string ActionLabel { get; } = actionLabel;
-        public string Gesture { get; set; } = gesture;
-        public bool Global { get; set; } = global;
+
+        public string Gesture
+        {
+            get => _gesture;
+            set
+            {
+                var next = value ?? string.Empty;
+                if (string.Equals(_gesture, next, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                _gesture = next;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Gesture)));
+            }
+        }
+
+        public bool Global
+        {
+            get => _global;
+            set
+            {
+                if (_global == value)
+                {
+                    return;
+                }
+
+                _global = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Global)));
+            }
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
     }
 
     /// <summary>Row model for a conversion preset shortcut; writes straight through to the preset.</summary>
-    private sealed class PresetHotkeyRow(ConversionPreset preset)
+    private sealed class PresetHotkeyRow(ConversionPreset preset) : INotifyPropertyChanged
     {
         public ConversionPreset Preset { get; } = preset;
         public string Name => string.IsNullOrWhiteSpace(Preset.Name) ? "(未命名预设)" : Preset.Name;
+
         public string Hotkey
         {
             get => Preset.Hotkey ?? string.Empty;
-            set => Preset.Hotkey = value ?? string.Empty;
+            set
+            {
+                var next = value ?? string.Empty;
+                if (string.Equals(Preset.Hotkey ?? string.Empty, next, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                Preset.Hotkey = next;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Hotkey)));
+            }
         }
 
         public bool Global
         {
             get => Preset.HotkeyGlobal;
-            set => Preset.HotkeyGlobal = value;
+            set
+            {
+                if (Preset.HotkeyGlobal == value)
+                {
+                    return;
+                }
+
+                Preset.HotkeyGlobal = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Global)));
+            }
         }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
     }
 
     private sealed record BuiltInHotkeyRow(string Label, string Gesture);

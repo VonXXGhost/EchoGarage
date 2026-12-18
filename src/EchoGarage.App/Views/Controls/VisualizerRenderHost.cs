@@ -18,7 +18,7 @@ internal static class VisualizerRenderHost
     private static readonly object SyncRoot = new();
     private static Thread? _thread;
     private static Dispatcher? _dispatcher;
-    private static ManualResetEventSlim? _readyEvent;
+    private static TaskCompletionSource<Dispatcher>? _readyTcs;
     private static bool _shuttingDown;
 
     public static Dispatcher? Dispatcher => Volatile.Read(ref _dispatcher);
@@ -31,7 +31,7 @@ internal static class VisualizerRenderHost
             return existing;
         }
 
-        ManualResetEventSlim? waitEvent;
+        Task<Dispatcher> waitTask;
         lock (SyncRoot)
         {
             existing = _dispatcher;
@@ -40,43 +40,62 @@ internal static class VisualizerRenderHost
                 return existing;
             }
 
-            _shuttingDown = false;
-            var ready = new ManualResetEventSlim(false);
-            _readyEvent = ready;
-            _thread = new Thread(() =>
+            if (_readyTcs is { Task.IsCompleted: false } inFlight && _thread is { IsAlive: true })
             {
-                var dispatcher = Dispatcher.CurrentDispatcher;
-                Volatile.Write(ref _dispatcher, dispatcher);
-                ready.Set();
-                Dispatcher.Run();
-            })
+                waitTask = inFlight.Task;
+            }
+            else
             {
-                IsBackground = true,
-                Name = "EchoGarage.VisualizerRender"
-            };
-            _thread.SetApartmentState(ApartmentState.STA);
-            _thread.Start();
-            waitEvent = ready;
+                _shuttingDown = false;
+                var ready = new TaskCompletionSource<Dispatcher>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _readyTcs = ready;
+                _thread = new Thread(() =>
+                {
+                    var dispatcher = Dispatcher.CurrentDispatcher;
+                    bool shouldRun;
+                    lock (SyncRoot)
+                    {
+                        shouldRun = !_shuttingDown && ReferenceEquals(_readyTcs, ready);
+                        if (shouldRun)
+                        {
+                            Volatile.Write(ref _dispatcher, dispatcher);
+                        }
+                    }
+
+                    ready.TrySetResult(dispatcher);
+                    if (!shouldRun)
+                    {
+                        dispatcher.InvokeShutdown();
+                        return;
+                    }
+
+                    Dispatcher.Run();
+                })
+                {
+                    IsBackground = true,
+                    Name = "EchoGarage.VisualizerRender"
+                };
+                _thread.SetApartmentState(ApartmentState.STA);
+                _thread.Start();
+                waitTask = ready.Task;
+            }
         }
 
-        waitEvent.Wait();
-        return Volatile.Read(ref _dispatcher)!;
+        return waitTask.GetAwaiter().GetResult();
     }
 
     public static void Shutdown()
     {
         Dispatcher? dispatcher;
         Thread? thread;
-        ManualResetEventSlim? ready;
         lock (SyncRoot)
         {
             _shuttingDown = true;
             dispatcher = _dispatcher;
             thread = _thread;
-            ready = _readyEvent;
             _dispatcher = null;
             _thread = null;
-            _readyEvent = null;
+            _readyTcs = null;
         }
 
         if (dispatcher is not null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
@@ -95,8 +114,6 @@ internal static class VisualizerRenderHost
         {
             thread.Join(TimeSpan.FromSeconds(1.5));
         }
-
-        ready?.Dispose();
     }
 
     public static bool IsShuttingDown => Volatile.Read(ref _shuttingDown);
@@ -162,7 +179,7 @@ internal sealed class SpectrumRenderSession : IDisposable
 
     private bool _hooked;
     private bool _sleeping;
-    private bool _disposed;
+    private volatile bool _disposed;
     private TimeSpan _lastRenderingTime;
     private TimeSpan _firstRenderingTime;
 
@@ -184,10 +201,16 @@ internal sealed class SpectrumRenderSession : IDisposable
         SpectrumRenderSnapshot initialConfig)
     {
         var session = new SpectrumRenderSession(dispatcher, hostVisual);
+        // 与 PostConfig / Dispose 共用 DispatcherPriority.Normal，保证严格 FIFO 顺序，
+        // 避免早期配置快照抢在 InitializeOnRenderThread 之前执行而被丢弃。
         dispatcher.BeginInvoke(new Action(() => session.InitializeOnRenderThread(initialConfig)),
-            DispatcherPriority.Render);
+            DispatcherPriority.Normal);
         return session;
     }
+
+    internal SpectrumRenderSnapshot CurrentConfig => _config;
+
+    internal bool IsInitialized => _visual is not null;
 
     public void PostConfig(SpectrumRenderSnapshot config)
     {

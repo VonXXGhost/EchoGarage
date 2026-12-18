@@ -1,4 +1,6 @@
+using System.Collections;
 using System.ComponentModel;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
@@ -9,6 +11,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using EchoGarage.App.Controls;
 using EchoGarage.App.Services;
 using EchoGarage.App.ViewModels;
 using EchoGarage.App.Views.Controls;
@@ -27,14 +30,22 @@ public partial class MainWindow : Window
     private readonly ConversionCoordinator _conversion;
     private readonly LoudnessCoordinator _loudness;
     private readonly Dictionary<DataGridColumn, string> _columnKeys = [];
+    private static readonly Func<ListBox, IEnumerable, bool>? SetListBoxSelectedItemsDelegate = CreateSetListBoxSelectedItemsDelegate();
+    private static readonly Action<MultiSelector>? BeginMultiSelectorUpdateDelegate = CreateMultiSelectorAction("BeginUpdateSelectedItems");
+    private static readonly Action<MultiSelector>? EndMultiSelectorUpdateDelegate = CreateMultiSelectorAction("EndUpdateSelectedItems");
+
     private bool _seekInteracting;
     private double _seekTargetSeconds;
     private double _seekStartX;
     private double _seekStartPosition;
     private bool _seekDragged;
     private long _lastSeekLogTimestamp;
+    private long _lastSeekPointLogTimestamp;
+    private long _lastGroupedClampLogTimestamp;
     private ContextMenu? _playModeMenu;
     private bool _suppressSelectionSync;
+    private bool _selectionRestorePending;
+    private bool _trackGridColumnsDirty;
 
     /// <summary>Last user-chosen album-panel width; the column itself collapses to 0 while the panel is hidden.</summary>
     private double _albumPanelWidth = 320;
@@ -82,6 +93,7 @@ public partial class MainWindow : Window
             ScrollToCurrentRow();
         };
         _vm.SelectionRestored += (_, row) => ScheduleCenterRow(row);
+        _vm.SelectedRowsRestored += (_, _) => ScheduleSelectionRestore();
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         ApplyGroupCoverMetrics();
 
@@ -102,6 +114,7 @@ public partial class MainWindow : Window
         // crashes or an unexpected shutdown instead of waiting for the window to close.
         TrackGrid.AddHandler(Thumb.DragCompletedEvent,
             new DragCompletedEventHandler(OnTrackGridColumnDragCompleted), handledEventsToo: true);
+        TrackGrid.ColumnReordered += OnTrackGridColumnReordered;
         GroupedList.SizeChanged += (_, _) => UpdateGroupedHeaderInset();
         GroupedHeaderGrid.SizeChanged += (_, _) => UpdateGroupedHeaderFill();
         // Pin and layout changes replace the grouped header cells; re-stretch the left flow right
@@ -157,7 +170,9 @@ public partial class MainWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         ThemeManager.ThemeApplied -= OnThemeApplied;
+        TrackGrid.ColumnReordered -= OnTrackGridColumnReordered;
         Closed -= OnClosed;
+        ClearNowPlayingCoverLruTracking();
         _hotkeys.Dispose();
         _vm.PropertyChanged -= OnViewModelPropertyChanged;
     }
@@ -197,6 +212,13 @@ public partial class MainWindow : Window
             else
             {
                 ApplySelectionToActiveList();
+            }
+        }
+        else if (e.PropertyName is nameof(MainViewModel.IsGroupedViewActive))
+        {
+            if (!_vm.IsGroupedViewActive && _trackGridColumnsDirty)
+            {
+                ApplyLayout();
             }
         }
         else if (e.PropertyName is nameof(MainViewModel.HasCurrentTrack))
@@ -352,14 +374,18 @@ public partial class MainWindow : Window
     private void ApplyWindowPlacement()
     {
         var settings = _host.Settings.Current;
-        var workArea = SystemParameters.WorkArea;
-        Width = Math.Min(Math.Max(MinWidth, settings.WindowWidth), Math.Max(MinWidth, workArea.Width - 24));
-        Height = Math.Min(Math.Max(MinHeight, settings.WindowHeight), Math.Max(MinHeight, workArea.Height - 24));
+        var initialWidth = Math.Max(MinWidth, settings.WindowWidth);
+        var initialHeight = Math.Max(MinHeight, settings.WindowHeight);
+        var workArea = settings.WindowLeft is { } savedLeft && settings.WindowTop is { } savedTop
+            ? ThemedWindow.GetWorkAreaForRect(new Rect(savedLeft, savedTop, initialWidth, initialHeight), this)
+            : ThemedWindow.GetWorkAreaForWindow(this);
+        Width = Math.Min(initialWidth, Math.Max(MinWidth, workArea.Width - 24));
+        Height = Math.Min(initialHeight, Math.Max(MinHeight, workArea.Height - 24));
 
-        var left = settings.WindowLeft ?? (workArea.Width - Width) / 2;
-        var top = settings.WindowTop ?? (workArea.Height - Height) / 2;
+        var left = settings.WindowLeft ?? workArea.Left + (workArea.Width - Width) / 2;
+        var top = settings.WindowTop ?? workArea.Top + (workArea.Height - Height) / 2;
 
-        // Keep the window visible on the current monitor setup.
+        // Keep the window visible on the monitor it belongs to (or nearest active monitor if unplugged).
         if (left < workArea.Left || left + 120 > workArea.Right)
         {
             left = workArea.Left + 40;
@@ -394,7 +420,25 @@ public partial class MainWindow : Window
     {
         var layout = _vm.CurrentLayout;
         var signature = BuildLayoutSignature(layout);
-        if (TrackGrid.Columns.Count > 0 &&
+        if (_vm.IsGroupedViewActive)
+        {
+            // 分组视图激活时 TrackGrid 不可见：标记列定义脏并延迟到切回扁平视图时再重建，
+            // 避免切换分组播放列表时为隐藏的 DataGrid 反复拆装列与重绑数据源。
+            if (TrackGrid.Columns.Count == 0 ||
+                !string.Equals(signature, _appliedLayoutSignature, StringComparison.Ordinal))
+            {
+                _trackGridColumnsDirty = true;
+            }
+
+            UpdateSortGlyphs();
+            UpdateGroupedHeaderInset();
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateGroupedHeaderInset));
+            ScrollToCurrentRow();
+            return;
+        }
+
+        if (!_trackGridColumnsDirty &&
+            TrackGrid.Columns.Count > 0 &&
             string.Equals(signature, _appliedLayoutSignature, StringComparison.Ordinal))
         {
             UpdateSortGlyphs();
@@ -405,6 +449,7 @@ public partial class MainWindow : Window
 
         _host.Logger.Debug($"Applying layout: groupCoverSize={_vm.GroupCoverSize:F1} signature={signature}");
         RebuildColumns(layout, signature);
+        _trackGridColumnsDirty = false;
         UpdateGroupedHeaderInset();
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateGroupedHeaderInset));
         ScrollToCurrentRow();
@@ -491,7 +536,7 @@ public partial class MainWindow : Window
         // example on shutdown) silently reverted grouped resizes, which were persisted
         // immediately by PersistGroupedColumnWidth. The in-memory layout already holds the
         // authoritative widths in that state.
-        if (_vm.IsGroupedViewActive)
+        if (_vm.IsGroupedViewActive || _trackGridColumnsDirty)
         {
             return layout;
         }
@@ -504,7 +549,7 @@ public partial class MainWindow : Window
         }
 
         var ordered = new List<PlaylistColumn>();
-        foreach (var gridColumn in TrackGrid.Columns)
+        foreach (var gridColumn in TrackGrid.Columns.OrderBy(c => c.DisplayIndex))
         {
             if (!_columnKeys.TryGetValue(gridColumn, out var key))
             {
@@ -576,8 +621,16 @@ public partial class MainWindow : Window
             return;
         }
 
+        PersistTrackGridLayoutDeferred();
+    }
+
+    private void OnTrackGridColumnReordered(object? sender, DataGridColumnEventArgs e) =>
+        PersistTrackGridLayoutDeferred();
+
+    private void PersistTrackGridLayoutDeferred()
+    {
         // Persisting rebuilds the DataGrid columns, which must not happen from inside a drag
-        // event on one of those headers; let the current input event finish first.
+        // or reorder event on one of those headers; let the current input event finish first.
         Dispatcher.BeginInvoke(new Action(() =>
         {
             var captured = CaptureLayoutFromGrid();
@@ -595,7 +648,6 @@ public partial class MainWindow : Window
     {
         if (e.Row.DataContext is TrackRowViewModel row)
         {
-            row.IsSelected = TrackGrid.SelectedItems.Contains(row);
             _ = _vm.LoadRowCoverAsync(row);
         }
     }
@@ -654,8 +706,20 @@ public partial class MainWindow : Window
     }
 
     /// <summary>等当前这轮布局 / 绑定处理完后再把选择套回可见列表（ItemsSource 刚被替换时不能立即设选择）。</summary>
-    private void ScheduleSelectionRestore() =>
-        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(ApplySelectionToActiveList));
+    private void ScheduleSelectionRestore()
+    {
+        if (_selectionRestorePending)
+        {
+            return;
+        }
+
+        _selectionRestorePending = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            _selectionRestorePending = false;
+            ApplySelectionToActiveList();
+        }));
+    }
 
     /// <summary>
     /// 把 <see cref="MainViewModel.SelectedRows"/> 重新套到当前可见的歌曲列表上：两个页面、
@@ -687,51 +751,235 @@ public partial class MainWindow : Window
 
     private void ApplySelection(DataGrid grid)
     {
-        grid.SelectedItems.Clear();
-        foreach (var row in _vm.SelectedRows)
+        if (_vm.SelectedRows.Count == 0)
         {
-            if (grid.Items.Contains(row))
+            // SelectedRow 可能在启动恢复时先于 SelectedRows 被赋值（见 RefreshCurrentSourceAsync），
+            // 此时用单选锚点兜底，避免切页后 Enter / 单曲命令失去目标。
+            if (_vm.SelectedRow is { } fallback && grid.Items.Contains(fallback))
             {
-                grid.SelectedItems.Add(row);
+                BatchSetDataGridSelection(grid, [fallback]);
+                _vm.SelectedRows.Add(fallback);
             }
-        }
-
-        if (_vm.SelectedRows.Count > 0)
-        {
-            var anchor = _vm.SelectedRows.FirstOrDefault(row => grid.Items.Contains(row));
-            if (anchor is not null)
+            else if (grid.SelectedItems.Count > 0)
             {
-                grid.SelectedItem = anchor;
+                grid.UnselectAll();
             }
 
             return;
         }
 
-        // SelectedRow 可能在启动恢复时先于 SelectedRows 被赋值（见 RefreshCurrentSourceAsync），
-        // 此时用单选锚点兜底，避免切页后 Enter / 单曲命令失去目标。
-        if (_vm.SelectedRow is { } fallback && grid.Items.Contains(fallback))
+        var matched = CollectMatchedSelectedRows(grid.Items);
+        if (matched.Count == 0)
         {
-            grid.SelectedItems.Add(fallback);
-            grid.SelectedItem = fallback;
-            _vm.SelectedRows.Add(fallback);
+            if (grid.SelectedItems.Count > 0)
+            {
+                grid.UnselectAll();
+            }
+
+            return;
         }
+
+        if (matched.Count == grid.Items.Count)
+        {
+            if (grid.SelectedItems.Count != grid.Items.Count)
+            {
+                grid.SelectAll();
+            }
+
+            return;
+        }
+
+        BatchSetDataGridSelection(grid, matched);
     }
 
     private void ApplySelection(ListView list)
     {
-        list.SelectedItems.Clear();
-        foreach (var row in _vm.SelectedRows)
+        if (_vm.SelectedRows.Count == 0)
         {
-            if (list.Items.Contains(row))
+            if (_vm.SelectedRow is { } fallback && list.Items.Contains(fallback))
             {
-                list.SelectedItems.Add(row);
+                BatchSetListViewSelection(list, [fallback]);
+                _vm.SelectedRows.Add(fallback);
+            }
+            else if (list.SelectedItems.Count > 0)
+            {
+                list.UnselectAll();
+            }
+
+            return;
+        }
+
+        var matched = CollectMatchedSelectedRows(list.Items);
+        if (matched.Count == 0)
+        {
+            if (list.SelectedItems.Count > 0)
+            {
+                list.UnselectAll();
+            }
+
+            return;
+        }
+
+        if (matched.Count == list.Items.Count)
+        {
+            if (list.SelectedItems.Count != list.Items.Count)
+            {
+                list.SelectAll();
+            }
+
+            return;
+        }
+
+        BatchSetListViewSelection(list, matched);
+    }
+
+    /// <summary>
+    /// 单次 O(N) 扫描把 <see cref="MainViewModel.SelectedRows"/> 与控件当前项求交集，
+    /// 消除逐项 <c>Items.Contains</c> 造成的 O(K×N) 退化；若单选锚点在交集中则置于首位。
+    /// </summary>
+    private List<object> CollectMatchedSelectedRows(ItemCollection items)
+    {
+        if (_vm.SelectedRows.Count == 0 || items.Count == 0)
+        {
+            return [];
+        }
+
+        var desired = new HashSet<object>(_vm.SelectedRows);
+        var matched = new List<object>(Math.Min(desired.Count, items.Count));
+        object? anchor = _vm.SelectedRow is { } selectedRow && desired.Contains(selectedRow)
+            ? selectedRow
+            : null;
+        var anchorFound = false;
+
+        foreach (var item in items)
+        {
+            if (!desired.Contains(item))
+            {
+                continue;
+            }
+
+            if (anchor is not null && ReferenceEquals(item, anchor))
+            {
+                anchorFound = true;
+            }
+            else
+            {
+                matched.Add(item);
             }
         }
 
-        var anchor = _vm.SelectedRows.FirstOrDefault(row => list.Items.Contains(row));
-        if (anchor is not null)
+        if (anchorFound && anchor is not null)
         {
-            list.SelectedItem = anchor;
+            if (matched.Count == 0)
+            {
+                matched.Add(anchor);
+            }
+            else
+            {
+                matched.Add(matched[0]);
+                matched[0] = anchor;
+            }
+        }
+
+        return matched;
+    }
+
+    private static void BatchSetListViewSelection(ListView list, IReadOnlyList<object> items)
+    {
+        if (items.Count == 0)
+        {
+            if (list.SelectedItems.Count > 0)
+            {
+                list.UnselectAll();
+            }
+
+            return;
+        }
+
+        if (SetListBoxSelectedItemsDelegate is not null)
+        {
+            SetListBoxSelectedItemsDelegate(list, items);
+            return;
+        }
+
+        list.SelectedItems.Clear();
+        for (var i = 0; i < items.Count; i++)
+        {
+            list.SelectedItems.Add(items[i]);
+        }
+    }
+
+    private static void BatchSetDataGridSelection(DataGrid grid, IReadOnlyList<object> items)
+    {
+        if (items.Count == 0)
+        {
+            if (grid.SelectedItems.Count > 0)
+            {
+                grid.UnselectAll();
+            }
+
+            return;
+        }
+
+        if (BeginMultiSelectorUpdateDelegate is not null && EndMultiSelectorUpdateDelegate is not null)
+        {
+            BeginMultiSelectorUpdateDelegate(grid);
+            try
+            {
+                grid.SelectedItems.Clear();
+                for (var i = 0; i < items.Count; i++)
+                {
+                    grid.SelectedItems.Add(items[i]);
+                }
+            }
+            finally
+            {
+                EndMultiSelectorUpdateDelegate(grid);
+            }
+
+            return;
+        }
+
+        grid.SelectedItems.Clear();
+        for (var i = 0; i < items.Count; i++)
+        {
+            grid.SelectedItems.Add(items[i]);
+        }
+    }
+
+    private static Func<ListBox, IEnumerable, bool>? CreateSetListBoxSelectedItemsDelegate()
+    {
+        try
+        {
+            var method = typeof(ListBox).GetMethod(
+                "SetSelectedItems",
+                BindingFlags.Instance | BindingFlags.NonPublic,
+                binder: null,
+                types: [typeof(IEnumerable)],
+                modifiers: null);
+            return method?.CreateDelegate<Func<ListBox, IEnumerable, bool>>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Action<MultiSelector>? CreateMultiSelectorAction(string methodName)
+    {
+        try
+        {
+            var method = typeof(MultiSelector).GetMethod(
+                methodName,
+                BindingFlags.Instance | BindingFlags.NonPublic,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+            return method?.CreateDelegate<Action<MultiSelector>>();
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -815,17 +1063,13 @@ public partial class MainWindow : Window
         }
 
         var target = (Keyboard.Modifiers & ModifierKeys.Control) != 0
-            ? GroupedList.SelectedItems.Cast<TrackRowViewModel>().Concat(rows).Distinct().ToList()
-            : rows;
+            ? GroupedList.SelectedItems.Cast<object>().Concat(rows).Distinct().ToList()
+            : rows.Cast<object>().ToList();
 
         _suppressSelectionSync = true;
         try
         {
-            GroupedList.SelectedItems.Clear();
-            foreach (var row in target)
-            {
-                GroupedList.SelectedItems.Add(row);
-            }
+            BatchSetListViewSelection(GroupedList, target);
         }
         finally
         {
@@ -926,14 +1170,22 @@ public partial class MainWindow : Window
 
     private async void OnLoudnessAdjustClick(object sender, RoutedEventArgs e)
     {
-        var targets = _vm.GetFileOperationTargets();
-        if (targets.Count != 1)
+        try
         {
-            _dialogs.Info("请先在歌曲列表中选中一首歌曲，再调整响度。", "响度调整");
-            return;
-        }
+            var targets = _vm.GetFileOperationTargets();
+            if (targets.Count != 1)
+            {
+                _dialogs.Info("请先在歌曲列表中选中一首歌曲，再调整响度。", "响度调整");
+                return;
+            }
 
-        await _loudness.AdjustSingleAsync(targets[0].Track);
+            await _loudness.AdjustSingleAsync(targets[0].Track);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Loudness adjustment action failed", ex);
+            _vm.SetStatus($"响度调整失败：{ex.Message}");
+        }
     }
 
     // =====================================================================
@@ -1123,7 +1375,9 @@ public partial class MainWindow : Window
                 return match;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = source is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(source)
+                : LogicalTreeHelper.GetParent(source);
         }
 
         return null;
@@ -1139,10 +1393,17 @@ public partial class MainWindow : Window
     private bool _marqueeAdditive;
     private bool _marqueeMoved;
     private Point _marqueeStart;
+    private double _marqueeStartScrollOffset;
+    private int _marqueeAnchorIndex = -1;
     private DataGrid? _marqueeGrid;
     private ListView? _marqueeList;
     private ScrollViewer? _marqueeScroll;
     private readonly HashSet<object> _marqueeBaseItems = [];
+    private readonly List<object> _marqueeOrderedItems = [];
+    private readonly Dictionary<object, int> _marqueeIndexByItem = [];
+    private readonly Stack<DependencyObject> _visualTraversalStack = new(64);
+    private readonly List<DataGridRow> _marqueeVisibleGridRows = [];
+    private readonly List<ListViewItem> _marqueeVisibleListItems = [];
 
     private void OnTrackGridMarqueeStart(object sender, MouseButtonEventArgs e) => StartMarquee(TrackGrid, e);
 
@@ -1183,6 +1444,9 @@ public partial class MainWindow : Window
         _marqueeGrid = host as DataGrid;
         _marqueeList = host as ListView;
         _marqueeScroll = FindDescendant<ScrollViewer>(host);
+        _marqueeStartScrollOffset = _marqueeScroll?.VerticalOffset ?? 0;
+        _marqueeAnchorIndex = -1;
+        BuildMarqueeOrderIndex();
 
         _marqueeBaseItems.Clear();
         if (_marqueeGrid is not null)
@@ -1194,7 +1458,7 @@ public partial class MainWindow : Window
 
             if (!_marqueeAdditive)
             {
-                _marqueeGrid.SelectedItems.Clear();
+                _marqueeGrid.UnselectAll();
             }
         }
         else if (_marqueeList is not null)
@@ -1206,13 +1470,93 @@ public partial class MainWindow : Window
 
             if (!_marqueeAdditive)
             {
-                _marqueeList.SelectedItems.Clear();
+                _marqueeList.UnselectAll();
             }
         }
 
         MarqueeLayer.Visibility = Visibility.Visible;
         MarqueeBorder.Visibility = Visibility.Collapsed;
         host.CaptureMouse();
+    }
+
+    private void BuildMarqueeOrderIndex()
+    {
+        _marqueeOrderedItems.Clear();
+        _marqueeIndexByItem.Clear();
+
+        if (_marqueeGrid is not null)
+        {
+            foreach (var item in _marqueeGrid.Items)
+            {
+                if (item is not null && _marqueeIndexByItem.TryAdd(item, _marqueeOrderedItems.Count))
+                {
+                    _marqueeOrderedItems.Add(item);
+                }
+            }
+
+            return;
+        }
+
+        if (_marqueeList is null)
+        {
+            return;
+        }
+
+        if (_marqueeList.Items.Groups is { Count: > 0 } groups)
+        {
+            foreach (var groupObj in groups)
+            {
+                if (groupObj is CollectionViewGroup group)
+                {
+                    AppendGroupItemsInVisualOrder(group);
+                }
+            }
+
+            return;
+        }
+
+        foreach (var item in _marqueeList.Items)
+        {
+            if (item is not null && _marqueeIndexByItem.TryAdd(item, _marqueeOrderedItems.Count))
+            {
+                _marqueeOrderedItems.Add(item);
+            }
+        }
+    }
+
+    private void AppendGroupItemsInVisualOrder(CollectionViewGroup group)
+    {
+        foreach (var child in group.Items)
+        {
+            if (child is CollectionViewGroup nested)
+            {
+                AppendGroupItemsInVisualOrder(nested);
+            }
+            else if (child is not null && _marqueeIndexByItem.TryAdd(child, _marqueeOrderedItems.Count))
+            {
+                _marqueeOrderedItems.Add(child);
+            }
+        }
+    }
+
+    private double ComputeMarqueeScrollDeltaPx()
+    {
+        if (_marqueeScroll is null)
+        {
+            return 0;
+        }
+
+        var unitDelta = _marqueeScroll.VerticalOffset - _marqueeStartScrollOffset;
+        if (Math.Abs(unitDelta) < 1e-6)
+        {
+            return 0;
+        }
+
+        var presenter = FindScrollContentPresenter(_marqueeScroll);
+        var pixelsPerUnit = presenter is { ActualHeight: > 0 } && _marqueeScroll.ViewportHeight > 0
+            ? presenter.ActualHeight / _marqueeScroll.ViewportHeight
+            : 1.0;
+        return unitDelta * pixelsPerUnit;
     }
 
     private void ContinueMarquee(MouseEventArgs e)
@@ -1228,20 +1572,33 @@ public partial class MainWindow : Window
             return;
         }
 
-        var rect = new Rect(_marqueeStart, e.GetPosition(MarqueeLayer));
-        if (!_marqueeMoved && rect.Width < MarqueeThreshold && rect.Height < MarqueeThreshold)
+        var current = e.GetPosition(MarqueeLayer);
+        var scrollDeltaPx = ComputeMarqueeScrollDeltaPx();
+        var effectiveStart = new Point(_marqueeStart.X, _marqueeStart.Y - scrollDeltaPx);
+        var selectionRect = new Rect(effectiveStart, current);
+        if (!_marqueeMoved && selectionRect.Width < MarqueeThreshold && selectionRect.Height < MarqueeThreshold)
         {
             return;
         }
 
         _marqueeMoved = true;
-        Canvas.SetLeft(MarqueeBorder, rect.X);
-        Canvas.SetTop(MarqueeBorder, rect.Y);
-        MarqueeBorder.Width = rect.Width;
-        MarqueeBorder.Height = rect.Height;
-        MarqueeBorder.Visibility = Visibility.Visible;
+        var layerWidth = Math.Max(0, MarqueeLayer.ActualWidth);
+        var layerHeight = Math.Max(0, MarqueeLayer.ActualHeight);
+        var displayRect = Rect.Intersect(selectionRect, new Rect(0, 0, layerWidth, layerHeight));
+        if (!displayRect.IsEmpty)
+        {
+            Canvas.SetLeft(MarqueeBorder, displayRect.X);
+            Canvas.SetTop(MarqueeBorder, displayRect.Y);
+            MarqueeBorder.Width = displayRect.Width;
+            MarqueeBorder.Height = displayRect.Height;
+            MarqueeBorder.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            MarqueeBorder.Visibility = Visibility.Collapsed;
+        }
 
-        UpdateMarqueeSelection(rect);
+        UpdateMarqueeSelection(selectionRect, effectiveStart.Y, current.Y, scrollDeltaPx);
         AutoScrollMarquee();
         e.Handled = true;
     }
@@ -1254,13 +1611,7 @@ public partial class MainWindow : Window
         }
 
         var host = (IInputElement?)_marqueeGrid ?? _marqueeList;
-        _marqueeActive = false;
-        _marqueeGrid = null;
-        _marqueeList = null;
-        _marqueeScroll = null;
-        _marqueeBaseItems.Clear();
-        MarqueeLayer.Visibility = Visibility.Collapsed;
-        MarqueeBorder.Visibility = Visibility.Collapsed;
+        ResetMarqueeState();
 
         try
         {
@@ -1282,80 +1633,151 @@ public partial class MainWindow : Window
         }
     }
 
-    private void CancelMarquee()
+    private void CancelMarquee() => ResetMarqueeState();
+
+    private void ResetMarqueeState()
     {
         _marqueeActive = false;
         _marqueeGrid = null;
         _marqueeList = null;
         _marqueeScroll = null;
+        _marqueeAnchorIndex = -1;
         _marqueeBaseItems.Clear();
+        _marqueeOrderedItems.Clear();
+        _marqueeIndexByItem.Clear();
+        _marqueeVisibleGridRows.Clear();
+        _marqueeVisibleListItems.Clear();
         MarqueeLayer.Visibility = Visibility.Collapsed;
         MarqueeBorder.Visibility = Visibility.Collapsed;
     }
 
-    private void UpdateMarqueeSelection(Rect rect)
+    private void UpdateMarqueeSelection(Rect rect, double effectiveStartY, double currentY, double scrollDeltaPx)
     {
+        var visibleMatches = new List<object>();
+        var minIdx = int.MaxValue;
+        var maxIdx = -1;
+
         if (_marqueeGrid is not null)
         {
-            var desired = new HashSet<object>();
-            foreach (var row in EnumerateDescendants<DataGridRow>(_marqueeGrid))
+            CollectDescendants(_marqueeGrid, _marqueeVisibleGridRows);
+            for (var i = 0; i < _marqueeVisibleGridRows.Count; i++)
             {
-                if (row.IsVisible && Intersects(row, rect))
+                var row = _marqueeVisibleGridRows[i];
+                if (!row.IsVisible || row.Item is null || !Intersects(row, rect))
                 {
-                    desired.Add(row.Item);
+                    continue;
                 }
-            }
 
-            var currentSelected = new HashSet<object>(_marqueeGrid.SelectedItems.Cast<object>());
-            _suppressSelectionSync = true;
-            try
-            {
-                foreach (var item in currentSelected)
+                visibleMatches.Add(row.Item);
+                if (_marqueeIndexByItem.TryGetValue(row.Item, out var idx))
                 {
-                    if (!desired.Contains(item) && !(_marqueeAdditive && _marqueeBaseItems.Contains(item)))
+                    if (idx < minIdx)
                     {
-                        _marqueeGrid.SelectedItems.Remove(item);
+                        minIdx = idx;
                     }
-                }
 
-                foreach (var item in desired)
-                {
-                    if (!currentSelected.Contains(item))
+                    if (idx > maxIdx)
                     {
-                        _marqueeGrid.SelectedItems.Add(item);
+                        maxIdx = idx;
                     }
                 }
             }
-            finally
+
+            _marqueeVisibleGridRows.Clear();
+        }
+        else if (_marqueeList is not null)
+        {
+            CollectDescendants(_marqueeList, _marqueeVisibleListItems);
+            for (var i = 0; i < _marqueeVisibleListItems.Count; i++)
             {
-                _suppressSelectionSync = false;
+                var item = _marqueeVisibleListItems[i];
+                if (!item.IsVisible || item.DataContext is null || !Intersects(item, rect))
+                {
+                    continue;
+                }
+
+                visibleMatches.Add(item.DataContext);
+                if (_marqueeIndexByItem.TryGetValue(item.DataContext, out var idx))
+                {
+                    if (idx < minIdx)
+                    {
+                        minIdx = idx;
+                    }
+
+                    if (idx > maxIdx)
+                    {
+                        maxIdx = idx;
+                    }
+                }
             }
 
-            SyncSelectedRows(_marqueeGrid.SelectedItems, Array.Empty<object>());
+            _marqueeVisibleListItems.Clear();
+        }
+        else
+        {
             return;
         }
 
-        if (_marqueeList is null)
+        var startInsideViewport = effectiveStartY >= 0 && effectiveStartY <= MarqueeLayer.ActualHeight;
+        if (visibleMatches.Count > 0 && (_marqueeAnchorIndex < 0 || startInsideViewport))
         {
-            return;
+            _marqueeAnchorIndex = currentY >= effectiveStartY ? minIdx : maxIdx;
+        }
+
+        var desired = new List<object>();
+        var seen = new HashSet<object>();
+        if (_marqueeAdditive)
+        {
+            foreach (var baseItem in _marqueeBaseItems)
+            {
+                if (seen.Add(baseItem))
+                {
+                    desired.Add(baseItem);
+                }
+            }
+        }
+
+        // 自动滚动把框选起点带出视口后，起点到当前视口边缘之间被虚拟化卸载的行仍应保持选中。
+        if (_marqueeAnchorIndex >= 0 && Math.Abs(scrollDeltaPx) > 0.5 && !startInsideViewport &&
+            _marqueeOrderedItems.Count > 0)
+        {
+            var rangeEnd = effectiveStartY < 0 ? maxIdx : minIdx;
+            if (rangeEnd >= 0 && rangeEnd < _marqueeOrderedItems.Count)
+            {
+                var from = Math.Clamp(Math.Min(_marqueeAnchorIndex, rangeEnd), 0, _marqueeOrderedItems.Count - 1);
+                var to = Math.Clamp(Math.Max(_marqueeAnchorIndex, rangeEnd), 0, _marqueeOrderedItems.Count - 1);
+                for (var idx = from; idx <= to; idx++)
+                {
+                    var item = _marqueeOrderedItems[idx];
+                    if (seen.Add(item))
+                    {
+                        desired.Add(item);
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (var i = 0; i < visibleMatches.Count; i++)
+            {
+                var item = visibleMatches[i];
+                if (seen.Add(item))
+                {
+                    desired.Add(item);
+                }
+            }
         }
 
         _suppressSelectionSync = true;
         try
         {
-            foreach (var item in EnumerateDescendants<ListViewItem>(_marqueeList))
+            if (_marqueeGrid is not null)
             {
-                if (!item.IsVisible)
-                {
-                    continue;
-                }
-
-                var shouldSelect = Intersects(item, rect) ||
-                                   (_marqueeAdditive && _marqueeBaseItems.Contains(item.DataContext));
-                if (item.IsSelected != shouldSelect)
-                {
-                    item.IsSelected = shouldSelect;
-                }
+                BatchSetDataGridSelection(_marqueeGrid, desired);
+            }
+            else if (_marqueeList is not null)
+            {
+                BatchSetListViewSelection(_marqueeList, desired);
             }
         }
         finally
@@ -1363,7 +1785,14 @@ public partial class MainWindow : Window
             _suppressSelectionSync = false;
         }
 
-        SyncSelectedRows(_marqueeList.SelectedItems, Array.Empty<object>());
+        if (_marqueeGrid is not null)
+        {
+            SyncSelectedRows(_marqueeGrid.SelectedItems, Array.Empty<object>());
+        }
+        else if (_marqueeList is not null)
+        {
+            SyncSelectedRows(_marqueeList.SelectedItems, Array.Empty<object>());
+        }
     }
 
     private bool Intersects(FrameworkElement element, Rect rect)
@@ -1426,21 +1855,35 @@ public partial class MainWindow : Window
         return null;
     }
 
-    private static IEnumerable<T> EnumerateDescendants<T>(DependencyObject root) where T : DependencyObject
+    /// <summary>非递归可视树遍历，复用栈并命中目标容器即停止向下钻取（避免扫描行内所有单元格元素）。</summary>
+    private void CollectDescendants<T>(DependencyObject root, List<T> results) where T : DependencyObject
     {
-        var count = VisualTreeHelper.GetChildrenCount(root);
-        for (var i = 0; i < count; i++)
+        results.Clear();
+        _visualTraversalStack.Clear();
+        _visualTraversalStack.Push(root);
+        try
         {
-            var child = VisualTreeHelper.GetChild(root, i);
-            if (child is T match)
+            while (_visualTraversalStack.Count > 0)
             {
-                yield return match;
+                var current = _visualTraversalStack.Pop();
+                var count = VisualTreeHelper.GetChildrenCount(current);
+                for (var i = count - 1; i >= 0; i--)
+                {
+                    var child = VisualTreeHelper.GetChild(current, i);
+                    if (child is T match)
+                    {
+                        results.Add(match);
+                    }
+                    else
+                    {
+                        _visualTraversalStack.Push(child);
+                    }
+                }
             }
-
-            foreach (var nested in EnumerateDescendants<T>(child))
-            {
-                yield return nested;
-            }
+        }
+        finally
+        {
+            _visualTraversalStack.Clear();
         }
     }
 
@@ -1532,12 +1975,18 @@ public partial class MainWindow : Window
             : GroupedHeaderGrid.ColumnDefinitions[1].ActualWidth - siblingWidth;
         var maxWidth = Math.Max(header.Width, Math.Max(header.MinWidth,
             Math.Min(MaxGroupedColumnWidth, available)));
-        _host.Logger.Debug(
-            $"Grouped column drag clamp: key={header.Key} pin={header.Pin} grid={GroupedHeaderGrid.ActualWidth:F1} " +
-            $"cover={GroupedHeaderGrid.ColumnDefinitions[0].ActualWidth:F1} " +
-            $"left={GroupedHeaderGrid.ColumnDefinitions[1].ActualWidth:F1} " +
-            $"right={GroupedHeaderGrid.ColumnDefinitions[2].ActualWidth:F1} inset={GroupedRightHeaderItems.Margin.Right:F1} " +
-            $"siblings={siblingWidth:F1} reserve={contentReserve:F1} max={maxWidth:F1}");
+        var now = Environment.TickCount64;
+        if (now - _lastGroupedClampLogTimestamp >= 250)
+        {
+            _lastGroupedClampLogTimestamp = now;
+            _host.Logger.Debug(
+                $"Grouped column drag clamp: key={header.Key} pin={header.Pin} grid={GroupedHeaderGrid.ActualWidth:F1} " +
+                $"cover={GroupedHeaderGrid.ColumnDefinitions[0].ActualWidth:F1} " +
+                $"left={GroupedHeaderGrid.ColumnDefinitions[1].ActualWidth:F1} " +
+                $"right={GroupedHeaderGrid.ColumnDefinitions[2].ActualWidth:F1} inset={GroupedRightHeaderItems.Margin.Right:F1} " +
+                $"siblings={siblingWidth:F1} reserve={contentReserve:F1} max={maxWidth:F1}");
+        }
+
         return maxWidth;
     }
 
@@ -1728,8 +2177,8 @@ public partial class MainWindow : Window
         _host.Logger.Warn(
             $"Album group cover size was not applied (width={cover.Width:F1}, expected={expected:F1}, " +
             $"group={first?.AlbumGroupTitle ?? "?"}); repairing the element.");
-        cover.Width = expected;
-        cover.Height = expected;
+        cover.SetCurrentValue(FrameworkElement.WidthProperty, expected);
+        cover.SetCurrentValue(FrameworkElement.HeightProperty, expected);
     }
 
     private void OnGroupCoverIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -1796,32 +2245,53 @@ public partial class MainWindow : Window
     private void ReleaseGroupCover(CollectionViewGroup group)
     {
         var first = group.Items.OfType<TrackRowViewModel>().FirstOrDefault();
-        if (first is not null && first.GroupCoverImage is not null)
+        if (first is not null)
         {
-            first.GroupCoverImage = null;
+            if (first.GroupCoverImage is not null)
+            {
+                first.GroupCoverImage = null;
+            }
+
+            _vm.UntrackVisibleGroupCover(first);
         }
     }
 
     private async void OnRefreshRowCoverCacheClick(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuItem { DataContext: TrackRowViewModel row })
+        try
         {
-            await _vm.RefreshRowCoverCacheAsync(row);
+            if (sender is MenuItem { DataContext: TrackRowViewModel row })
+            {
+                await _vm.RefreshRowCoverCacheAsync(row);
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Refreshing row cover cache failed", ex);
+            _vm.SetStatus($"刷新封面缓存失败：{ex.Message}");
         }
     }
 
     private async void OnRefreshGroupCoverCacheClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not MenuItem { DataContext: CollectionViewGroup group })
+        try
         {
-            return;
-        }
+            if (sender is not MenuItem { DataContext: CollectionViewGroup group })
+            {
+                return;
+            }
 
-        // 组封面绑定的是 Items[0]，刷新也必须以第一行为准；用其它行会失效错误的封面键。
-        var first = group.Items.OfType<TrackRowViewModel>().FirstOrDefault();
-        if (first is not null)
+            // 组封面绑定的是 Items[0]，刷新也必须以第一行为准；用其它行会失效错误的封面键。
+            var first = group.Items.OfType<TrackRowViewModel>().FirstOrDefault();
+            if (first is not null)
+            {
+                await _vm.RefreshGroupCoverCacheAsync(first);
+            }
+        }
+        catch (Exception ex)
         {
-            await _vm.RefreshGroupCoverCacheAsync(first);
+            _host.Logger.Error("Refreshing group cover cache failed", ex);
+            _vm.SetStatus($"刷新分组封面缓存失败：{ex.Message}");
         }
     }
 
@@ -1957,17 +2427,33 @@ public partial class MainWindow : Window
 
     private async void OnPropertiesClick(object sender, RoutedEventArgs e)
     {
-        if (GetActiveListSelectedRow() is { } row)
+        try
         {
-            await _vm.EditTagsCommand.ExecuteAsync(row);
+            if (GetActiveListSelectedRow() is { } row)
+            {
+                await _vm.EditTagsCommand.ExecuteAsync(row);
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Opening tag properties failed", ex);
+            _vm.SetStatus($"打开标签属性失败：{ex.Message}");
         }
     }
 
     private async void OnWebTagSearchClick(object sender, RoutedEventArgs e)
     {
-        if (GetActiveListSelectedRow() is { } row)
+        try
         {
-            await _vm.SearchWebTagsCommand.ExecuteAsync(row);
+            if (GetActiveListSelectedRow() is { } row)
+            {
+                await _vm.SearchWebTagsCommand.ExecuteAsync(row);
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Opening Web tag search failed", ex);
+            _vm.SetStatus($"打开 Web 搜索标签失败：{ex.Message}");
         }
     }
 
@@ -2046,11 +2532,31 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private async void OnAddToPlaylistClick(object sender, RoutedEventArgs e) =>
-        await _vm.AddSelectedToPlaylistCommand.ExecuteAsync(null);
+    private async void OnAddToPlaylistClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _vm.AddSelectedToPlaylistCommand.ExecuteAsync(null);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Adding selected tracks to playlist failed", ex);
+            _vm.SetStatus($"添加到播放列表失败：{ex.Message}");
+        }
+    }
 
-    private async void OnRemoveSelectedClick(object sender, RoutedEventArgs e) =>
-        await _vm.RemoveSelectedCommand.ExecuteAsync(null);
+    private async void OnRemoveSelectedClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _vm.RemoveSelectedCommand.ExecuteAsync(null);
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Removing selected tracks failed", ex);
+            _vm.SetStatus($"移除歌曲失败：{ex.Message}");
+        }
+    }
 
     private void OnRevealClick(object sender, RoutedEventArgs e) => _vm.RevealInExplorerCommand.Execute(null);
 
@@ -2114,7 +2620,7 @@ public partial class MainWindow : Window
             _seekDragged = true;
         }
 
-        ApplySeekTarget(ComputeSeekValue(e), "move");
+        ApplySeekTarget(ComputeSeekValue(e, throttleLog: true), "move");
         e.Handled = true;
     }
 
@@ -2142,15 +2648,21 @@ public partial class MainWindow : Window
         CommitSeekInteraction();
     }
 
-    private double ComputeSeekValue(MouseEventArgs e)
+    private double ComputeSeekValue(MouseEventArgs e, bool throttleLog = false)
     {
         // Ratio against the whole slider is deterministic and independent of the template's
         // track/thumb sizing (which is only a few pixels of difference at any duration).
         var position = e.GetPosition(SeekSlider);
         var ratio = Math.Clamp(position.X / Math.Max(SeekSlider.ActualWidth, 1), 0, 1);
         var value = SeekSlider.Minimum + ratio * (SeekSlider.Maximum - SeekSlider.Minimum);
-        _host.Logger.Debug(
-            $"Seek point: x={position.X:F1} width={SeekSlider.ActualWidth:F1} ratio={ratio:F3} value={value:F2}s");
+        var now = Environment.TickCount64;
+        if (!throttleLog || now - _lastSeekPointLogTimestamp >= 200)
+        {
+            _lastSeekPointLogTimestamp = now;
+            _host.Logger.Debug(
+                $"Seek point: x={position.X:F1} width={SeekSlider.ActualWidth:F1} ratio={ratio:F3} value={value:F2}s");
+        }
+
         return value;
     }
 
@@ -2249,88 +2761,99 @@ public partial class MainWindow : Window
 
     private async void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        // ADR-034：BPM 修正 / Tap 轻点测速浮层打开时，按键留给浮层处理，避免敲空格测速把歌暂停。
-        if (NowPlayingBpmPopup.IsOpen)
+        try
         {
-            return;
-        }
+            // ADR-034：BPM 修正 / Tap 轻点测速浮层打开时，按键留给浮层处理，避免敲空格测速把歌暂停。
+            if (NowPlayingBpmPopup.IsOpen)
+            {
+                return;
+            }
 
-        // ADR-015: 波形进度条有键盘焦点时，跳转键（←/→/PageUp/PageDown/Home/End）必须留给控件，
-        // 不能被全局播放快捷键或窗口内置动作吃掉。
-        if (Keyboard.FocusedElement is WaveformSeekBar && IsWaveformNavigationKey(e.Key))
-        {
-            _host.Logger.Debug($"Waveform navigation key left to control: {e.Key} modifiers={Keyboard.Modifiers}");
-            return;
-        }
+            var normalizedKey = HotkeyCaptureButton.NormalizeKey(e);
+            var modifiers = Keyboard.Modifiers;
 
-        // User-configured playback hotkeys win over the built-in shortcuts below.
-        if (_hotkeys.TryHandleLocal(e))
-        {
-            e.Handled = true;
-            return;
-        }
+            // ADR-015: 波形进度条有键盘焦点时，跳转键（←/→/PageUp/PageDown/Home/End）必须留给控件，
+            // 不能被全局播放快捷键或窗口内置动作吃掉。
+            if (Keyboard.FocusedElement is WaveformSeekBar && IsWaveformNavigationKey(normalizedKey))
+            {
+                _host.Logger.Debug($"Waveform navigation key left to control: {normalizedKey} modifiers={modifiers}");
+                return;
+            }
 
-        var focused = Keyboard.FocusedElement as DependencyObject;
-        var isTextInput = focused is TextBox ||
-                          (focused is FrameworkElement fe && fe.TemplatedParent is TextBox);
+            // User-configured playback hotkeys win over the built-in shortcuts below.
+            if (_hotkeys.TryHandleLocal(e))
+            {
+                e.Handled = true;
+                return;
+            }
 
-        // Alt+Enter 是“打开标签属性”的内置回退快捷键。WPF 在按住 Alt 时把按键报告为
-        // Key.System（真实按键在 SystemKey），因此必须在 switch 之前单独判断，不能直接
-        // 匹配 case Key.Enter，否则内置 Alt+Enter 永远不会触发（自定义绑定走
-        // TryHandleLocal 时已做过同样的归一化，所以那里的 Alt+Enter 是正常的）。
-        // 用户为该动作配置了快捷键后不再响应内置组合，避免同一动作存在两个快捷键。
-        var normalizedKey = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (normalizedKey == Key.Enter && Keyboard.Modifiers == ModifierKeys.Alt && !isTextInput &&
-            !HasConfiguredHotkey(HotkeyAction.OpenTagProperties) &&
-            _vm.SelectedRow is { } propertiesRow)
-        {
-            e.Handled = true;
-            await _vm.EditTagsCommand.ExecuteAsync(propertiesRow);
-            return;
-        }
+            var focused = Keyboard.FocusedElement as DependencyObject;
+            var isTextInput = focused is TextBox ||
+                              (focused is FrameworkElement fe && fe.TemplatedParent is TextBox);
+            var isInteractiveControl = focused is ButtonBase or ComboBox or ComboBoxItem or MenuItem ||
+                                       FindAncestor<ButtonBase>(focused) is not null ||
+                                       FindAncestor<ComboBox>(focused) is not null ||
+                                       FindAncestor<MenuItem>(focused) is not null;
 
-        switch (e.Key)
-        {
-            case Key.Space when !isTextInput:
+            // Alt+Enter 是“打开标签属性”的内置回退快捷键。WPF 在按住 Alt 时把按键报告为
+            // Key.System（真实按键在 SystemKey），中文 IME 下也可能报告为 ImeProcessed/DeadCharProcessed，
+            // 因此统一归一化后再匹配。用户为该动作配置了快捷键后不再响应内置组合。
+            if (normalizedKey == Key.Enter && modifiers == ModifierKeys.Alt && !isTextInput &&
+                !HasConfiguredHotkey(HotkeyAction.OpenTagProperties) &&
+                _vm.SelectedRow is { } propertiesRow)
+            {
                 e.Handled = true;
-                await _vm.PlayPauseCommand.ExecuteAsync(null);
-                break;
-            case Key.Enter when !isTextInput && _vm.SelectedRow is { } row:
-                e.Handled = true;
-                await _vm.PlayRowCommand.ExecuteAsync(row);
-                break;
-            case Key.Delete when !isTextInput:
-                e.Handled = true;
-                await _vm.RemoveSelectedCommand.ExecuteAsync(null);
-                break;
-            case Key.O when Keyboard.Modifiers == ModifierKeys.Control:
-                e.Handled = true;
-                await _vm.AddFilesCommand.ExecuteAsync(null);
-                break;
-            case Key.F5:
-                e.Handled = true;
-                await _vm.RescanCommand.ExecuteAsync(null);
-                break;
-            case Key.M when Keyboard.Modifiers == ModifierKeys.Control:
-                // Ctrl+M 是静音切换的内置回退快捷键；用户自定义该动作后交给上面的
-                // TryHandleLocal 处理。
-                if (!HasConfiguredHotkey(HotkeyAction.Mute))
-                {
+                await _vm.EditTagsCommand.ExecuteAsync(propertiesRow);
+                return;
+            }
+
+            switch (normalizedKey)
+            {
+                case Key.Space when modifiers == ModifierKeys.None && !isTextInput && !isInteractiveControl:
                     e.Handled = true;
-                    _vm.ToggleMuteCommand.Execute(null);
-                }
-
-                break;
-            case Key.F when Keyboard.Modifiers == ModifierKeys.Control:
-                // Ctrl+F opens the advanced search unless the user bound that action to a
-                // different key in the settings dialog (then TryHandleLocal above ran it).
-                if (!HasConfiguredHotkey(HotkeyAction.OpenSearch))
-                {
+                    await _vm.PlayPauseCommand.ExecuteAsync(null);
+                    break;
+                case Key.Enter when modifiers == ModifierKeys.None && !isTextInput && !isInteractiveControl && _vm.SelectedRow is { } row:
                     e.Handled = true;
-                    _vm.OpenAdvancedSearchCommand.Execute(null);
-                }
+                    await _vm.PlayRowCommand.ExecuteAsync(row);
+                    break;
+                case Key.Delete when modifiers == ModifierKeys.None && !isTextInput:
+                    e.Handled = true;
+                    await _vm.RemoveSelectedCommand.ExecuteAsync(null);
+                    break;
+                case Key.O when modifiers == ModifierKeys.Control:
+                    e.Handled = true;
+                    await _vm.AddFilesCommand.ExecuteAsync(null);
+                    break;
+                case Key.F5:
+                    e.Handled = true;
+                    await _vm.RescanCommand.ExecuteAsync(null);
+                    break;
+                case Key.M when modifiers == ModifierKeys.Control:
+                    // Ctrl+M 是静音切换的内置回退快捷键；用户自定义该动作后交给上面的
+                    // TryHandleLocal 处理。
+                    if (!HasConfiguredHotkey(HotkeyAction.Mute))
+                    {
+                        e.Handled = true;
+                        _vm.ToggleMuteCommand.Execute(null);
+                    }
 
-                break;
+                    break;
+                case Key.F when modifiers == ModifierKeys.Control:
+                    // Ctrl+F opens the advanced search unless the user bound that action to a
+                    // different key in the settings dialog (then TryHandleLocal above ran it).
+                    if (!HasConfiguredHotkey(HotkeyAction.OpenSearch))
+                    {
+                        e.Handled = true;
+                        _vm.OpenAdvancedSearchCommand.Execute(null);
+                    }
+
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Error("Handling window key press failed", ex);
         }
     }
 

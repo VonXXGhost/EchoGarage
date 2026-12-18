@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace EchoGarage.Core.Models;
 
 /// <summary>标签编辑页可修改的字段 key（与 UI 一一对应）。</summary>
@@ -38,7 +40,7 @@ public sealed class TagBatchEdit
 
 public static class TagBatchEditor
 {
-    /// <summary>取一个文件的各字段文本值（0 表示空，供 UI 比较多值）。</summary>
+    /// <summary>取一个文件的各字段文本值（0 表示空，供 UI 比较多值与规范化规则读取）。</summary>
     public static IReadOnlyDictionary<string, string> GetFieldValues(AudioTagData tag) =>
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -48,9 +50,11 @@ public static class TagBatchEditor
             [TagFieldKeys.AlbumArtist] = tag.AlbumArtist,
             [TagFieldKeys.Composer] = tag.Composer,
             [TagFieldKeys.Genre] = tag.Genre,
-            [TagFieldKeys.Year] = tag.Year is > 0 ? tag.Year.Value.ToString() : string.Empty,
-            [TagFieldKeys.TrackNumber] = tag.TrackNumber > 0 ? tag.TrackNumber.ToString() : string.Empty,
-            [TagFieldKeys.DiscNumber] = tag.DiscNumber > 0 ? tag.DiscNumber.ToString() : string.Empty,
+            [TagFieldKeys.Year] = !string.IsNullOrWhiteSpace(tag.YearText)
+                ? tag.YearText.Trim()
+                : tag.Year is > 0 ? tag.Year.Value.ToString(CultureInfo.InvariantCulture) : string.Empty,
+            [TagFieldKeys.TrackNumber] = tag.TrackNumber > 0 ? tag.TrackNumber.ToString(CultureInfo.InvariantCulture) : string.Empty,
+            [TagFieldKeys.DiscNumber] = tag.DiscNumber > 0 ? tag.DiscNumber.ToString(CultureInfo.InvariantCulture) : string.Empty,
             [TagFieldKeys.Comment] = tag.Comment,
             [TagFieldKeys.Bpm] = Services.BpmFormatter.FormatInput(tag.Bpm)
         };
@@ -88,11 +92,13 @@ public static class TagBatchEditor
         if (edit.Fields.TryGetValue(TagFieldKeys.Comment, out var comment)) model.Comment = comment;
         if (edit.Fields.TryGetValue(TagFieldKeys.Year, out var year))
         {
-            // 用户编辑了年份字段：值可能是纯年份，也可能包含月/日（如 "2023-05-12"）。
-            // Year 仍按整数解析（无法解析时为 0），原始文本交给 YearText 写回文件。
+            // 用户编辑或规范化了年份字段：值可能是纯年份，也可能包含月/日（如 "2023-05-12"）。
+            // 从年份或日期前缀提取 4 位年份写入 Year 供列表/排序使用，原始文本交给 YearText 写回文件；
+            // "0" 与空白均按清空处理，避免把字面量 "0" 写回 DATE/TDRC。
+            var trimmedYear = year.Trim();
             model.YearChanged = true;
-            model.Year = ParseInt(year);
-            model.YearText = year.Trim();
+            model.Year = ParseYearNumber(trimmedYear);
+            model.YearText = trimmedYear == "0" ? string.Empty : trimmedYear;
         }
         if (edit.Fields.TryGetValue(TagFieldKeys.TrackNumber, out var track)) model.TrackNumber = ParseInt(track);
         if (edit.Fields.TryGetValue(TagFieldKeys.DiscNumber, out var disc)) model.DiscNumber = ParseInt(disc);
@@ -114,5 +120,30 @@ public static class TagBatchEditor
         return model;
     }
 
-    private static int ParseInt(string text) => int.TryParse(text, out var value) && value > 0 ? value : 0;
+    private static int ParseInt(string text) =>
+        int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value > 0
+            ? value
+            : 0;
+
+    private static int ParseYearNumber(string trimmed)
+    {
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var exact))
+        {
+            return exact > 0 ? exact : 0;
+        }
+
+        if (trimmed.Length >= 4 &&
+            char.IsAsciiDigit(trimmed[0]) &&
+            char.IsAsciiDigit(trimmed[1]) &&
+            char.IsAsciiDigit(trimmed[2]) &&
+            char.IsAsciiDigit(trimmed[3]) &&
+            (trimmed.Length == 4 || !char.IsAsciiDigit(trimmed[4])) &&
+            int.TryParse(trimmed.AsSpan(0, 4), NumberStyles.None, CultureInfo.InvariantCulture, out var leading) &&
+            leading > 0)
+        {
+            return leading;
+        }
+
+        return 0;
+    }
 }

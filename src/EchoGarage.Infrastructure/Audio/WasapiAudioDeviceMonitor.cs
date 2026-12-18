@@ -118,7 +118,13 @@ public sealed class WasapiAudioDeviceMonitor : IAudioDeviceMonitor
             }
 
             // 强引用：见类注释（NAudio #1021）。
-            _notificationClient = client;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_thread, Thread.CurrentThread))
+                {
+                    _notificationClient = client;
+                }
+            }
 
             var snapshot = WasapiOutputDeviceEnumerator.GetActiveRenderDevices(enumerator);
             _lastSnapshot = snapshot;
@@ -137,9 +143,19 @@ public sealed class WasapiAudioDeviceMonitor : IAudioDeviceMonitor
                 {
                     // 热插拔往往伴随一串端点事件（禁用 / 启用 / 默认设备切换），合并成一次重扫。
                     Thread.Sleep(DebounceDelay);
+                    if (_stopRequested)
+                    {
+                        break;
+                    }
+
                     while (_wake.WaitOne(0))
                     {
                         // 排空去抖窗口内累计的唤醒信号。
+                    }
+
+                    if (_stopRequested)
+                    {
+                        break;
                     }
                 }
 
@@ -194,9 +210,16 @@ public sealed class WasapiAudioDeviceMonitor : IAudioDeviceMonitor
 
             lock (_gate)
             {
-                _notificationClient = null;
-                _thread = null;
-                _started = false;
+                if (ReferenceEquals(_notificationClient, client))
+                {
+                    _notificationClient = null;
+                }
+
+                if (ReferenceEquals(_thread, Thread.CurrentThread))
+                {
+                    _thread = null;
+                    _started = false;
+                }
             }
 
             _logger.Info("Audio device monitor stopped.");

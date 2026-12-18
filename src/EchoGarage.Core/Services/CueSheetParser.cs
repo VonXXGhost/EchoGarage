@@ -78,11 +78,30 @@ public static class CueSheetParser
                         throw new FormatException($"CUE 第 {lineNumber} 行：FILE 缺少文件名。");
                     }
 
-                    // A new FILE starts the next track group.
-                    current = null;
-                    currentFile = System.IO.Path.IsPathRooted(name)
-                        ? name
-                        : System.IO.Path.Combine(cueDirectory, name);
+                    if (name.IndexOf('\0') >= 0)
+                    {
+                        throw new FormatException($"CUE 第 {lineNumber} 行：FILE 路径包含非法字符。");
+                    }
+
+                    string resolvedFile;
+                    try
+                    {
+                        resolvedFile = PathUtil.NormalizeFilePath(PathUtil.ResolveAgainstBase(name, cueDirectory));
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                    {
+                        throw new FormatException($"CUE 第 {lineNumber} 行：FILE 路径无效（{name}）。", ex);
+                    }
+
+                    // Only close the active track when its INDEX 01 has already been seen.
+                    // EAC multi-file ("With Gaps / Noncompliant") CUE sheets place TRACK N + INDEX 00
+                    // under the previous FILE and then emit the new FILE before INDEX 01.
+                    if (current is not null && current.Start is not null)
+                    {
+                        current = null;
+                    }
+
+                    currentFile = resolvedFile;
                     break;
                 }
 
@@ -168,21 +187,25 @@ public static class CueSheetParser
                     if (index == 00)
                     {
                         current.Pregap = timestamp;
+                        current.PregapFilePath = currentFile;
                     }
                     else if (index == 01)
                     {
+                        current.FilePath = currentFile;
                         current.Start = timestamp;
+                        if (!string.Equals(current.PregapFilePath, currentFile, StringComparison.OrdinalIgnoreCase))
+                        {
+                            current.Pregap = null;
+                        }
                     }
 
                     break;
                 }
 
                 case "PREGAP":
-                    if (current is not null && TryParseTimestamp(argument, out var pregap))
-                    {
-                        current.Pregap = pregap;
-                    }
-
+                    // PREGAP declares a synthetic silence duration to insert before the track,
+                    // not an absolute INDEX 00 offset inside the audio file; ignore it so it
+                    // does not corrupt PregapStart or missing-INDEX-01 fallback timestamps.
                     break;
             }
         }
@@ -412,6 +435,7 @@ public static class CueSheetParser
         public string? Songwriter;
         public string? Isrc;
         public TimeSpan? Pregap;
+        public string? PregapFilePath;
         public TimeSpan? Start;
     }
 }

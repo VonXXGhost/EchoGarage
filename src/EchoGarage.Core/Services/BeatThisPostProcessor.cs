@@ -91,17 +91,17 @@ public static class BeatThisPostProcessor
         var finalBpm = estimatedBpm;
         var effectiveInlierRatio = inlierRatio;
 
+        // 分段分析识别出多段落或变速过多时，若主段落代表 BPM 有效，直接以其作为整体主 BPM，
+        // 确保全局展示值与段落明细中标记为「主」的段落（以及规则半速/倍速主速家族）一致。
+        if ((segmentation.Segments.Count >= 2 || segmentation.TooManyTempoChanges) &&
+            segmentation.PrimaryBpm is { } primaryBpm &&
+            BpmFormatter.IsValid(primaryBpm))
+        {
+            finalBpm = primaryBpm;
+        }
+
         if (octaveVariantCount > 0)
         {
-            // 若规则半速/倍速归入主 BPM 家族（含 100–200 BPM 主速优选）后，主段落速度与原始全局 KDE 峰值不同，
-            // 以主段落代表 BPM 作为整体主 BPM，确保主速展示与「主 / 半速 / 倍速」明细一致。
-            if (segmentation.PrimaryBpm is { } primaryBpm &&
-                BpmFormatter.IsValid(primaryBpm) &&
-                !BpmFormatter.AreTemposSimilar(estimatedBpm, primaryBpm))
-            {
-                finalBpm = primaryBpm;
-            }
-
             // 规则半速/倍速拍点同样踩在主 BPM 节拍网格上，计算置信度时一并计入有效内点。
             var tolerance = Math.Max(2.5, 0.03 * finalBpm);
             var combinedInliers = 0;

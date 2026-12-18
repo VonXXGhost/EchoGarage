@@ -106,11 +106,16 @@ public partial class TagPropertiesWindow : ThemedWindow
     private readonly Dictionary<string, IReadOnlyList<string>> _suggestionValues =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>媒体库流派候选的预拆分缓存（加载时拆分一次，避免每次按键重复 SplitMany）。</summary>
+    private IReadOnlyList<string> _libraryGenres = [];
+
     /// <summary>当前候选浮层的数据源；与 SuggestionList 绑定，避免每敲一个键重建控件。</summary>
     private readonly ObservableCollection<string> _suggestionMatches = [];
 
     private FieldEditor? _suggestionEditor;
     private bool _suppressSuggestionPopup;
+    private bool _saving;
+    private int _coverLoadVersion;
 
     private byte[]? _coverBytes;
     private string? _coverMime;
@@ -166,6 +171,8 @@ public partial class TagPropertiesWindow : ThemedWindow
             _suggestionMatches.Clear();
         };
         PreviewMouseDown += OnWindowPreviewMouseDown;
+        LocationChanged += (_, _) => CloseSuggestionPopup();
+        SizeChanged += (_, _) => CloseSuggestionPopup();
 
         // 候选项异步加载，不阻塞窗口打开；加载失败时服务会返回空快照。
         if (_suggestions is not null)
@@ -356,6 +363,17 @@ public partial class TagPropertiesWindow : ThemedWindow
                 textBox.PreviewKeyDown += OnSuggestionPreviewKeyDown;
                 textBox.LostKeyboardFocus += OnSuggestionTextBoxLostKeyboardFocus;
                 textBox.TextChanged += (_, _) => UpdateSuggestionPopup(editor);
+                if (definition.Key == TagFieldKeys.Genre)
+                {
+                    textBox.PreviewMouseUp += (_, _) => UpdateSuggestionPopup(editor);
+                    textBox.PreviewKeyUp += (_, args) =>
+                    {
+                        if (args.Key is Key.Left or Key.Right or Key.Home or Key.End)
+                        {
+                            UpdateSuggestionPopup(editor);
+                        }
+                    };
+                }
             }
 
             _editors.Add(editor);
@@ -421,17 +439,25 @@ public partial class TagPropertiesWindow : ThemedWindow
         }
 
         var settings = _settings.Current;
-        settings.GenreDictionary ??= [];
+        settings.GenreDictionary = TagGenreText.NormalizeEntries(settings.GenreDictionary);
         var existing = new HashSet<string>(settings.GenreDictionary, StringComparer.OrdinalIgnoreCase);
         var added = new List<string>();
+        var cappedOut = false;
         foreach (var token in tokens)
         {
             var normalized = TagGenreText.DefaultCase(TagGenreText.NormalizeEntry(token));
-            if (normalized.Length == 0 || !existing.Add(normalized))
+            if (normalized.Length == 0 || existing.Contains(normalized))
             {
                 continue;
             }
 
+            if (settings.GenreDictionary.Count >= TagGenreText.MaxEntries)
+            {
+                cappedOut = true;
+                break;
+            }
+
+            existing.Add(normalized);
             settings.GenreDictionary.Add(normalized);
             added.Add(normalized);
         }
@@ -442,11 +468,24 @@ public partial class TagPropertiesWindow : ThemedWindow
 
         if (added.Count == 0)
         {
-            ShowGenreDictionaryStatus("这些流派已经在流派字典里了。");
+            if (cappedOut)
+            {
+                ShowGenreDictionaryStatus(
+                    $"流派字典已达上限 {TagGenreText.MaxEntries} 条，请先在设置中删除不再需要的条目。",
+                    isError: true);
+            }
+            else
+            {
+                ShowGenreDictionaryStatus("这些流派已经在流派字典里了。");
+            }
+
             return;
         }
 
-        ShowGenreDictionaryStatus($"已加入流派字典：{string.Join("、", added)}（共 {_genreDictionary.Count} 条）");
+        var capSuffix = cappedOut ? $"；已达 {TagGenreText.MaxEntries} 条上限，其余条目未加入" : string.Empty;
+        ShowGenreDictionaryStatus(
+            $"已加入流派字典：{string.Join("、", added)}（共 {_genreDictionary.Count} 条{capSuffix}）",
+            isError: cappedOut);
         _ = SaveGenreDictionaryAsync();
     }
 
@@ -594,6 +633,9 @@ public partial class TagPropertiesWindow : ThemedWindow
                 _suggestionValues[key] = values.Get(key);
             }
 
+            _suggestionValues.TryGetValue(TagFieldKeys.Genre, out var rawLibraryGenres);
+            _libraryGenres = TagGenreText.SplitMany(rawLibraryGenres);
+
             // 候选项加载完成时用户可能已经开始输入：对当前聚焦的输入框补弹一次。
             foreach (var editor in _editors)
             {
@@ -661,9 +703,7 @@ public partial class TagPropertiesWindow : ThemedWindow
             }
 
             TagGenreText.TryGetTokenAt(text, editor.TextBox.CaretIndex, out var token);
-            _suggestionValues.TryGetValue(TagFieldKeys.Genre, out var libraryValues);
-            var libraryGenres = TagGenreText.SplitMany(libraryValues);
-            matches = TagSuggestionMatcher.MatchWithPriority(_genreDictionary, libraryGenres, token.Value);
+            matches = TagSuggestionMatcher.MatchWithPriority(_genreDictionary, _libraryGenres, token.Value);
             return matches.Count > 0;
         }
 
@@ -697,6 +737,14 @@ public partial class TagPropertiesWindow : ThemedWindow
         if (targetChanged || !SuggestionPopup.IsOpen)
         {
             SuggestionPopup.IsOpen = true;
+        }
+    }
+
+    private void OnFieldsScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (e.VerticalChange != 0 || e.HorizontalChange != 0)
+        {
+            CloseSuggestionPopup();
         }
     }
 
@@ -1118,7 +1166,7 @@ public partial class TagPropertiesWindow : ThemedWindow
         RefreshCoverPreview();
     }
 
-    private void OnPickCover(object sender, RoutedEventArgs e)
+    private async void OnPickCover(object sender, RoutedEventArgs e)
     {
         var dialog = new Microsoft.Win32.OpenFileDialog
         {
@@ -1131,7 +1179,7 @@ public partial class TagPropertiesWindow : ThemedWindow
             return;
         }
 
-        LoadCoverFromFile(dialog.FileName);
+        await LoadCoverFromFileAsync(dialog.FileName);
     }
 
     private void OnCoverDragOver(object sender, DragEventArgs e)
@@ -1142,7 +1190,7 @@ public partial class TagPropertiesWindow : ThemedWindow
         e.Handled = true;
     }
 
-    private void OnCoverDrop(object sender, DragEventArgs e)
+    private async void OnCoverDrop(object sender, DragEventArgs e)
     {
         var path = FindDroppedCoverPath(e.Data);
         if (path is null)
@@ -1151,7 +1199,7 @@ public partial class TagPropertiesWindow : ThemedWindow
         }
 
         e.Handled = true;
-        LoadCoverFromFile(path);
+        await LoadCoverFromFileAsync(path);
     }
 
     private static string? FindDroppedCoverPath(IDataObject data)
@@ -1171,20 +1219,29 @@ public partial class TagPropertiesWindow : ThemedWindow
     private static bool IsSupportedDroppedCoverExtension(string path) =>
         Path.GetExtension(path).ToLowerInvariant() is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".webp";
 
-    private void LoadCoverFromFile(string path)
+    private async Task LoadCoverFromFileAsync(string path)
     {
+        var version = ++_coverLoadVersion;
         try
         {
-            var bytes = File.ReadAllBytes(path);
+            var bytes = await File.ReadAllBytesAsync(path);
+            if (!IsLoaded || version != _coverLoadVersion)
+            {
+                return;
+            }
+
             SetCover(bytes, MimeForPath(path), CoverAction.Replace);
         }
         catch (Exception ex)
         {
-            ThemedMessageWindow.Show(this, $"读取图片失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (IsLoaded)
+            {
+                ThemedMessageWindow.Show(this, $"读取图片失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
     }
 
-    private void OnQuickMatchCover(object sender, RoutedEventArgs e)
+    private async void OnQuickMatchCover(object sender, RoutedEventArgs e)
     {
         var directory = GetSongDirectory();
         if (directory is null || !Directory.Exists(directory))
@@ -1220,7 +1277,7 @@ public partial class TagPropertiesWindow : ThemedWindow
             return;
         }
 
-        LoadCoverFromFile(match);
+        await LoadCoverFromFileAsync(match);
     }
 
     private string? GetSongDirectory()
@@ -1249,8 +1306,13 @@ public partial class TagPropertiesWindow : ThemedWindow
         }
     }
 
-    private void OnOk(object sender, RoutedEventArgs e)
+    private async void OnOk(object sender, RoutedEventArgs e)
     {
+        if (_saving)
+        {
+            return;
+        }
+
         var bpmEditor = _editors.FirstOrDefault(editor => editor.Key == TagFieldKeys.Bpm);
         if (bpmEditor is not null)
         {
@@ -1278,7 +1340,46 @@ public partial class TagPropertiesWindow : ThemedWindow
             return;
         }
 
-        Result = BuildResult();
+        var edit = BuildResult(out var coverBytesToConvert, out var quality, out var maxEdge);
+        if (coverBytesToConvert is { Length: > 0 })
+        {
+            _saving = true;
+            SaveButton.IsEnabled = false;
+            try
+            {
+                var converted = await Task.Run(() => CoverImageProcessor.ConvertToJpeg(coverBytesToConvert, quality, maxEdge));
+                if (!IsLoaded)
+                {
+                    return;
+                }
+
+                if (converted.Converted)
+                {
+                    edit.NewCoverBytes = converted.Bytes;
+                    edit.NewCoverMime = CoverImageProcessor.JpegMime;
+                    edit.CoverChanged = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (IsLoaded)
+                {
+                    ThemedMessageWindow.Show(this, $"转换封面失败：{ex.Message}", "EchoGarage", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+
+                return;
+            }
+            finally
+            {
+                _saving = false;
+                if (IsLoaded)
+                {
+                    SaveButton.IsEnabled = true;
+                }
+            }
+        }
+
+        Result = edit;
         DialogResult = true;
     }
 
@@ -1327,8 +1428,8 @@ public partial class TagPropertiesWindow : ThemedWindow
         }
     }
 
-    /// <summary>根据当前控件值生成批量编辑结果（只包含被修改的字段与封面改动）。</summary>
-    private TagBatchEdit BuildResult()
+    /// <summary>根据当前控件值生成批量编辑结果（只包含被修改的字段与封面改动）；如需转码 JPG 则返回待转换字节由后台线程处理。</summary>
+    private TagBatchEdit BuildResult(out byte[]? coverBytesToConvert, out int quality, out int maxEdge)
     {
         var edit = new TagBatchEdit();
         foreach (var editor in _editors)
@@ -1362,16 +1463,13 @@ public partial class TagPropertiesWindow : ThemedWindow
         var mime = _coverAction == CoverAction.Remove ? null : _coverMime;
         var coverChanged = _coverAction == CoverAction.Replace;
 
+        coverBytesToConvert = null;
+        quality = 90;
+        maxEdge = 1000;
         if (!_skipCoverCompression && bytes is { Length: > 0 } && ConvertCoverCheck.IsChecked == true)
         {
-            var (quality, maxEdge) = ReadCoverConversionOptions();
-            var converted = CoverImageProcessor.ConvertToJpeg(bytes, quality, maxEdge);
-            if (converted.Converted)
-            {
-                bytes = converted.Bytes;
-                mime = CoverImageProcessor.JpegMime;
-                coverChanged = true;
-            }
+            (quality, maxEdge) = ReadCoverConversionOptions();
+            coverBytesToConvert = bytes;
         }
 
         edit.CoverChanged = coverChanged || _coverAction == CoverAction.Remove;
@@ -1391,6 +1489,12 @@ public partial class TagPropertiesWindow : ThemedWindow
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        if (_saving)
+        {
+            e.Cancel = true;
+            return;
+        }
+
         if (DialogResult != true && HasUnsavedChanges())
         {
             var result = ThemedMessageWindow.Show(
@@ -1431,7 +1535,15 @@ public partial class TagPropertiesWindow : ThemedWindow
     {
         if (e.Key == Key.Escape)
         {
-            DialogResult = false;
+            e.Handled = true;
+            try
+            {
+                DialogResult = false;
+            }
+            catch (InvalidOperationException)
+            {
+                Close();
+            }
         }
     }
 }

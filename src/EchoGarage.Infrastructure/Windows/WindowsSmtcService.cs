@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
@@ -11,7 +12,6 @@ namespace EchoGarage.Infrastructure.Windows;
 public sealed class WindowsSmtcService : ISystemMediaControls
 {
     private const string RuntimeClassSmtc = "Windows.Media.SystemMediaTransportControls";
-    private const string RuntimeClassUri = "Windows.Foundation.Uri";
     private const string RuntimeClassStreamRef = "Windows.Storage.Streams.RandomAccessStreamReference";
 
     private static readonly Guid IidIUnknown = new("00000000-0000-0000-c000-000000000046");
@@ -23,8 +23,11 @@ public sealed class WindowsSmtcService : ISystemMediaControls
     private static readonly Guid IidMusicProps2 = new("00368462-97d3-44b9-b00f-008afcefaf18");
     private static readonly Guid IidButtonPressedEventArgs = new("b7f47116-a56f-4dc8-9e11-92031f4a87c2");
     private static readonly Guid IidButtonPressedHandler = new("0557e996-7b23-5bae-aa81-ea0d671143a4");
-    private static readonly Guid IidUriFactory = new("44a9796f-723e-4fdf-a218-033e75b0c084");
     private static readonly Guid IidStreamRefStatics = new("857309dc-3fbf-4e7d-986f-ef3b1a07a964");
+    private static readonly Guid IidRandomAccessStream = new("905a0fe1-bc53-11df-8c49-001e4fc686da");
+
+    private const int MaxThumbnailBytes = 16 * 1024 * 1024;
+    private const int BsosDefault = 0;
 
     private const int MediaPlaybackTypeMusic = 1;
     private const int MediaPlaybackStatusClosed = 0;
@@ -322,30 +325,48 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         }
     }
 
-    private static IntPtr TryCreateThumbnailStreamReference(string? thumbnailFilePath)
+    internal static unsafe IntPtr TryCreateThumbnailStreamReference(string? thumbnailFilePath)
     {
         if (string.IsNullOrWhiteSpace(thumbnailFilePath) || !File.Exists(thumbnailFilePath))
         {
             return IntPtr.Zero;
         }
 
-        IntPtr uriFactory = IntPtr.Zero;
-        IntPtr uri = IntPtr.Zero;
+        IntPtr memStream = IntPtr.Zero;
+        IntPtr randomAccessStream = IntPtr.Zero;
         IntPtr streamStatics = IntPtr.Zero;
-        IntPtr uriHString = IntPtr.Zero;
         try
         {
-            var absoluteUri = new Uri(Path.GetFullPath(thumbnailFilePath)).AbsoluteUri;
-            uriHString = CreateHString(absoluteUri);
-            uriFactory = GetActivationFactory(RuntimeClassUri, IidUriFactory);
+            var bytes = TryReadThumbnailBytes(thumbnailFilePath);
+            if (bytes is null || bytes.Length == 0)
+            {
+                return IntPtr.Zero;
+            }
+
+            fixed (byte* pBytes = bytes)
+            {
+                memStream = SHCreateMemStream(pBytes, (uint)bytes.Length);
+            }
+
+            if (memStream == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+
+            var rasIid = IidRandomAccessStream;
             ThrowIfFailed(
-                GetVtableDelegate<CreateUriDelegate>(uriFactory, 6)(uriFactory, uriHString, out uri),
-                "CreateUri");
+                CreateRandomAccessStreamOverStream(memStream, BsosDefault, ref rasIid, out randomAccessStream),
+                "CreateRandomAccessStreamOverStream");
+            if (randomAccessStream == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
 
             streamStatics = GetActivationFactory(RuntimeClassStreamRef, IidStreamRefStatics);
+            // IRandomAccessStreamReferenceStatics: IInspectable(0..5), CreateFromFile(6), CreateFromUri(7), CreateFromStream(8).
             ThrowIfFailed(
-                GetVtableDelegate<CreateFromUriDelegate>(streamStatics, 7)(streamStatics, uri, out var streamRef),
-                "CreateFromUri");
+                GetVtableDelegate<CreateFromStreamDelegate>(streamStatics, 8)(streamStatics, randomAccessStream, out var streamRef),
+                "CreateFromStream");
             return streamRef;
         }
         catch
@@ -355,10 +376,44 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         finally
         {
             ReleaseCom(ref streamStatics);
-            ReleaseCom(ref uri);
-            ReleaseCom(ref uriFactory);
-            DeleteHString(uriHString);
+            ReleaseCom(ref randomAccessStream);
+            ReleaseCom(ref memStream);
         }
+    }
+
+    private static byte[]? TryReadThumbnailBytes(string path)
+    {
+        using var fileStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fileStream.Length <= 0 || fileStream.Length > MaxThumbnailBytes)
+        {
+            return null;
+        }
+
+        var length = (int)fileStream.Length;
+        var bytes = new byte[length];
+        var offset = 0;
+        while (offset < length)
+        {
+            var read = fileStream.Read(bytes, offset, length - offset);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            offset += read;
+        }
+
+        if (offset == 0)
+        {
+            return null;
+        }
+
+        if (offset < length)
+        {
+            Array.Resize(ref bytes, offset);
+        }
+
+        return bytes;
     }
 
     private static void SetHStringProperty(IntPtr target, int slot, string? value, string operation)
@@ -459,6 +514,16 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         ref Guid iid,
         out IntPtr factory);
 
+    [DllImport("shlwapi.dll", ExactSpelling = true)]
+    private static unsafe extern IntPtr SHCreateMemStream(byte* pInit, uint cbInit);
+
+    [DllImport("shcore.dll", ExactSpelling = true)]
+    private static extern int CreateRandomAccessStreamOverStream(
+        IntPtr stream,
+        int options,
+        ref Guid riid,
+        out IntPtr ppv);
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GetForWindowDelegate(IntPtr thisPtr, IntPtr appWindow, ref Guid riid, out IntPtr controls);
 
@@ -475,9 +540,6 @@ public sealed class WindowsSmtcService : ISystemMediaControls
     private delegate int GetPtrDelegate(IntPtr thisPtr, out IntPtr value);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int GetIntDelegate(IntPtr thisPtr, out int value);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int CallVoidDelegate(IntPtr thisPtr);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -487,39 +549,23 @@ public sealed class WindowsSmtcService : ISystemMediaControls
     private delegate int RemoveButtonPressedDelegate(IntPtr thisPtr, long token);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateUriDelegate(IntPtr thisPtr, IntPtr uriHString, out IntPtr instance);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateFromUriDelegate(IntPtr thisPtr, IntPtr uriPtr, out IntPtr instance);
+    private delegate int CreateFromStreamDelegate(IntPtr thisPtr, IntPtr streamPtr, out IntPtr instance);
 
     /// <summary>
     /// 纯托管构造的 <c>ITypedEventHandler&lt;SystemMediaTransportControls, SystemMediaTransportControlsButtonPressedEventArgs&gt;</c>
     /// 非托管 vtable 包装，支持 <c>IUnknown</c> / <c>IAgileObject</c>，生命周期跟随 COM 引用计数释放。
+    /// vtable 全部使用静态 <c>[UnmanagedCallersOnly]</c> 入口点，避免 <c>Release</c> 释放自身
+    /// <see cref="GCHandle"/> 时卸载仍在执行的实例委托 thunk。
     /// </summary>
-    private sealed class ButtonPressedHandler : IDisposable
+    internal sealed class ButtonPressedHandler : IDisposable
     {
         private const int ENoInterface = unchecked((int)0x80004002);
+        private const int EPointer = unchecked((int)0x80004003);
 
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int QueryInterfaceDelegate(IntPtr thisPtr, ref Guid riid, out IntPtr ppvObject);
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate uint AddRefDelegate(IntPtr thisPtr);
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate uint ReleaseDelegate(IntPtr thisPtr);
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int InvokeDelegate(IntPtr thisPtr, IntPtr sender, IntPtr args);
-
-        private readonly QueryInterfaceDelegate _qi;
-        private readonly AddRefDelegate _addRef;
-        private readonly ReleaseDelegate _release;
-        private readonly InvokeDelegate _invoke;
+        private static readonly IntPtr SharedVtablePtr = CreateSharedVtable();
 
         private Action<int>? _callback;
         private GCHandle _selfHandle;
-        private IntPtr _vtablePtr;
         private IntPtr _comObjectPtr;
         private int _refCount = 1;
         private int _ownerReleased;
@@ -528,69 +574,133 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         public ButtonPressedHandler(Action<int> callback)
         {
             _callback = callback;
-            _qi = QueryInterface;
-            _addRef = AddRef;
-            _release = Release;
-            _invoke = Invoke;
-
             _selfHandle = GCHandle.Alloc(this);
-            _vtablePtr = Marshal.AllocHGlobal(IntPtr.Size * 4);
-            Marshal.WriteIntPtr(_vtablePtr, 0 * IntPtr.Size, Marshal.GetFunctionPointerForDelegate(_qi));
-            Marshal.WriteIntPtr(_vtablePtr, 1 * IntPtr.Size, Marshal.GetFunctionPointerForDelegate(_addRef));
-            Marshal.WriteIntPtr(_vtablePtr, 2 * IntPtr.Size, Marshal.GetFunctionPointerForDelegate(_release));
-            Marshal.WriteIntPtr(_vtablePtr, 3 * IntPtr.Size, Marshal.GetFunctionPointerForDelegate(_invoke));
 
-            _comObjectPtr = Marshal.AllocHGlobal(IntPtr.Size);
-            Marshal.WriteIntPtr(_comObjectPtr, 0, _vtablePtr);
+            // 非托管对象布局：[vtablePtr, gcHandlePtr]，由静态 [UnmanagedCallersOnly] 入口还原托管实例。
+            _comObjectPtr = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            Marshal.WriteIntPtr(_comObjectPtr, 0, SharedVtablePtr);
+            Marshal.WriteIntPtr(_comObjectPtr, IntPtr.Size, GCHandle.ToIntPtr(_selfHandle));
         }
 
-        public IntPtr ComObjectPtr => _comObjectPtr;
+        public IntPtr ComObjectPtr => Volatile.Read(ref _comObjectPtr);
+
+        public bool IsFreed => Volatile.Read(ref _freed) != 0;
 
         public void Dispose()
         {
             Volatile.Write(ref _callback, null);
             if (Interlocked.Exchange(ref _ownerReleased, 1) == 0)
             {
-                _ = Release(_comObjectPtr);
+                _ = ReleaseCore();
             }
         }
 
-        private int QueryInterface(IntPtr thisPtr, ref Guid riid, out IntPtr ppvObject)
+        private static unsafe IntPtr CreateSharedVtable()
         {
-            if (riid == IidIUnknown || riid == IidButtonPressedHandler || riid == IidIAgileObject)
-            {
-                Interlocked.Increment(ref _refCount);
-                ppvObject = thisPtr;
-                return 0;
-            }
-
-            ppvObject = IntPtr.Zero;
-            return ENoInterface;
+            var vtable = (nint*)Marshal.AllocHGlobal(IntPtr.Size * 4);
+            vtable[0] = (nint)(delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)&QueryInterfaceNative;
+            vtable[1] = (nint)(delegate* unmanaged[Stdcall]<IntPtr, uint>)&AddRefNative;
+            vtable[2] = (nint)(delegate* unmanaged[Stdcall]<IntPtr, uint>)&ReleaseNative;
+            vtable[3] = (nint)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)&InvokeNative;
+            return (IntPtr)vtable;
         }
 
-        private uint AddRef(IntPtr thisPtr) => (uint)Interlocked.Increment(ref _refCount);
-
-        private uint Release(IntPtr thisPtr)
+        private static unsafe ButtonPressedHandler? TryFromComPtr(IntPtr thisPtr)
         {
-            var remaining = Interlocked.Decrement(ref _refCount);
-            if (remaining <= 0)
+            if (thisPtr == IntPtr.Zero)
             {
-                FreeNative();
-                return 0;
+                return null;
             }
 
-            return (uint)remaining;
+            var handlePtr = ((nint*)thisPtr)[1];
+            if (handlePtr == 0)
+            {
+                return null;
+            }
+
+            var handle = GCHandle.FromIntPtr(handlePtr);
+            return handle.IsAllocated ? handle.Target as ButtonPressedHandler : null;
         }
 
-        private int Invoke(IntPtr thisPtr, IntPtr sender, IntPtr args)
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+        private static unsafe int QueryInterfaceNative(IntPtr thisPtr, Guid* riid, IntPtr* ppvObject)
+        {
+            if (ppvObject is null)
+            {
+                return EPointer;
+            }
+
+            *ppvObject = IntPtr.Zero;
+            if (riid is null)
+            {
+                return ENoInterface;
+            }
+
+            try
+            {
+                var self = TryFromComPtr(thisPtr);
+                if (self is null)
+                {
+                    return ENoInterface;
+                }
+
+                var requested = *riid;
+                if (requested == IidIUnknown || requested == IidButtonPressedHandler || requested == IidIAgileObject)
+                {
+                    Interlocked.Increment(ref self._refCount);
+                    *ppvObject = thisPtr;
+                    return 0;
+                }
+
+                return ENoInterface;
+            }
+            catch
+            {
+                return ENoInterface;
+            }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+        private static uint AddRefNative(IntPtr thisPtr)
         {
             try
             {
-                var callback = Volatile.Read(ref _callback);
+                var self = TryFromComPtr(thisPtr);
+                return self is null ? 0u : (uint)Interlocked.Increment(ref self._refCount);
+            }
+            catch
+            {
+                return 0u;
+            }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+        private static uint ReleaseNative(IntPtr thisPtr)
+        {
+            try
+            {
+                var self = TryFromComPtr(thisPtr);
+                return self is null ? 0u : self.ReleaseCore();
+            }
+            catch
+            {
+                return 0u;
+            }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+        private static unsafe int InvokeNative(IntPtr thisPtr, IntPtr sender, IntPtr args)
+        {
+            try
+            {
+                var self = TryFromComPtr(thisPtr);
+                var callback = self is null ? null : Volatile.Read(ref self._callback);
                 if (callback is not null && args != IntPtr.Zero)
                 {
-                    var getButton = GetVtableDelegate<GetIntDelegate>(args, 6);
-                    if (getButton(args, out var button) >= 0)
+                    var vtable = *(nint**)args;
+                    var getButton = (delegate* unmanaged[Stdcall]<IntPtr, int*, int>)vtable[6];
+                    int button = 0;
+                    if (getButton(args, &button) >= 0)
                     {
                         callback(button);
                     }
@@ -604,6 +714,18 @@ public sealed class WindowsSmtcService : ISystemMediaControls
             return 0;
         }
 
+        private uint ReleaseCore()
+        {
+            var remaining = Interlocked.Decrement(ref _refCount);
+            if (remaining <= 0)
+            {
+                FreeNative();
+                return 0;
+            }
+
+            return (uint)remaining;
+        }
+
         private void FreeNative()
         {
             if (Interlocked.Exchange(ref _freed, 1) != 0)
@@ -611,16 +733,10 @@ public sealed class WindowsSmtcService : ISystemMediaControls
                 return;
             }
 
-            if (_comObjectPtr != IntPtr.Zero)
+            var comObject = Interlocked.Exchange(ref _comObjectPtr, IntPtr.Zero);
+            if (comObject != IntPtr.Zero)
             {
-                Marshal.FreeHGlobal(_comObjectPtr);
-                _comObjectPtr = IntPtr.Zero;
-            }
-
-            if (_vtablePtr != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(_vtablePtr);
-                _vtablePtr = IntPtr.Zero;
+                Marshal.FreeHGlobal(comObject);
             }
 
             if (_selfHandle.IsAllocated)

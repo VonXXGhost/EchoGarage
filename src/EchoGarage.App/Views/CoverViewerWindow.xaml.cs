@@ -179,11 +179,58 @@ public partial class CoverViewerWindow : ThemedWindow
         }
 
         using var stream = File.OpenRead(path);
+        return DecodeLargeCoverFromStream(stream, LargeCoverDecodeWidth);
+    }
+
+    /// <summary>
+    /// 先轻量探测原图分辨率，仅当最长边超过 <paramref name="maxEdge"/> 时按最长边降采样解码；
+    /// 小图按原始像素 1:1 解码，不放大，保留真实 1:1 视图与复制/另存精度。
+    /// </summary>
+    internal static BitmapSource DecodeLargeCoverFromStream(Stream stream, int maxEdge = LargeCoverDecodeWidth)
+    {
+        var nativeWidth = 0;
+        var nativeHeight = 0;
+        try
+        {
+            var decoder = BitmapDecoder.Create(
+                stream,
+                BitmapCreateOptions.DelayCreation,
+                BitmapCacheOption.None);
+            if (decoder.Frames.Count > 0)
+            {
+                nativeWidth = decoder.Frames[0].PixelWidth;
+                nativeHeight = decoder.Frames[0].PixelHeight;
+            }
+        }
+        catch
+        {
+            // Fallback to direct decode below if header probing fails.
+        }
+
+        stream.Position = 0;
         var image = new BitmapImage();
         image.BeginInit();
         image.CacheOption = BitmapCacheOption.OnLoad;
         image.CreateOptions = BitmapCreateOptions.PreservePixelFormat;
-        image.DecodePixelWidth = LargeCoverDecodeWidth;
+        if (nativeWidth > 0 && nativeHeight > 0)
+        {
+            if (Math.Max(nativeWidth, nativeHeight) > maxEdge)
+            {
+                if (nativeWidth >= nativeHeight)
+                {
+                    image.DecodePixelWidth = maxEdge;
+                }
+                else
+                {
+                    image.DecodePixelHeight = maxEdge;
+                }
+            }
+        }
+        else
+        {
+            image.DecodePixelWidth = maxEdge;
+        }
+
         image.StreamSource = stream;
         image.EndInit();
         image.Freeze();

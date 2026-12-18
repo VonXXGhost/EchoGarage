@@ -2,6 +2,7 @@ using System.Globalization;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
+using EchoGarage.Infrastructure.Audio;
 using EchoGarage.Infrastructure.Configuration;
 using EchoGarage.Infrastructure.Cue;
 using NAudio.Wave;
@@ -121,6 +122,9 @@ public sealed class AudioConverter : IAudioConverter
                     ? decoded.SourceBitsPerSample
                     : ProbeBitsPerSample(physicalAudioPath);
                 var intermediateBits = ResolveBitDepth(effectivePreset, sourceBits);
+                var channelMask = decoded.ContainerChannelMask is { } rawMask && rawMask != 0
+                    ? unchecked((uint)rawMask)
+                    : 0u;
                 // ADR-028 §3.6.1：只有 16-bit 无损输出（Flac/WAV）才加 TPDF dither，
                 // 24-bit、32f 与有损格式（编码器自己处理量化）都不加。
                 var enableDither = request.EnableDither &&
@@ -142,6 +146,7 @@ public sealed class AudioConverter : IAudioConverter
                         decodedProvider,
                         effectivePreset,
                         intermediateBits,
+                        channelMask,
                         ssrcPath,
                         tempDirectory,
                         sourcePath,
@@ -158,7 +163,8 @@ public sealed class AudioConverter : IAudioConverter
                         intermediateWav,
                         intermediateBits,
                         cancellationToken,
-                        enableDither);
+                        enableDither,
+                        channelMask);
                 }
             }
             finally
@@ -333,6 +339,7 @@ public sealed class AudioConverter : IAudioConverter
         ISampleProvider source,
         ConversionPreset preset,
         int bitDepth,
+        uint channelMask,
         string? ssrcPath,
         string tempDirectory,
         string sourcePath,
@@ -352,7 +359,8 @@ public sealed class AudioConverter : IAudioConverter
                 preResamplePath,
                 preResampleBits,
                 cancellationToken,
-                enableDither: false);
+                enableDither: false,
+                channelMask: channelMask);
 
             var arguments = EncoderCommandLine.BuildSsrcArgs(
                 preset,
@@ -378,7 +386,8 @@ public sealed class AudioConverter : IAudioConverter
                         preset.ResampleProfile,
                         tempDirectory,
                         _runner,
-                        _logger).ConfigureAwait(false);
+                        _logger,
+                        cancellationToken).ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     PcmWavWriter.TrimToFrames(resampledPath, expectedFrames, latencyFrames);
                     _logger.Debug(
@@ -389,18 +398,18 @@ public sealed class AudioConverter : IAudioConverter
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
                     _logger.Warn($"SSRC latency compensation failed for {sourcePath}: {exception.Message}");
-                    ResampleWithWdl(preResamplePath, resampledPath, preset.TargetSampleRate, bitDepth, cancellationToken, enableDither);
+                    ResampleWithWdl(preResamplePath, resampledPath, preset.TargetSampleRate, bitDepth, channelMask, cancellationToken, enableDither);
                     return new ResampleOutcome(resampledPath, "SSRC 延迟补偿失败，已回退到内置重采样器。");
                 }
             }
 
             _logger.Warn($"SSRC resampling failed for {sourcePath} (exit {toolResult.ExitCode}): {Truncate(toolResult.StandardError)}");
-            ResampleWithWdl(preResamplePath, resampledPath, preset.TargetSampleRate, bitDepth, cancellationToken, enableDither);
+            ResampleWithWdl(preResamplePath, resampledPath, preset.TargetSampleRate, bitDepth, channelMask, cancellationToken, enableDither);
             return new ResampleOutcome(resampledPath, "SSRC 重采样失败，已回退到内置重采样器。");
         }
 
         var resampler = new WdlResamplingSampleProvider(source, preset.TargetSampleRate);
-        PcmWavWriter.Write(resampler, resampledPath, bitDepth, cancellationToken, enableDither);
+        PcmWavWriter.Write(resampler, resampledPath, bitDepth, cancellationToken, enableDither, channelMask);
         return new ResampleOutcome(resampledPath, null);
     }
 
@@ -413,6 +422,7 @@ public sealed class AudioConverter : IAudioConverter
         string outputPath,
         int targetSampleRate,
         int bitDepth,
+        uint channelMask,
         CancellationToken cancellationToken,
         bool enableDither)
     {
@@ -422,9 +432,10 @@ public sealed class AudioConverter : IAudioConverter
         }
 
         using var reader = new WaveFileReader(sourcePath);
-        var provider = reader.ToSampleProvider();
+        var normalized = ExtensibleFormatNormalizer.Normalize(reader);
+        var provider = normalized.ToSampleProvider();
         var resampler = new WdlResamplingSampleProvider(provider, targetSampleRate);
-        PcmWavWriter.Write(resampler, outputPath, bitDepth, cancellationToken, enableDither);
+        PcmWavWriter.Write(resampler, outputPath, bitDepth, cancellationToken, enableDither, channelMask);
     }
 
     private static int ResolveBitDepth(ConversionPreset preset, int sourceBitsPerSample)

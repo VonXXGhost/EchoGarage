@@ -60,7 +60,6 @@ public partial class LoudnessAdjustWindow : ThemedWindow
         _sourceChannels = track.Channels;
         UpdateSourceInfoText();
 
-        MaxHeight = Math.Max(520, SystemParameters.WorkArea.Height - 60);
         SetOutputPath(DefaultOutputPath(_format));
         _pathEdited = false;
         TargetBox.Text = _defaultTargetLufs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
@@ -72,6 +71,17 @@ public partial class LoudnessAdjustWindow : ThemedWindow
         UpdateResampleHint();
         UpdatePlan();
         UpdateControls();
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        var workArea = GetWorkAreaForWindow(this);
+        MaxHeight = Math.Max(520, workArea.Height - 60);
+        if (!double.IsNaN(Height) && Height > MaxHeight)
+        {
+            Height = MaxHeight;
+        }
     }
 
     /// <summary>关闭后由 <see cref="LoudnessCoordinator"/> 写入主窗口状态栏的汇总文案。</summary>
@@ -217,6 +227,11 @@ public partial class LoudnessAdjustWindow : ThemedWindow
 
     private async Task StartAdjustmentAsync()
     {
+        if (_busy)
+        {
+            return;
+        }
+
         if (_measurement is not { } measurement)
         {
             return;
@@ -245,43 +260,44 @@ public partial class LoudnessAdjustWindow : ThemedWindow
 
         SetOutputPath(outputPath);
 
-        if (_sourceSampleRate <= 0)
-        {
-            try
-            {
-                _sourceSampleRate = await Task.Run(() => _host.Converter.TryProbeSampleRate(_track.Path)) ?? 0;
-            }
-            catch (Exception ex)
-            {
-                _host.Logger.Warn($"Loudness adjustment sample rate probe failed: {_track.Path}: {ex.Message}");
-            }
-
-            UpdateResampleHint();
-        }
-
-        var preset = BuildPreset(_format);
-        var downsampled = false;
-        if (_isLossyFormat && _sourceSampleRate > ConversionResamplePolicy.LossySampleRateLimit)
-        {
-            preset = ConversionResamplePolicy.WithDownsample(preset);
-            downsampled = true;
-        }
-
-        var target = ResolveTargetLufs(measurement);
-        var gainDb = plan.AppliedGainDb;
-        var startedAt = Stopwatch.StartNew();
-
-        _host.Logger.Info(
-            $"Loudness adjustment started: source={_track.Path}, output={outputPath}, format={_format}, " +
-            $"measured={FormatLufs(measurement.IntegratedLufs)}, target={target:0.0} LUFS, gain={FormatGain(gainDb)}, " +
-            $"lossyCeiling={_isLossyFormat}, downsampled={downsampled}");
-
         _hasOvershoot = false;
         _conversionCts = new CancellationTokenSource();
         BeginBusy("转换", "取消转换", "正在准备转换…");
 
         try
         {
+            if (_sourceSampleRate <= 0)
+            {
+                try
+                {
+                    _sourceSampleRate = await Task.Run(() => _host.Converter.TryProbeSampleRate(_track.Path)) ?? 0;
+                }
+                catch (Exception ex)
+                {
+                    _host.Logger.Warn($"Loudness adjustment sample rate probe failed: {_track.Path}: {ex.Message}");
+                }
+
+                UpdateResampleHint();
+                _conversionCts.Token.ThrowIfCancellationRequested();
+            }
+
+            var preset = BuildPreset(_format);
+            var downsampled = false;
+            if (_isLossyFormat && _sourceSampleRate > ConversionResamplePolicy.LossySampleRateLimit)
+            {
+                preset = ConversionResamplePolicy.WithDownsample(preset);
+                downsampled = true;
+            }
+
+            var target = ResolveTargetLufs(measurement);
+            var gainDb = plan.AppliedGainDb;
+            var startedAt = Stopwatch.StartNew();
+
+            _host.Logger.Info(
+                $"Loudness adjustment started: source={_track.Path}, output={outputPath}, format={_format}, " +
+                $"measured={FormatLufs(measurement.IntegratedLufs)}, target={target:0.0} LUFS, gain={FormatGain(gainDb)}, " +
+                $"lossyCeiling={_isLossyFormat}, downsampled={downsampled}");
+
             var progress = new Progress<ConversionProgress>(OnConversionProgress);
             var request = new ConversionRequest(
                 _track.Path,
@@ -295,7 +311,6 @@ public partial class LoudnessAdjustWindow : ThemedWindow
             if (!result.Success)
             {
                 var reason = string.IsNullOrWhiteSpace(result.Error) ? "未知错误" : result.Error;
-                TryDeletePartialOutput(outputPath);
                 if (result.Skipped)
                 {
                     StatusMessage = $"响度调整未执行：{reason}";
@@ -332,14 +347,12 @@ public partial class LoudnessAdjustWindow : ThemedWindow
         {
             StatusMessage = "响度调整已取消。";
             _host.Logger.Info($"Loudness adjustment cancelled: source={_track.Path}, output={outputPath}");
-            TryDeletePartialOutput(outputPath);
         }
         catch (Exception ex)
         {
             StatusMessage = $"响度调整失败：{ex.Message}";
             _host.Logger.Error($"Loudness adjustment failed: source={_track.Path}, output={outputPath}", ex);
             _dialogs.Error($"响度调整失败：{ex.Message}", "响度调整失败");
-            TryDeletePartialOutput(outputPath);
         }
         finally
         {
@@ -1001,22 +1014,6 @@ public partial class LoudnessAdjustWindow : ThemedWindow
 
         outputPath = fullPath;
         return true;
-    }
-
-    private void TryDeletePartialOutput(string outputPath)
-    {
-        try
-        {
-            if (File.Exists(outputPath) && !ConversionNaming.PathsEqual(outputPath, _track.Path))
-            {
-                File.Delete(outputPath);
-                _host.Logger.Debug($"Removed incomplete loudness adjustment output: {outputPath}");
-            }
-        }
-        catch (Exception ex)
-        {
-            _host.Logger.Warn($"Failed to remove incomplete loudness adjustment output '{outputPath}': {ex.Message}");
-        }
     }
 
     private string DefaultOutputPath(ConversionFormat format)

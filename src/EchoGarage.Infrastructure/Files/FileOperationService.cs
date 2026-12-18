@@ -142,17 +142,42 @@ public sealed class FileOperationService : IFileOperationService
         else
         {
             // 跨卷移动：File.Move 只允许同卷重命名，退化为复制 + 删除源文件。
+            var sourceAttributes = File.GetAttributes(sourceFile);
+            var wasReadOnly = (sourceAttributes & FileAttributes.ReadOnly) != 0;
+            var clearedSourceReadOnly = false;
             File.Copy(sourceFile, target, overwrite: false);
             try
             {
+                if (wasReadOnly)
+                {
+                    File.SetAttributes(sourceFile, sourceAttributes & ~FileAttributes.ReadOnly);
+                    clearedSourceReadOnly = true;
+                }
+
                 File.Delete(sourceFile);
             }
             catch
             {
+                if (clearedSourceReadOnly)
+                {
+                    try
+                    {
+                        if (File.Exists(sourceFile))
+                        {
+                            File.SetAttributes(sourceFile, sourceAttributes);
+                        }
+                    }
+                    catch (Exception restoreEx)
+                    {
+                        _logger.Warn($"跨卷移动回滚恢复源文件只读属性失败 source={sourceFile} error={restoreEx.Message}");
+                    }
+                }
+
                 try
                 {
                     if (File.Exists(target))
                     {
+                        ClearReadOnlyIfSet(target);
                         File.Delete(target);
                     }
                 }
@@ -166,6 +191,15 @@ public sealed class FileOperationService : IFileOperationService
         }
 
         return FileOperationItem.Success(sourceFile, target);
+    }
+
+    private static void ClearReadOnlyIfSet(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.ReadOnly) != 0)
+        {
+            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+        }
     }
 
     private FileOperationResult DeleteToRecycleBin(IReadOnlyList<string> sourceFiles, CancellationToken cancellationToken)

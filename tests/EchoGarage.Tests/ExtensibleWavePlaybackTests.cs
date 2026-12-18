@@ -193,11 +193,12 @@ public sealed class ExtensibleWavePlaybackTests
     public void ExtensibleUnsupportedSubFormat_ThrowsNotSupported()
     {
         using var workspace = new TempWorkspace();
-        var path = workspace.Combine("alaw-extensible.wav");
-        // WAVE_FORMAT_ALAW 子格式没有任何采样转换器可处理，必须给出明确的“不支持”而不是含混的编码错误。
+        var path = workspace.Combine("vendor-extensible.wav");
+        // 未映射的自定义子格式既不被原生归一化器支持也不被内置 FFmpeg 解码器支持，
+        // 必须保留明确的“不支持”错误而不是含混的编码异常。
         ExtensibleWaveFile.Create(
             path, channels: 2, sampleRate: 8000, frames: 100, bitsPerSample: 16,
-            subFormat: new Guid("00000006-0000-0010-8000-00aa00389b71"));
+            subFormat: new Guid("deadbeef-1234-5678-9abc-def012345678"));
 
         var error = Assert.Throws<NotSupportedException>(() => new SharedAudioFileReader(path));
         Assert.Contains("WAVE_FORMAT_EXTENSIBLE", error.Message);

@@ -7,6 +7,13 @@ namespace EchoGarage.Core.Services;
 /// <summary>Builds command-line argument lists for the external encoders and SSRC resampler.</summary>
 public static class EncoderCommandLine
 {
+    private static readonly HashSet<int> SsrcDitherSupportedRates =
+    [
+        8000, 11025, 22050, 44100, 48000, 88200, 96000, 192000
+    ];
+
+    /// <summary>Returns true when bundled SSRC 2.4.0 supports <c>--dither 99</c> (unshaped TPDF) at <paramref name="sampleRate"/>.</summary>
+    public static bool IsSsrcDitherSupported(int sampleRate) => SsrcDitherSupportedRates.Contains(sampleRate);
     public static IReadOnlyList<string> BuildNeroAacArgs(ConversionPreset preset, string inputWav, string outputFile)
     {
         var args = new List<string>();
@@ -99,10 +106,11 @@ public static class EncoderCommandLine
         int bits,
         bool enableDither = false)
     {
+        var safeRate = Math.Max(0, targetSampleRate);
         var clampedBits = Math.Clamp(bits, 16, 24);
         var args = new List<string>
         {
-            "--rate", Math.Max(0, targetSampleRate).ToString(CultureInfo.InvariantCulture),
+            "--rate", safeRate.ToString(CultureInfo.InvariantCulture),
             "--bits", clampedBits.ToString(CultureInfo.InvariantCulture),
             "--profile", profile switch
             {
@@ -112,10 +120,13 @@ public static class EncoderCommandLine
             }
         };
 
-        if (enableDither && clampedBits <= 16)
+        // SSRC 2.4.0: --dither 99 ("No shaper") + --pdf 1 applies pure unshaped TPDF dither
+        // (whereas --dither 0 enables ATH Curve A noise shaping). SSRC only defines dither tables
+        // for specific rates (excluding 176400 Hz), so omit --dither for unsupported rates.
+        if (enableDither && clampedBits <= 16 && IsSsrcDitherSupported(safeRate))
         {
             args.Add("--dither");
-            args.Add("0");
+            args.Add("99");
             args.Add("--pdf");
             args.Add("1");
         }

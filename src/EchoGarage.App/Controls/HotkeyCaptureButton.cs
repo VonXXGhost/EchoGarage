@@ -42,6 +42,7 @@ public sealed class HotkeyCaptureButton : Button
     public HotkeyCaptureButton()
     {
         IsTabStop = true;
+        InputMethod.SetIsInputMethodEnabled(this, false);
         ToolTip = "点击后按下组合键完成绑定；Esc 取消并恢复原值，Backspace 或 Delete 清除。"
                   + "支持字母、数字、功能键、方向键与标点符号（如 Ctrl+;），"
                   + "以及媒体键（播放/暂停、上一首/下一首、停止等）。";
@@ -171,7 +172,7 @@ public sealed class HotkeyCaptureButton : Button
             return;
         }
 
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var key = NormalizeKey(e);
         var modifiers = Keyboard.Modifiers;
 
         // Swallow everything so the window's own Esc / Enter / Space bindings never fire while
@@ -215,7 +216,7 @@ public sealed class HotkeyCaptureButton : Button
             return;
         }
 
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var key = NormalizeKey(e);
         if (IsModifierKey(key))
         {
             _pendingModifiers = ToHotkeyModifiers(Keyboard.Modifiers);
@@ -312,6 +313,18 @@ public sealed class HotkeyCaptureButton : Button
 
         return builder.ToString().TrimEnd('+');
     }
+
+    internal static Key NormalizeKey(KeyEventArgs e) =>
+        NormalizeKey(e.Key, e.SystemKey, e.ImeProcessedKey, e.DeadCharProcessedKey);
+
+    internal static Key NormalizeKey(Key key, Key systemKey, Key imeProcessedKey, Key deadCharProcessedKey) =>
+        key switch
+        {
+            Key.System => systemKey,
+            Key.ImeProcessed => imeProcessedKey,
+            Key.DeadCharProcessed => deadCharProcessedKey,
+            _ => key
+        };
 
     private static bool IsModifierKey(Key key) => key is
         Key.LeftCtrl or Key.RightCtrl or

@@ -129,14 +129,21 @@ public sealed partial class MainViewModel
         _advancedFields = null;
         _advancedMode = SearchFieldMode.Any;
 
-        if (string.IsNullOrEmpty(FilterText))
+        if (!string.IsNullOrEmpty(FilterText))
         {
-            _filterTimer.Stop();
-            ApplyFilter();
-            return;
+            _applyingAdvancedSearch = true;
+            try
+            {
+                FilterText = string.Empty;
+            }
+            finally
+            {
+                _applyingAdvancedSearch = false;
+            }
         }
 
-        FilterText = string.Empty;
+        _filterTimer.Stop();
+        ApplyFilter();
     }
 
     /// <summary>
@@ -199,6 +206,11 @@ public sealed partial class MainViewModel
 
     private void OnFilterTimerTick(object? sender, EventArgs e)
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         _filterTimer.Stop();
         ApplyFilter();
     }
@@ -210,21 +222,38 @@ public sealed partial class MainViewModel
     /// </summary>
     private void ApplyFilter(bool rebuildNowPlaying = true)
     {
+        ApplyFilterDescriptors();
+        UpdateFilterSummary(rebuildNowPlaying);
+    }
+
+    /// <summary>
+    /// Updates both collection views' filter predicates using pre-tokenized query terms so each
+    /// row check avoids re-tokenizing the query string. Safe to call inside <c>DeferRefresh()</c>.
+    /// </summary>
+    private void ApplyFilterDescriptors()
+    {
         var query = FilterText;
         var isActive = !string.IsNullOrWhiteSpace(query);
         var fields = _advancedFields ?? SearchQuery.InlineFields;
         var mode = _advancedMode;
+        var terms = isActive ? TrackSearch.Tokenize(query) : Array.Empty<string>();
 
         Predicate<object>? predicate = isActive
-            ? item => item is TrackRowViewModel row && TrackSearch.Matches(row.Track, fields, mode, query)
+            ? item => item is TrackRowViewModel row && TrackSearch.MatchesTerms(row.Track, fields, mode, terms)
             : null;
 
         _tracksView.Filter = predicate;
         _groupedTracksView.Filter = predicate;
+    }
 
-        var visible = isActive
-            ? Tracks.Count(row => TrackSearch.Matches(row.Track, fields, mode, query))
-            : Tracks.Count;
+    /// <summary>
+    /// Updates filtered count, empty-state flag, and subtitle from the refreshed active view
+    /// without running a redundant O(N) scan over <see cref="Tracks"/>.
+    /// </summary>
+    private void UpdateFilterSummary(bool rebuildNowPlaying = true)
+    {
+        var activeView = IsGroupedViewActive ? _groupedTracksView : _tracksView;
+        var visible = activeView.NeedsRefresh ? Tracks.Count : activeView.Count;
         _shuffleOrder = null;
         HasTracks = visible > 0;
         PlaylistSubtitle = BuildFilteredSubtitle(visible);
@@ -275,6 +304,9 @@ public sealed partial class MainViewModel
     // Sorting, grouping & columns
     // =====================================================================
 
+    private static PropertyGroupDescription CreateAlbumGroupDescription() =>
+        new(nameof(TrackRowViewModel.AlbumGroupKey), null, StringComparison.CurrentCultureIgnoreCase);
+
     private void ApplySortAndGrouping()
     {
         // Interactive sort/grouping changes go through descriptor sorting again: the collection
@@ -299,8 +331,7 @@ public sealed partial class MainViewModel
             _groupedTracksView.GroupDescriptions.Clear();
             if (grouped)
             {
-                _groupedTracksView.GroupDescriptions.Add(
-                    new PropertyGroupDescription(nameof(TrackRowViewModel.AlbumGroupKey)));
+                _groupedTracksView.GroupDescriptions.Add(CreateAlbumGroupDescription());
                 ApplySortDescriptions(_groupedTracksView, BuildGroupedSort(primarySort));
             }
             else
@@ -330,8 +361,7 @@ public sealed partial class MainViewModel
             // The rows were sorted so that one album's tracks are contiguous; ListCollectionView
             // creates the groups in first-appearance order, exactly like the descriptor-based sort
             // produced before.
-            _groupedTracksView.GroupDescriptions.Add(
-                new PropertyGroupDescription(nameof(TrackRowViewModel.AlbumGroupKey)));
+            _groupedTracksView.GroupDescriptions.Add(CreateAlbumGroupDescription());
         }
     }
 
@@ -389,15 +419,30 @@ public sealed partial class MainViewModel
     /// </summary>
     public void ReapplySort()
     {
+        var viewChanged = false;
         if (_viewUsesCollectionOrder)
         {
             // Rebinding the grid's ItemsSource dropped any stale descriptors; the collection order
-            // is authoritative now. The grouped ListView keeps its own descriptors untouched.
-            using (_tracksView.DeferRefresh())
-            using (_groupedTracksView.DeferRefresh())
+            // is authoritative now. Only enter DeferRefresh() when SortDescriptions actually need
+            // clearing — disposing DeferRefresh() unconditionally forces a full view refresh.
+            if (_tracksView.SortDescriptions.Count > 0)
             {
-                _tracksView.SortDescriptions.Clear();
-                _groupedTracksView.SortDescriptions.Clear();
+                using (_tracksView.DeferRefresh())
+                {
+                    _tracksView.SortDescriptions.Clear();
+                }
+
+                viewChanged = true;
+            }
+
+            if (_groupedTracksView.SortDescriptions.Count > 0)
+            {
+                using (_groupedTracksView.DeferRefresh())
+                {
+                    _groupedTracksView.SortDescriptions.Clear();
+                }
+
+                viewChanged = true;
             }
         }
         else if (!IsGroupedViewActive)
@@ -406,10 +451,15 @@ public sealed partial class MainViewModel
             {
                 ApplySortDescriptions(_tracksView, BuildPrimarySort());
             }
+
+            viewChanged = true;
         }
 
-        RebuildGroupedView();
-        RebuildNowPlayingPlaylist();
+        var groupedRebuilt = RebuildGroupedView();
+        if (viewChanged || groupedRebuilt)
+        {
+            RebuildNowPlayingPlaylist();
+        }
     }
 
     /// <summary>
@@ -417,7 +467,7 @@ public sealed partial class MainViewModel
     /// grouped view draws the album cover in a fixed gutter next to the whole group
     /// (foobar2000 style), so the cover column is not part of the row cells.
     /// </summary>
-    private void RebuildGroupedView()
+    private bool RebuildGroupedView()
     {
         var rebuildStopwatch = Stopwatch.StartNew();
         var grouped = IsGroupedViewActive;
@@ -427,7 +477,7 @@ public sealed partial class MainViewModel
             // Layout writes call this twice (CurrentLayout setter + ApplySortAndGrouping) and width
             // drags persist repeatedly. Nothing the rebuild derives from changed, so keep the
             // current headers and row-cell layout instead of rebuilding them again.
-            return;
+            return false;
         }
 
         _groupedRebuildSignature = signature;
@@ -450,7 +500,7 @@ public sealed partial class MainViewModel
             _host.Logger.Debug(
                 $"RebuildGroupedView: flat rows={Tracks.Count}, secondary={secondaryMilliseconds:F1}ms, " +
                 $"elapsed={rebuildStopwatch.Elapsed.TotalMilliseconds:F1}ms");
-            return;
+            return true;
         }
 
         var sortColumn = CurrentLayout.SortColumn;
@@ -539,6 +589,7 @@ public sealed partial class MainViewModel
             $"RebuildGroupedView: grouped rows={Tracks.Count}, cols={leftHeaders.Count}+{rightHeaders.Count}, " +
             $"boundRows={boundRows}, secondary={secondaryMilliseconds:F1}ms, " +
             $"elapsed={rebuildStopwatch.Elapsed.TotalMilliseconds:F1}ms");
+        return true;
     }
 
     /// <summary>

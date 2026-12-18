@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Windows.Media.Imaging;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Services;
@@ -32,15 +33,16 @@ public sealed class CoverImageService : IDisposable
     private readonly ConcurrentDictionary<string, BitmapSource?> _images = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<BitmapSource?>>> _inFlight = new(StringComparer.Ordinal);
 
-    // 每次 Invalidate / Clear 都给受影响的键递增版本号：已经开始的加载任务只能把结果交给
-    // 当时的调用者，不能把旧图（或旧“无封面”结论）写回缓存，否则手动刷新会被并发中的
-    // 旧解码覆盖，界面看起来“刷新了但还是旧封面”。
-    private readonly ConcurrentDictionary<string, long> _keyVersions = new(StringComparer.Ordinal);
+    // 每次 Invalidate / Clear 都给受影响的键递增版本号（与 _images / _budget 同受 _lruGate 保护）：
+    // 已经开始的加载任务只能把结果交给当时的调用者，不能把旧图（或旧“无封面”结论）写回缓存，
+    // 否则手动刷新会被并发中的旧解码覆盖，界面看起来“刷新了但还是旧封面”。
+    private readonly Dictionary<string, long> _keyVersions = new(StringComparer.Ordinal);
     private readonly CoverCacheBudget _budget = new(MemoryCacheByteLimit, MemoryCacheEntryLimit);
     private readonly object _lruGate = new();
     private readonly SemaphoreSlim _concurrency = new(3, 3);
     private readonly CancellationTokenSource _disposeCts = new();
-    private bool _disposed;
+    private readonly CancellationToken _disposeToken;
+    private volatile bool _disposed;
 
     /// <summary>内存缓存的当前条目数与估算占用（诊断 / 设置界面用）。</summary>
     public (int Entries, long Bytes) MemoryCacheStats
@@ -54,20 +56,32 @@ public sealed class CoverImageService : IDisposable
         }
     }
 
+    internal int CachedImageCount
+    {
+        get
+        {
+            lock (_lruGate)
+            {
+                return _images.Count;
+            }
+        }
+    }
+
     public CoverImageService(ICoverCache cache, IAppLogger logger)
     {
         _cache = cache;
         _logger = logger;
+        _disposeToken = _disposeCts.Token;
     }
 
     public void ClearMemoryCache()
     {
-        BumpVersions(_images.Keys);
-        BumpVersions(_inFlight.Keys);
-        _images.Clear();
-        _inFlight.Clear();
         lock (_lruGate)
         {
+            BumpVersionsLocked(_images.Keys);
+            BumpVersionsLocked(_inFlight.Keys);
+            _images.Clear();
+            _inFlight.Clear();
             _budget.Clear();
         }
     }
@@ -80,40 +94,47 @@ public sealed class CoverImageService : IDisposable
         }
 
         var suffix = "|" + coverKey;
-        foreach (var key in _images.Keys.Where(k => k.EndsWith(suffix, StringComparison.Ordinal)).ToList())
+        lock (_lruGate)
         {
-            _images.TryRemove(key, out _);
-            BumpVersion(key);
-
-            // 同步摘除 LRU 节点，否则账本里会堆积已经没有对应图片的僵尸条目。
-            lock (_lruGate)
+            foreach (var key in _images.Keys.Where(k => k.EndsWith(suffix, StringComparison.Ordinal)).ToList())
             {
+                _images.TryRemove(key, out _);
+                BumpVersionLocked(key);
+                // 同步摘除 LRU 节点，否则账本里会堆积已经没有对应图片的僵尸条目。
                 _budget.Remove(key);
             }
-        }
 
-        // 正在提取 / 解码同一封面的任务也一并摘掉：之后的请求必须重新读文件，
-        // 而不是复用 Invalidate 之前就启动的旧任务。
-        foreach (var key in _inFlight.Keys.Where(k => k.EndsWith(suffix, StringComparison.Ordinal)).ToList())
-        {
-            BumpVersion(key);
-            _inFlight.TryRemove(key, out _);
+            // 正在提取 / 解码同一封面的任务也一并摘掉：之后的请求必须重新读文件，
+            // 而不是复用 Invalidate 之前就启动的旧任务。
+            foreach (var key in _inFlight.Keys.Where(k => k.EndsWith(suffix, StringComparison.Ordinal)).ToList())
+            {
+                BumpVersionLocked(key);
+                _inFlight.TryRemove(key, out _);
+            }
         }
     }
 
-    private void BumpVersion(string memoryKey) =>
-        _keyVersions.AddOrUpdate(memoryKey, 1, static (_, current) => current + 1);
+    private void BumpVersionLocked(string memoryKey) =>
+        _keyVersions[memoryKey] = _keyVersions.TryGetValue(memoryKey, out var current) ? current + 1 : 1;
 
-    private void BumpVersions(IEnumerable<string> memoryKeys)
+    private void BumpVersionsLocked(IEnumerable<string> memoryKeys)
     {
         foreach (var key in memoryKeys.ToList())
         {
-            BumpVersion(key);
+            BumpVersionLocked(key);
         }
     }
 
-    private long ReadVersion(string memoryKey) =>
+    private long ReadVersionLocked(string memoryKey) =>
         _keyVersions.TryGetValue(memoryKey, out var version) ? version : 0;
+
+    private long ReadVersion(string memoryKey)
+    {
+        lock (_lruGate)
+        {
+            return ReadVersionLocked(memoryKey);
+        }
+    }
 
     public async Task<BitmapSource?> GetAsync(CoverRequest request, int decodeWidth, CancellationToken cancellationToken = default)
     {
@@ -134,12 +155,17 @@ public sealed class CoverImageService : IDisposable
         // The lazy factory must start on the thread pool: its synchronous prefix runs the cover
         // cache's file probes and (on a miss) TagLib cover extraction. Awaiting the lazy from the
         // UI thread would otherwise run that IO on the dispatcher and stall the cover fade.
-        // 共享加载任务只绑定服务级 _disposeCts，避免首个调用者因滚动取消时连带取消正在播放面板或
+        // 共享加载任务只绑定服务级 _disposeToken，避免首个调用者因滚动取消时连带取消正在播放面板或
         // 其它可见行的加载；单个调用者通过 WaitAsync(cancellationToken) 独立取消自己的等待。
-        var lazy = _inFlight.GetOrAdd(memoryKey,
-            key => new Lazy<Task<BitmapSource?>>(
-                () => Task.Run(() => LoadThroughAsync(key, request, decodeWidth, _disposeCts.Token)),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+        var lazy = _inFlight.GetOrAdd(memoryKey, key =>
+        {
+            var initialVersion = ReadVersion(key);
+            Lazy<Task<BitmapSource?>>? self = null;
+            self = new Lazy<Task<BitmapSource?>>(
+                () => Task.Run(() => LoadThroughAsync(key, request, decodeWidth, initialVersion, self!, _disposeToken)),
+                LazyThreadSafetyMode.ExecutionAndPublication);
+            return self;
+        });
         return await lazy.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -147,19 +173,40 @@ public sealed class CoverImageService : IDisposable
         string memoryKey,
         CoverRequest request,
         int decodeWidth,
+        long version,
+        Lazy<Task<BitmapSource?>> selfLazy,
         CancellationToken cancellationToken)
     {
-        var version = ReadVersion(memoryKey);
         try
         {
+            if (_disposed)
+            {
+                return null;
+            }
+
             if (_images.TryGetValue(memoryKey, out var cached))
             {
                 return cached;
             }
 
-            await _concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var acquired = false;
             try
             {
+                await _concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+                acquired = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (_disposed)
+                {
+                    return null;
+                }
+
                 if (_images.TryGetValue(memoryKey, out cached))
                 {
                     return cached;
@@ -184,11 +231,7 @@ public sealed class CoverImageService : IDisposable
                 if (path is null)
                 {
                     // The cache confirmed there is no artwork for this track (negative marker).
-                    if (ReadVersion(memoryKey) == version)
-                    {
-                        Remember(memoryKey, null);
-                    }
-                    else
+                    if (!TryRemember(memoryKey, version, null))
                     {
                         _logger.Debug($"Cover load discarded (invalidated): {request.TrackPath}");
                     }
@@ -219,11 +262,7 @@ public sealed class CoverImageService : IDisposable
                     return null;
                 }
 
-                if (ReadVersion(memoryKey) == version)
-                {
-                    Remember(memoryKey, bitmap);
-                }
-                else
+                if (!TryRemember(memoryKey, version, bitmap))
                 {
                     // 刷新已经清掉这张封面并重新加载：旧任务的结果只能交给当时的调用者，
                     // 不能覆盖刷新后的新图。
@@ -234,16 +273,26 @@ public sealed class CoverImageService : IDisposable
             }
             finally
             {
-                _concurrency.Release();
+                if (acquired)
+                {
+                    try
+                    {
+                        _concurrency.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Ignore during shutdown.
+                    }
+                }
             }
         }
         finally
         {
-            _inFlight.TryRemove(memoryKey, out _);
+            _inFlight.TryRemove(KeyValuePair.Create(memoryKey, selfLazy));
         }
     }
 
-    private static BitmapSource? LoadBitmap(string path, int decodeWidth)
+    private BitmapSource? LoadBitmap(string path, int decodeWidth)
     {
         try
         {
@@ -256,7 +305,7 @@ public sealed class CoverImageService : IDisposable
             }
 
             image.CreateOptions = BitmapCreateOptions.PreservePixelFormat;
-            using (var stream = File.OpenRead(path))
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 image.StreamSource = stream;
                 image.EndInit();
@@ -265,27 +314,32 @@ public sealed class CoverImageService : IDisposable
             image.Freeze();
             return image;
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.Warn($"Cover decode failed for {path}: {ex.Message}");
             return null;
         }
     }
 
-    private void Remember(string key, BitmapSource? image)
+    private bool TryRemember(string key, long expectedVersion, BitmapSource? image)
     {
         var bytes = EstimateBytes(image);
-        _images[key] = image;
-
-        List<string> evicted;
         lock (_lruGate)
         {
-            _budget.Add(key, bytes);
-            evicted = _budget.Trim();
-        }
+            if (_disposed || ReadVersionLocked(key) != expectedVersion)
+            {
+                return false;
+            }
 
-        foreach (var stale in evicted)
-        {
-            _images.TryRemove(stale, out _);
+            _images[key] = image;
+            _budget.Add(key, bytes);
+            var evicted = _budget.Trim();
+            foreach (var stale in evicted)
+            {
+                _images.TryRemove(stale, out _);
+            }
+
+            return true;
         }
     }
 
@@ -318,7 +372,6 @@ public sealed class CoverImageService : IDisposable
         }
     }
 
-
     public void Dispose()
     {
         if (_disposed)
@@ -336,8 +389,9 @@ public sealed class CoverImageService : IDisposable
             // Ignore.
         }
 
-        _disposeCts.Dispose();
-        _concurrency.Dispose();
+        // 不在 Dispose() 中释放 _concurrency / _disposeCts：后台在途加载任务可能仍处于
+        // WaitAsync / Release 清理路径上；取消 _disposeCts 即可唤醒等待者，且二者未访问
+        // WaitHandle 时不持有内核句柄。
         ClearMemoryCache();
     }
 }

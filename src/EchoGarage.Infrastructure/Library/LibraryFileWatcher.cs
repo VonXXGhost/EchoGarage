@@ -46,16 +46,16 @@ public sealed class LibraryFileWatcher : IFileWatcherService
                     continue;
                 }
 
+                FileSystemWatcher? watcher = null;
                 try
                 {
-                    var watcher = new FileSystemWatcher(folder.Path)
+                    watcher = new FileSystemWatcher(folder.Path)
                     {
                         IncludeSubdirectories = true,
                         NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
                                        NotifyFilters.LastWrite | NotifyFilters.Size,
                         InternalBufferSize = 64 * 1024,
-                        Filter = "*.*",
-                        EnableRaisingEvents = true
+                        Filter = "*.*"
                     };
 
                     watcher.Created += (_, e) => OnCreated(folder.Path, e);
@@ -63,11 +63,14 @@ public sealed class LibraryFileWatcher : IFileWatcherService
                     watcher.Deleted += (_, e) => OnDeleted(folder.Path, e);
                     watcher.Renamed += (_, e) => OnRenamed(folder.Path, e);
                     watcher.Error += (_, e) => OnError(folder.Path, e);
+                    watcher.EnableRaisingEvents = true;
                     _watchers.Add(watcher);
+                    watcher = null;
                     _logger.Info($"Watching library folder: {folder.Path}");
                 }
                 catch (Exception ex)
                 {
+                    watcher?.Dispose();
                     _logger.Error($"Failed to watch folder {folder.Path}", ex);
                 }
             }
@@ -146,11 +149,23 @@ public sealed class LibraryFileWatcher : IFileWatcherService
         RaiseEvent(LibraryChangeKind.DirectoryChanged, e.FullPath);
     }
 
-    private void OnRenamed(string rootFolder, RenamedEventArgs e)
+    internal void OnRenamed(string rootFolder, RenamedEventArgs e)
     {
         if (Directory.Exists(e.FullPath))
         {
             RaiseEvent(LibraryChangeKind.DirectoryChanged, rootFolder);
+            return;
+        }
+
+        if (!IsInternalTempFile(e.OldFullPath) &&
+            !IsInternalTempFile(e.FullPath) &&
+            !PathUtil.IsSupportedAudio(e.OldFullPath) &&
+            !PathUtil.IsSupportedAudio(e.FullPath) &&
+            !File.Exists(e.FullPath))
+        {
+            // 目录改名后迅速被删除/移走时，Directory.Exists(e.FullPath) 已为 false；
+            // 上报旧目录路径作为目录变更，由消费端补扫清理。
+            RaiseEvent(LibraryChangeKind.DirectoryChanged, e.OldFullPath);
             return;
         }
 

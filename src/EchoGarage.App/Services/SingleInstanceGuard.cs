@@ -15,15 +15,33 @@ public sealed class SingleInstanceGuard : IDisposable
     private const string MutexName = @"Local\EchoGarage.SingleInstance";
     private const string PipeNamePrefix = "EchoGarage.Ipc.";
     private const string ActivateToken = "\u0001ACTIVATE";
+    private const int ConnectTimeoutMs = 1500;
+    private const int RetryDelayMs = 50;
+    private const int MaxPayloadBytes = 1024 * 1024;
+    private static readonly TimeSpan ClientReadTimeout = TimeSpan.FromSeconds(3);
+    private static readonly string DefaultPipeName = BuildDefaultPipeName();
 
+    private readonly string _mutexName;
+    private readonly string _pipeName;
     private Mutex? _mutex;
     private CancellationTokenSource? _serverCts;
+
+    public SingleInstanceGuard()
+        : this(MutexName, DefaultPipeName)
+    {
+    }
+
+    internal SingleInstanceGuard(string mutexName, string pipeName)
+    {
+        _mutexName = mutexName;
+        _pipeName = pipeName;
+    }
 
     public bool TryAcquire()
     {
         try
         {
-            _mutex = new Mutex(initiallyOwned: true, MutexName, out var createdNew);
+            _mutex = new Mutex(initiallyOwned: true, _mutexName, out var createdNew);
             if (createdNew)
             {
                 return true;
@@ -43,24 +61,48 @@ public sealed class SingleInstanceGuard : IDisposable
     public bool ForwardToPrimary(IReadOnlyList<string> args)
     {
         var files = FileArgumentParser.ExtractAudioFiles(args);
+        var deadline = Environment.TickCount64 + ConnectTimeoutMs;
 
-        try
+        while (true)
         {
-            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
-            client.Connect(1500);
-            using var writer = new StreamWriter(client, Encoding.UTF8);
-            writer.WriteLine(ActivateToken);
-            foreach (var file in files)
+            var remainingMs = (int)(deadline - Environment.TickCount64);
+            if (remainingMs <= 0)
             {
-                writer.WriteLine(file);
+                return false;
             }
 
-            writer.Flush();
-            return true;
-        }
-        catch
-        {
-            return false;
+            try
+            {
+                using var client = new NamedPipeClientStream(
+                    ".",
+                    _pipeName,
+                    PipeDirection.Out,
+                    PipeOptions.CurrentUserOnly);
+                client.Connect(remainingMs);
+                using var writer = new StreamWriter(client, Encoding.UTF8);
+                writer.WriteLine(ActivateToken);
+                foreach (var file in files)
+                {
+                    writer.WriteLine(file);
+                }
+
+                writer.Flush();
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                var waitMs = Math.Min(RetryDelayMs, (int)(deadline - Environment.TickCount64));
+                if (waitMs <= 0)
+                {
+                    return false;
+                }
+
+                Thread.Sleep(waitMs);
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 
@@ -74,31 +116,22 @@ public sealed class SingleInstanceGuard : IDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            NamedPipeServerStream? server = null;
             try
             {
-                await using var server = new NamedPipeServerStream(PipeName, PipeDirection.In, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-                await server.WaitForConnectionAsync(cancellationToken);
-                using var reader = new StreamReader(server, Encoding.UTF8);
-                var lines = new List<string>();
-                string? line;
-                while ((line = await reader.ReadLineAsync(cancellationToken)) is not null)
-                {
-                    if (!string.IsNullOrWhiteSpace(line))
-                    {
-                        lines.Add(line);
-                    }
-                }
+                server = new NamedPipeServerStream(
+                    _pipeName,
+                    PipeDirection.In,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await server.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
 
-                var activated = lines.Any(item => string.Equals(item, ActivateToken, StringComparison.Ordinal));
-                var files = lines
-                    .Where(item => !string.Equals(item, ActivateToken, StringComparison.Ordinal))
-                    .ToList();
-
-                if (lines.Count > 0 || activated)
-                {
-                    onFilesReceived(files);
-                }
+                // Hand off draining the connected instance and immediately loop to open the
+                // next listening instance so simultaneous Explorer launches never hit a pipe gap.
+                var connected = server;
+                server = null;
+                _ = Task.Run(() => HandleClientAsync(connected, onFilesReceived, cancellationToken), CancellationToken.None);
             }
             catch (OperationCanceledException)
             {
@@ -106,7 +139,95 @@ public sealed class SingleInstanceGuard : IDisposable
             }
             catch
             {
-                await Task.Delay(500, cancellationToken).ContinueWith(_ => { }, TaskScheduler.Default);
+                try
+                {
+                    await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+            finally
+            {
+                if (server is not null)
+                {
+                    await server.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    private static async Task HandleClientAsync(
+        NamedPipeServerStream server,
+        Action<IReadOnlyList<string>> onFilesReceived,
+        CancellationToken shutdownToken)
+    {
+        await using (server)
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+            readCts.CancelAfter(ClientReadTimeout);
+
+            using var memory = new MemoryStream();
+            var buffer = new byte[4096];
+            try
+            {
+                while (true)
+                {
+                    var remaining = MaxPayloadBytes - (int)memory.Length;
+                    if (remaining <= 0)
+                    {
+                        // Reject payloads that exceed the 1 MB cap instead of accepting truncated/malformed input.
+                        var extra = await server.ReadAsync(buffer.AsMemory(0, 1), readCts.Token).ConfigureAwait(false);
+                        if (extra > 0)
+                        {
+                            return;
+                        }
+
+                        break;
+                    }
+
+                    var toRead = Math.Min(buffer.Length, remaining);
+                    var read = await server.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token).ConfigureAwait(false);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    memory.Write(buffer, 0, read);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (IOException)
+            {
+                return;
+            }
+
+            var payload = Encoding.UTF8.GetString(memory.GetBuffer().AsSpan(0, (int)memory.Length));
+            var lines = new List<string>();
+            using (var reader = new StringReader(payload))
+            {
+                string? line;
+                while ((line = reader.ReadLine()) is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(line))
+                    {
+                        lines.Add(line);
+                    }
+                }
+            }
+
+            var activated = lines.Any(item => string.Equals(item, ActivateToken, StringComparison.Ordinal));
+            var files = lines
+                .Where(item => !string.Equals(item, ActivateToken, StringComparison.Ordinal))
+                .ToList();
+
+            if (lines.Count > 0 || activated)
+            {
+                onFilesReceived(files);
             }
         }
     }
@@ -140,14 +261,12 @@ public sealed class SingleInstanceGuard : IDisposable
         }
     }
 
-    private static string PipeName
+    private static string BuildDefaultPipeName()
     {
-        get
-        {
-            var identity = WindowsIdentity.GetCurrent().User?.Value ?? "default";
-            var hash = SHA1.HashData(Encoding.UTF8.GetBytes(identity));
-            return PipeNamePrefix + Convert.ToHexString(hash)[..12];
-        }
+        using var identity = WindowsIdentity.GetCurrent();
+        var userSid = identity.User?.Value ?? "default";
+        var hash = SHA1.HashData(Encoding.UTF8.GetBytes(userSid));
+        return PipeNamePrefix + Convert.ToHexString(hash)[..12];
     }
 }
 
@@ -211,8 +330,20 @@ public static class FileArgumentParser
 
             if (Directory.Exists(path))
             {
-                result.AddRange(Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories)
-                    .Where(CoreServices.IsSupportedAudio));
+                try
+                {
+                    var options = new EnumerationOptions
+                    {
+                        RecurseSubdirectories = true,
+                        IgnoreInaccessible = true
+                    };
+                    result.AddRange(Directory.EnumerateFiles(path, "*", options)
+                        .Where(CoreServices.IsSupportedAudio));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Ignore inaccessible folders instead of aborting startup/forwarding.
+                }
             }
             else if (File.Exists(path) && CoreServices.IsSupportedAudio(path))
             {

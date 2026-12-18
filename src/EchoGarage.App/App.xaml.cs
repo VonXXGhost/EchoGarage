@@ -273,6 +273,22 @@ public partial class App : Application
         {
             Host?.Logger.Error("Unhandled domain exception", ex);
         }
+        else if (e.ExceptionObject is not null)
+        {
+            Host?.Logger.Error($"Unhandled non-exception domain error: {e.ExceptionObject}");
+        }
+
+        if (e.IsTerminating)
+        {
+            try
+            {
+                Host?.Logger.Flush(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+                // Never throw during CLR termination.
+            }
+        }
     }
 
     private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)

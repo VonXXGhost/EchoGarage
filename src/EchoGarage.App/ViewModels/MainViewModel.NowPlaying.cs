@@ -26,6 +26,15 @@ public sealed partial class MainViewModel
     private CancellationTokenSource? _waveformCts;
     private int _waveformVersion;
 
+    // Memoization snapshot for UpdateNowPlayingOutputInfo so 5Hz position ticks avoid allocating
+    // strings/lists when output format, endpoint format, and track rate/channels are unchanged.
+    private AudioOutputFormatInfo? _lastOutputFormat;
+    private string? _lastOutputEndpointFormat;
+    private bool _lastOutputHasRow;
+    private int _lastOutputTrackSampleRate;
+    private int _lastOutputTrackChannels;
+    private bool _hasOutputInfoSnapshot;
+
     /// <summary>列表行封面模板里的显示边长（DIP），与 MainWindow.xaml 的 Cell.Cover 保持一致。</summary>
     private const double RowCoverDisplaySize = 24;
 
@@ -303,8 +312,12 @@ public sealed partial class MainViewModel
 
     partial void OnIsWaveformModeChanged(bool value)
     {
-        Settings.SeekBarMode = value ? SeekBarMode.Waveform : SeekBarMode.Slider;
-        QueueSettingsSave();
+        if (!_suppressSettingsWriteBack)
+        {
+            Settings.SeekBarMode = value ? SeekBarMode.Waveform : SeekBarMode.Slider;
+            QueueSettingsSave();
+        }
+
         if (value)
         {
             StartWaveformLoad(CurrentRow?.Track.Path);
@@ -336,6 +349,11 @@ public sealed partial class MainViewModel
         if (value)
         {
             RebuildNowPlayingPlaylist();
+        }
+        else
+        {
+            // Release row references held only for the Now Playing page list when leaving the page.
+            NowPlayingPlaylistRows = [];
         }
     }
 
@@ -372,6 +390,11 @@ public sealed partial class MainViewModel
     {
         if (!IsNowPlayingPageActive)
         {
+            if (_nowPlayingPlaylistRows.Count > 0)
+            {
+                NowPlayingPlaylistRows = [];
+            }
+
             return;
         }
 
@@ -467,6 +490,9 @@ public sealed partial class MainViewModel
         _nowPlayingBpmLoadedPath = null;
         ApplyNowPlayingBpmState(BpmDisplayState.Empty);
         NowPlayingFormatText = EmptyTagText;
+        _hasOutputInfoSnapshot = false;
+        _lastOutputFormat = null;
+        _lastOutputEndpointFormat = null;
         NowPlayingOutputText = "未建立输出";
         NowPlayingOutputTooltip = string.Empty;
         _host.SystemMediaControls.ClearMetadata();
@@ -498,10 +524,9 @@ public sealed partial class MainViewModel
             CancelBpmMeasurement();
         }
 
-        _bpmLoadCts?.Cancel();
-        _bpmLoadCts?.Dispose();
         var cts = new CancellationTokenSource();
-        _bpmLoadCts = cts;
+        var previousCts = Interlocked.Exchange(ref _bpmLoadCts, cts);
+        SafeCancel(previousCts);
         var version = Interlocked.Increment(ref _nowPlayingBpmVersion);
         var path = track.Path;
         var fileSize = track.FileSize;
@@ -516,7 +541,7 @@ public sealed partial class MainViewModel
             ApplyNowPlayingBpmState(BpmDisplayState.Empty);
         }
 
-        _ = LoadNowPlayingBpmAsync(path, fileSize, modifiedAtUtc, durationMs, version, cts.Token);
+        _ = LoadNowPlayingBpmAsync(path, fileSize, modifiedAtUtc, durationMs, version, cts);
     }
 
     private async Task LoadNowPlayingBpmAsync(
@@ -525,13 +550,14 @@ public sealed partial class MainViewModel
         DateTime modifiedAtUtc,
         long durationMs,
         int version,
-        CancellationToken cancellationToken)
+        CancellationTokenSource cts)
     {
+        var cancellationToken = cts.Token;
         try
         {
             var state = await _host.Bpm.GetDisplayStateAsync(
                 path, fileSize, modifiedAtUtc, durationMs, cancellationToken);
-            if (cancellationToken.IsCancellationRequested || version != _nowPlayingBpmVersion)
+            if (_isDisposed || cancellationToken.IsCancellationRequested || version != Volatile.Read(ref _nowPlayingBpmVersion))
             {
                 return;
             }
@@ -551,6 +577,11 @@ public sealed partial class MainViewModel
         catch (Exception ex)
         {
             _host.Logger.Debug($"Loading BPM display state failed for {path}: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _bpmLoadCts, null, cts);
+            cts.Dispose();
         }
     }
 
@@ -596,6 +627,7 @@ public sealed partial class MainViewModel
 
         CancelBpmMeasurement();
         var cts = new CancellationTokenSource();
+        var token = cts.Token;
         _bpmMeasureCts = cts;
         _bpmMeasuringPath = path;
         IsMeasuringBpm = true;
@@ -605,7 +637,7 @@ public sealed partial class MainViewModel
 
         var progress = new Progress<BpmAnalysisProgress>(p =>
         {
-            if (_bpmMeasureCts != cts || cts.IsCancellationRequested)
+            if (_isDisposed || !ReferenceEquals(_bpmMeasureCts, cts) || token.IsCancellationRequested)
             {
                 return;
             }
@@ -625,8 +657,8 @@ public sealed partial class MainViewModel
 
         try
         {
-            var (result, state) = await _host.Bpm.MeasureAsync(path, progress, cts.Token);
-            if (cts.IsCancellationRequested ||
+            var (result, state) = await _host.Bpm.MeasureAsync(path, progress, token);
+            if (_isDisposed || token.IsCancellationRequested ||
                 !string.Equals(CurrentRow?.Track.Path, path, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -697,21 +729,30 @@ public sealed partial class MainViewModel
         }
         catch (BpmAnalysisException ex)
         {
+            if (token.IsCancellationRequested || _isDisposed)
+            {
+                return;
+            }
+
             _host.Logger.Warn($"BPM analysis failed for {path}: {ex.Message}");
             SetStatus($"BPM 测量失败：{ex.FriendlyMessage}");
             _dialogs.Error(ex.FriendlyMessage, "BPM 测量");
         }
         catch (Exception ex)
         {
+            if (token.IsCancellationRequested || _isDisposed)
+            {
+                return;
+            }
+
             _host.Logger.Error($"Unexpected BPM analysis error for {path}", ex);
             SetStatus($"BPM 测量失败：{ex.Message}");
             _dialogs.Error($"BPM 测量失败：{ex.Message}", "BPM 测量");
         }
         finally
         {
-            if (ReferenceEquals(_bpmMeasureCts, cts))
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _bpmMeasureCts, null, cts), cts))
             {
-                _bpmMeasureCts = null;
                 _bpmMeasuringPath = null;
                 IsMeasuringBpm = false;
                 BpmMeasureButtonText = "BPM 测量";
@@ -739,19 +780,46 @@ public sealed partial class MainViewModel
 
         try
         {
+            var isInLibrary = row.Track.IsInLibrary;
+            var folderId = row.Track.FolderId;
             if (writeToFile)
             {
                 SuppressWatchPath(path);
             }
 
-            var state = await _host.Bpm.SaveManualAsync(path, bpm, writeToFile);
-            if (writeToFile)
+            var (state, updated) = await Task.Run(async () =>
             {
-                var updated = await _host.Scanner.IndexFileAsync(path, row.Track.IsInLibrary, row.Track.FolderId);
-                if (updated is not null)
+                try
                 {
-                    row.UpdateTrack(updated);
+                    var savedState = await _host.Bpm.SaveManualAsync(path, bpm, writeToFile);
+                    Track? reindexed = null;
+                    if (writeToFile)
+                    {
+                        reindexed = await _host.Scanner.IndexFileAsync(path, isInLibrary, folderId);
+                    }
+
+                    return (savedState, reindexed);
                 }
+                finally
+                {
+                    if (writeToFile)
+                    {
+                        // Refresh suppression window AFTER the write completes so trailing
+                        // FileSystemWatcher events on slow storage are still suppressed.
+                        SuppressWatchPath(path);
+                    }
+                }
+            });
+
+            if (_isDisposed)
+            {
+                return true;
+            }
+
+            if (updated is not null)
+            {
+                row.UpdateTrack(updated);
+                SyncUpdatedTrackInVisibleRows(updated, row);
             }
 
             if (string.Equals(CurrentRow?.Track.Path, path, StringComparison.OrdinalIgnoreCase))
@@ -929,20 +997,13 @@ public sealed partial class MainViewModel
 
     private void CancelBpmOperations()
     {
-        _bpmLoadCts?.Cancel();
-        _bpmLoadCts?.Dispose();
-        _bpmLoadCts = null;
+        CancelCts(ref _bpmLoadCts);
         CancelBpmMeasurement();
     }
 
     private void CancelBpmMeasurement()
     {
-        if (_bpmMeasureCts is { } cts)
-        {
-            cts.Cancel();
-            _bpmMeasureCts = null;
-        }
-
+        CancelCts(ref _bpmMeasureCts);
         _bpmMeasuringPath = null;
         IsMeasuringBpm = false;
         BpmMeasureButtonText = "BPM 测量";
@@ -953,11 +1014,34 @@ public sealed partial class MainViewModel
     /// 刷新「正在播放」页的输出格式徽标。徽标取“最终送到硬件”的格式：独占模式显示与设备
     /// 协商出的客户端流（绕过引擎，直达端点），共享模式显示 Windows 引擎转换后的设备端点格式。
     /// 输出会在后台线程重建（切歌 / 换设备 / 切共享-独占），这里只读播放器的无锁快照，
-    /// 并按字符串比较避免每 200ms 都触发一次绑定通知。
+    /// 并缓存上次输入以避免每 200ms 重复分配字符串。
     /// </summary>
     private void UpdateNowPlayingOutputInfo()
     {
         var format = _host.Player.OutputFormat;
+        var endpointFormat = _host.Player.Pipeline?.EndpointFormat;
+        var currentRow = CurrentRow;
+        var hasRow = currentRow is not null;
+        var trackSampleRate = currentRow?.Track.SampleRate ?? 0;
+        var trackChannels = currentRow?.Track.Channels ?? 0;
+
+        if (_hasOutputInfoSnapshot &&
+            Equals(_lastOutputFormat, format) &&
+            string.Equals(_lastOutputEndpointFormat, endpointFormat, StringComparison.Ordinal) &&
+            _lastOutputHasRow == hasRow &&
+            _lastOutputTrackSampleRate == trackSampleRate &&
+            _lastOutputTrackChannels == trackChannels)
+        {
+            return;
+        }
+
+        _hasOutputInfoSnapshot = true;
+        _lastOutputFormat = format;
+        _lastOutputEndpointFormat = endpointFormat;
+        _lastOutputHasRow = hasRow;
+        _lastOutputTrackSampleRate = trackSampleRate;
+        _lastOutputTrackChannels = trackChannels;
+
         if (format is null)
         {
             SetNowPlayingOutputInfo("未建立输出", string.Empty);
@@ -980,7 +1064,6 @@ public sealed partial class MainViewModel
 
         // 最终送到硬件的格式：独占模式协商出的客户端流直达设备端点；共享模式由 Windows
         // 音频引擎把应用流转换成设备端点格式后再送硬件（读不到端点时退回应用流格式）。
-        var endpointFormat = _host.Player.Pipeline?.EndpointFormat;
         var isExclusive = format.Mode == OutputMode.Exclusive;
         var badgeText = isExclusive || string.IsNullOrWhiteSpace(endpointFormat)
             ? clientText
@@ -1005,19 +1088,18 @@ public sealed partial class MainViewModel
             details.Add($"设备混音格式：{format.DeviceMixFormatDescription}");
         }
 
-        if (CurrentRow is { } row)
+        if (currentRow is not null)
         {
-            var track = row.Track;
             var conversions = new List<string>();
-            if (track.SampleRate > 0 && track.SampleRate != format.SampleRate)
+            if (trackSampleRate > 0 && trackSampleRate != format.SampleRate)
             {
                 conversions.Add(
-                    $"重采样 {track.SampleRate / 1000.0:0.#} kHz → {format.SampleRate / 1000.0:0.#} kHz");
+                    $"重采样 {trackSampleRate / 1000.0:0.#} kHz → {format.SampleRate / 1000.0:0.#} kHz");
             }
 
-            if (track.Channels > 0 && track.Channels != format.Channels)
+            if (trackChannels > 0 && trackChannels != format.Channels)
             {
-                conversions.Add($"声道 {track.Channels} → {format.Channels}");
+                conversions.Add($"声道 {trackChannels} → {format.Channels}");
             }
 
             if (!format.IsFloat)
@@ -1073,10 +1155,14 @@ public sealed partial class MainViewModel
         try
         {
             _host.Logger.Debug($"Now playing cover load start: {track.Path}");
+            var playablePath = MediaPath.IsCuePath(track.Path)
+                ? await Task.Run(() => _host.Media.ResolvePlayablePath(track.Path))
+                : track.Path;
             var image = await _host.CoverImages.GetAsync(new CoverRequest(
-                _host.Media.ResolvePlayablePath(track.Path), track.CoverKey ?? string.Empty,
+                playablePath, track.CoverKey ?? string.Empty,
                 track.ModifiedAtUtc, track.FileSize), 420);
-            if (version != _nowPlayingCoverVersion ||
+            if (_isDisposed ||
+                version != _nowPlayingCoverVersion ||
                 !string.Equals(CurrentRow?.Track.Path, track.Path, StringComparison.OrdinalIgnoreCase))
             {
                 _host.Logger.Debug($"Now playing cover discarded (stale): {track.Path}");
@@ -1096,8 +1182,12 @@ public sealed partial class MainViewModel
                 var coverKey = !string.IsNullOrWhiteSpace(track.CoverKey)
                     ? track.CoverKey
                     : CoverKeyFactory.ForTrack(track.Path, track.Album, track.AlbumArtist);
-                var resolvedCoverPath = _host.Covers?.Resolve(coverKey);
-                if (!string.IsNullOrWhiteSpace(resolvedCoverPath))
+                var resolvedCoverPath = _host.Covers is { } covers
+                    ? await Task.Run(() => covers.Resolve(coverKey))
+                    : null;
+                if (!_isDisposed &&
+                    version == _nowPlayingCoverVersion &&
+                    !string.IsNullOrWhiteSpace(resolvedCoverPath))
                 {
                     _host.SystemMediaControls.UpdateMetadata(
                         track.Title, track.DisplayArtist, track.Album, resolvedCoverPath);
@@ -1107,11 +1197,18 @@ public sealed partial class MainViewModel
         catch (Exception ex)
         {
             _host.Logger.Debug($"Now playing cover failed: {ex.Message}");
+            if (!_isDisposed &&
+                version == _nowPlayingCoverVersion &&
+                string.Equals(CurrentRow?.Track.Path, track.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                CurrentCover = null;
+                ApplyGlowPalette(_host.NowPlayingGlow.CreateFallback());
+            }
         }
         finally
         {
             // Only the most recent request may clear the loading state.
-            if (version == _nowPlayingCoverVersion)
+            if (!_isDisposed && version == _nowPlayingCoverVersion)
             {
                 IsNowPlayingCoverLoading = false;
             }
@@ -1167,6 +1264,14 @@ public sealed partial class MainViewModel
             return;
         }
 
+        if (IsNowPlayingCoverLoading)
+        {
+            // While the new track's cover is loading, CurrentCover still displays the previous
+            // track's art for CrossFadeImage; sampling it now would poison the new track's glow
+            // cache entry. The in-flight load will compute the glow as soon as the new cover arrives.
+            return;
+        }
+
         if (CurrentCover is null)
         {
             ApplyGlowPalette(_host.NowPlayingGlow.CreateFallback());
@@ -1208,7 +1313,7 @@ public sealed partial class MainViewModel
     /// </summary>
     public async Task LoadGroupCoverAsync(TrackRowViewModel row, bool force = false)
     {
-        if (!force && row.GroupCoverImage is not null)
+        if (_isDisposed || (!force && row.GroupCoverImage is not null))
         {
             return;
         }
@@ -1219,16 +1324,27 @@ public sealed partial class MainViewModel
             if (force)
             {
                 row.GroupCoverImage = null;
+                UntrackVisibleGroupCover(row);
             }
 
             return;
         }
 
+        var tracksVersion = _tracksVersion;
+        var decodeWidth = GroupCoverDecodeWidth;
         try
         {
+            var playablePath = MediaPath.IsCuePath(track.Path)
+                ? await Task.Run(() => _host.Media.ResolvePlayablePath(track.Path))
+                : track.Path;
             var image = await _host.CoverImages.GetAsync(new CoverRequest(
-                _host.Media.ResolvePlayablePath(track.Path), track.CoverKey,
-                track.ModifiedAtUtc, track.FileSize), GroupCoverDecodeWidth);
+                playablePath, track.CoverKey,
+                track.ModifiedAtUtc, track.FileSize), decodeWidth);
+            if (_isDisposed || tracksVersion != _tracksVersion)
+            {
+                return;
+            }
+
             // force 时即使新结果是 null 也要写回，手动刷新后图片被删掉 / 变成缺失必须能清掉旧图。
             if (image is not null || force)
             {
@@ -1236,6 +1352,10 @@ public sealed partial class MainViewModel
                 if (image is not null)
                 {
                     TrackVisibleGroupCover(row);
+                }
+                else
+                {
+                    UntrackVisibleGroupCover(row);
                 }
             }
         }
@@ -1246,11 +1366,42 @@ public sealed partial class MainViewModel
     }
 
     /// <summary>
+    /// 视图释放或回收相册组容器封面时调用，同步从最近显示账本中移除该行，
+    /// 避免已清空封面的行留在链表里占用引用或错误触发裁剪。
+    /// </summary>
+    public void UntrackVisibleGroupCover(TrackRowViewModel row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        lock (_visibleGroupCoverGate)
+        {
+            if (_visibleGroupCoverNodes.Remove(row, out var node))
+            {
+                _visibleGroupCovers.Remove(node);
+            }
+        }
+    }
+
+    internal int VisibleGroupCoverCount
+    {
+        get
+        {
+            lock (_visibleGroupCoverGate)
+            {
+                return _visibleGroupCoverNodes.Count;
+            }
+        }
+    }
+
+    /// <summary>
     /// 只保留最近显示过的 <see cref="VisibleGroupCoverLimit"/> 组封面：WPF 的组容器在
     /// “滚动离开视口”时既不会触发 IsVisibleChanged(false) 也不会 Unloaded（组虚拟化只作用于
     /// 组内条目），所以释放必须由这里按“最近使用”主动做。
     /// </summary>
-    private void TrackVisibleGroupCover(TrackRowViewModel row)
+    internal void TrackVisibleGroupCover(TrackRowViewModel row)
     {
         bool needTrim;
         lock (_visibleGroupCoverGate)
@@ -1277,17 +1428,27 @@ public sealed partial class MainViewModel
     /// </summary>
     private void ScheduleGroupCoverTrim()
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         _groupCoverTrimTimer ??= new System.Windows.Threading.DispatcherTimer(
             TimeSpan.FromMilliseconds(400),
             System.Windows.Threading.DispatcherPriority.Background,
             (_, _) => TrimVisibleGroupCovers(),
-            System.Windows.Threading.Dispatcher.CurrentDispatcher);
+            _dispatcher);
         _groupCoverTrimTimer.Stop();
         _groupCoverTrimTimer.Start();
     }
 
     private void TrimVisibleGroupCovers()
     {
+        if (_isDisposed)
+        {
+            return;
+        }
+
         _groupCoverTrimTimer?.Stop();
 
         List<TrackRowViewModel>? stale = null;
@@ -1328,7 +1489,7 @@ public sealed partial class MainViewModel
 
     public async Task LoadRowCoverAsync(TrackRowViewModel row, bool force = false)
     {
-        if (!force && row.CoverImage is not null)
+        if (_isDisposed || (!force && row.CoverImage is not null))
         {
             return;
         }
@@ -1344,11 +1505,20 @@ public sealed partial class MainViewModel
             return;
         }
 
+        var decodeWidth = RowCoverDecodeWidth;
         try
         {
+            var playablePath = MediaPath.IsCuePath(track.Path)
+                ? await Task.Run(() => _host.Media.ResolvePlayablePath(track.Path))
+                : track.Path;
             var image = await _host.CoverImages.GetAsync(new CoverRequest(
-                _host.Media.ResolvePlayablePath(track.Path), track.CoverKey,
-                track.ModifiedAtUtc, track.FileSize), RowCoverDecodeWidth);
+                playablePath, track.CoverKey,
+                track.ModifiedAtUtc, track.FileSize), decodeWidth);
+            if (_isDisposed)
+            {
+                return;
+            }
+
             // force 时即使新结果是 null 也要写回：标签里删掉封面、或外部封面文件被删除后，
             // 刷新必须让旧图消失，而不是继续显示已经不存在的封面。
             if (image is not null || force)
@@ -1368,36 +1538,39 @@ public sealed partial class MainViewModel
     public void StartWaveformLoad(string? path)
     {
         CancelWaveformLoad();
-        if (!IsWaveformMode || string.IsNullOrEmpty(path) || !_host.Media.Exists(path))
+        if (_isDisposed || !IsWaveformMode || string.IsNullOrEmpty(path))
         {
             return;
         }
 
         var cts = new CancellationTokenSource();
+        var version = Volatile.Read(ref _waveformVersion);
         _waveformCts = cts;
         IsWaveformLoading = true;
-        _ = LoadWaveformAsync(path, _waveformVersion, cts);
+        _ = LoadWaveformAsync(path, version, cts);
     }
 
     public void CancelWaveformLoad()
     {
-        _waveformVersion++;
-        _waveformCts?.Cancel();
-        _waveformCts?.Dispose();
-        _waveformCts = null;
+        Interlocked.Increment(ref _waveformVersion);
+        CancelCts(ref _waveformCts);
         CurrentWaveform = null;
         IsWaveformLoading = false;
     }
 
     private async Task LoadWaveformAsync(string path, int version, CancellationTokenSource cts)
     {
+        // Capture value-type CancellationToken instead of cts so queued Progress<T> callbacks
+        // can never throw ObjectDisposedException after LoadWaveformAsync disposes cts in finally.
+        var token = cts.Token;
+
         // Progress<T> 在 UI 线程构造，回调会自动回到 UI 线程；渐进快照只替换属性，
         // 控件自己负责追加几何。分析器每 250 列上报一次（约每秒数十次），这里按
         // ~80ms 合并一次 UI 更新：分析期间波形条仍然逐步变长，但避免频繁触发整层几何重建。
         var progressWatch = Stopwatch.StartNew();
         var progress = new Progress<WaveformPeaks>(peaks =>
         {
-            if (version != _waveformVersion || cts.IsCancellationRequested)
+            if (_isDisposed || version != Volatile.Read(ref _waveformVersion) || token.IsCancellationRequested)
             {
                 return;
             }
@@ -1419,12 +1592,23 @@ public sealed partial class MainViewModel
 
         try
         {
-            var watch = Stopwatch.StartNew();
-            var peaks = await _host.Waveforms.GetAsync(path, progress, cts.Token);
-            watch.Stop();
-            if (peaks is null || version != _waveformVersion || cts.IsCancellationRequested)
+            var exists = await Task.Run(() => _host.Media.Exists(path), token);
+            if (!exists || _isDisposed || version != Volatile.Read(ref _waveformVersion) || token.IsCancellationRequested)
             {
-                if (version == _waveformVersion)
+                if (!_isDisposed && version == Volatile.Read(ref _waveformVersion))
+                {
+                    IsWaveformLoading = false;
+                }
+
+                return;
+            }
+
+            var watch = Stopwatch.StartNew();
+            var peaks = await _host.Waveforms.GetAsync(path, progress, token);
+            watch.Stop();
+            if (_isDisposed || peaks is null || version != Volatile.Read(ref _waveformVersion) || token.IsCancellationRequested)
+            {
+                if (!_isDisposed && version == Volatile.Read(ref _waveformVersion))
                 {
                     IsWaveformLoading = false;
                 }
@@ -1445,19 +1629,24 @@ public sealed partial class MainViewModel
         catch (OperationCanceledException)
         {
             // 切歌 / 停止是预期路径，不记日志。
-            if (version == _waveformVersion)
+            if (!_isDisposed && version == Volatile.Read(ref _waveformVersion))
             {
                 IsWaveformLoading = false;
             }
         }
         catch (Exception ex)
         {
-            if (version == _waveformVersion)
+            if (!_isDisposed && version == Volatile.Read(ref _waveformVersion))
             {
                 IsWaveformLoading = false;
             }
 
             _host.Logger.Warn($"Waveform load failed for {path}: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _waveformCts, null, cts);
+            cts.Dispose();
         }
     }
 }

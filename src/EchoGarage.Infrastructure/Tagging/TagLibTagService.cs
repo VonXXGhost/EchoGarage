@@ -45,9 +45,9 @@ public sealed class TagLibTagService : ITagService
         return core with
         {
             AdditionalTags = ReadAdditionalTags(file, consumedFreeformKeys!),
-            YearText = ReadYearText(file),
+            YearText = ReadYearText(file, path),
             BitsPerSample = bitsPerSample,
-            Bpm = ReadBpm(file)
+            Bpm = ReadBpm(file, path)
         };
     }
 
@@ -62,7 +62,7 @@ public sealed class TagLibTagService : ITagService
         using var file = TagLib.File.Create(path, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
         var properties = file.Properties;
         var durationMs = properties is null ? 0 : (long)Math.Round(properties.Duration.TotalMilliseconds);
-        return (ReadBpm(file), durationMs);
+        return (ReadBpm(file, path), durationMs);
     }
 
     private static AudioTagData ReadCore(
@@ -185,6 +185,8 @@ public sealed class TagLibTagService : ITagService
 
     public void Write(string path, TagEditModel edit)
     {
+        ThrowIfReadOnly(path);
+
         // When the file is held open (e.g. it is the track currently being played), writing in
         // place would corrupt the decoder's view of the file. Write a full copy next to the
         // original and atomically replace it instead; the existing reader keeps its old handle
@@ -195,7 +197,29 @@ public sealed class TagLibTagService : ITagService
             return;
         }
 
-        WriteCore(path, edit);
+        try
+        {
+            WriteCore(path, edit);
+        }
+        catch (IOException ex) when (IsSharingViolation(ex))
+        {
+            _logger.Warn($"In-place tag write hit sharing violation for {path}; retrying via atomic replacement: {ex.Message}");
+            WriteViaReplacement(path, edit);
+        }
+    }
+
+    private static void ThrowIfReadOnly(string path)
+    {
+        if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0)
+        {
+            throw new UnauthorizedAccessException("文件为只读，无法写入标签，请先取消只读属性。");
+        }
+    }
+
+    private static bool IsSharingViolation(IOException ex)
+    {
+        var code = ex.HResult & 0xFFFF;
+        return code is 32 or 33;
     }
 
     private static bool IsExclusivelyLocked(string path)
@@ -205,7 +229,7 @@ public sealed class TagLibTagService : ITagService
             using var probe = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
             return false;
         }
-        catch (IOException)
+        catch (IOException ex) when (ex is not FileNotFoundException and not DirectoryNotFoundException)
         {
             return true;
         }
@@ -217,12 +241,14 @@ public sealed class TagLibTagService : ITagService
 
     private void WriteViaReplacement(string path, TagEditModel edit)
     {
+        ThrowIfReadOnly(path);
+
         var directory = System.IO.Path.GetDirectoryName(path)
             ?? throw new InvalidOperationException($"无法确定文件所在目录：{path}");
         var extension = System.IO.Path.GetExtension(path);
         var tempPath = System.IO.Path.Combine(
             directory,
-            $"{System.IO.Path.GetFileNameWithoutExtension(path)}.echogarage-{Guid.NewGuid():N}{extension}");
+            $"{System.IO.Path.GetFileNameWithoutExtension(path)}.echogarage-{Guid.NewGuid().ToString("N")[..8]}{extension}");
 
         try
         {
@@ -244,6 +270,12 @@ public sealed class TagLibTagService : ITagService
             {
                 if (File.Exists(tempPath))
                 {
+                    var attributes = File.GetAttributes(tempPath);
+                    if ((attributes & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(tempPath, attributes & ~FileAttributes.ReadOnly);
+                    }
+
                     File.Delete(tempPath);
                 }
             }
@@ -415,74 +447,50 @@ public sealed class TagLibTagService : ITagService
         writeStandard((uint)Math.Max(0, desiredValue));
     }
 
+    private static readonly TagLib.TagTypes[] YearTextTagOrder =
+    [
+        TagLib.TagTypes.Apple,
+        TagLib.TagTypes.Id3v2,
+        TagLib.TagTypes.Xiph,
+        TagLib.TagTypes.Asf,
+        TagLib.TagTypes.Ape
+    ];
+
+    private static readonly TagLib.TagTypes[] BpmTagOrder =
+    [
+        TagLib.TagTypes.Id3v2,
+        TagLib.TagTypes.Xiph,
+        TagLib.TagTypes.Apple,
+        TagLib.TagTypes.Asf,
+        TagLib.TagTypes.Ape
+    ];
+
     /// <summary>
     /// 读取文件中的原始年份/日期文本（保留月份/日期等细节），供属性面板“年份”字段显示。
-    /// 优先级与常见的年份写入位置一致：
-    /// Apple ©day → ID3v2 TDRC（其次 TYER）→ Xiph DATE（其次 YEAR）→ ASF WM/Year。
-    /// 都取不到时退回 <c>tag.Year</c> 的 4 位年份字符串。
+    /// 优先按文件扩展名的默认标签容器读取（例如 .flac 优先 Xiph、.ape 优先 APE），
+    /// 避免多标签共存时被次级标签里的旧值遮盖；未命中再按通用顺序回退，最后退回 <c>tag.Year</c>。
     /// </summary>
-    private string? ReadYearText(TagLib.File file)
+    private string? ReadYearText(TagLib.File file, string path)
     {
         try
         {
-            if (file.GetTag(TagLib.TagTypes.Apple) is TagLib.Mpeg4.AppleTag apple)
+            var preferred = TryGetDefaultTagType(path);
+            if (preferred is { } primary &&
+                TryReadYearTextFromTag(file, primary) is { Length: > 0 } primaryValue)
             {
-                var day = FirstNonEmpty(apple.GetText(
-                    TagLib.ByteVector.FromString("©day", TagLib.StringType.Latin1)));
-                if (day.Length > 0)
-                {
-                    return day;
-                }
+                return primaryValue;
             }
 
-            if (file.GetTag(TagLib.TagTypes.Id3v2) is TagLib.Id3v2.Tag id3v2)
+            foreach (var tagType in YearTextTagOrder)
             {
-                var recordingTime = FirstNonEmpty(id3v2.GetTextAsString(
-                    TagLib.ByteVector.FromString("TDRC", TagLib.StringType.Latin1)));
-                if (recordingTime.Length > 0)
+                if (tagType == preferred)
                 {
-                    return recordingTime;
+                    continue;
                 }
 
-                var year = FirstNonEmpty(id3v2.GetTextAsString(
-                    TagLib.ByteVector.FromString("TYER", TagLib.StringType.Latin1)));
-                if (year.Length > 0)
+                if (TryReadYearTextFromTag(file, tagType) is { Length: > 0 } value)
                 {
-                    return year;
-                }
-            }
-
-            if (file.GetTag(TagLib.TagTypes.Xiph) is TagLib.Ogg.XiphComment xiph)
-            {
-                var date = FirstNonEmpty(xiph.GetField("DATE"));
-                if (date.Length == 0)
-                {
-                    date = FirstNonEmpty(xiph.GetField("YEAR"));
-                }
-
-                if (date.Length > 0)
-                {
-                    return date;
-                }
-            }
-
-            if (file.GetTag(TagLib.TagTypes.Asf) is TagLib.Asf.Tag asf)
-            {
-                var year = FirstNonEmpty(asf.GetDescriptorString("WM/Year"));
-                if (year.Length > 0)
-                {
-                    return year;
-                }
-            }
-
-            if (file.GetTag(TagLib.TagTypes.Ape) is TagLib.Ape.Tag ape)
-            {
-                var year = FirstNonEmpty(
-                    ape.GetItem("Year")?.ToString(),
-                    ape.GetItem("Date")?.ToString());
-                if (year.Length > 0)
-                {
-                    return year;
+                    return value;
                 }
             }
         }
@@ -496,74 +504,87 @@ public sealed class TagLibTagService : ITagService
             : null;
     }
 
+    private static string? TryReadYearTextFromTag(TagLib.File file, TagLib.TagTypes tagType)
+    {
+        switch (tagType)
+        {
+            case TagLib.TagTypes.Apple when file.GetTag(TagLib.TagTypes.Apple) is TagLib.Mpeg4.AppleTag apple:
+            {
+                var day = FirstNonEmpty(apple.GetText(
+                    TagLib.ByteVector.FromString("©day", TagLib.StringType.Latin1)));
+                return day.Length > 0 ? day : null;
+            }
+
+            case TagLib.TagTypes.Id3v2 when file.GetTag(TagLib.TagTypes.Id3v2) is TagLib.Id3v2.Tag id3v2:
+            {
+                var recordingTime = FirstNonEmpty(id3v2.GetTextAsString(
+                    TagLib.ByteVector.FromString("TDRC", TagLib.StringType.Latin1)));
+                if (recordingTime.Length > 0)
+                {
+                    return recordingTime;
+                }
+
+                var year = FirstNonEmpty(id3v2.GetTextAsString(
+                    TagLib.ByteVector.FromString("TYER", TagLib.StringType.Latin1)));
+                return year.Length > 0 ? year : null;
+            }
+
+            case TagLib.TagTypes.Xiph when file.GetTag(TagLib.TagTypes.Xiph) is TagLib.Ogg.XiphComment xiph:
+            {
+                var date = FirstNonEmpty(xiph.GetField("DATE"));
+                if (date.Length == 0)
+                {
+                    date = FirstNonEmpty(xiph.GetField("YEAR"));
+                }
+
+                return date.Length > 0 ? date : null;
+            }
+
+            case TagLib.TagTypes.Asf when file.GetTag(TagLib.TagTypes.Asf) is TagLib.Asf.Tag asf:
+            {
+                var year = FirstNonEmpty(asf.GetDescriptorString("WM/Year"));
+                return year.Length > 0 ? year : null;
+            }
+
+            case TagLib.TagTypes.Ape when file.GetTag(TagLib.TagTypes.Ape) is TagLib.Ape.Tag ape:
+            {
+                var year = FirstNonEmpty(
+                    ape.GetItem("Year")?.ToString(),
+                    ape.GetItem("Date")?.ToString());
+                return year.Length > 0 ? year : null;
+            }
+
+            default:
+                return null;
+        }
+    }
+
     /// <summary>
     /// 跨格式读取标准 BPM 标签并尽量保留小数（ADR-034 / KB-021 §6）：
-    /// 直接从各容器原生帧读取文本解析 double（绕过 TagLib <c>uint</c> 截断），
-    /// Apple M4A/MP4 的二进制整型 <c>tmpo</c> atom 则走 <c>AppleTag.BeatsPerMinute</c>。
+    /// 优先按文件扩展名的默认标签容器读取，再回退到其它容器帧；直接读取原生文本解析 double
+    /// （绕过 TagLib <c>uint</c> 截断），Apple M4A/MP4 的二进制整型 <c>tmpo</c> 走 <c>AppleTag.BeatsPerMinute</c>。
     /// </summary>
-    private double? ReadBpm(TagLib.File file)
+    private double? ReadBpm(TagLib.File file, string path)
     {
         try
         {
-            if (file.GetTag(TagLib.TagTypes.Id3v2) is TagLib.Id3v2.Tag id3v2)
+            var preferred = TryGetDefaultTagType(path);
+            if (preferred is { } primary &&
+                TryReadBpmFromTag(file, primary) is { } primaryBpm)
             {
-                var text = FirstNonEmpty(id3v2.GetTextAsString(
-                    TagLib.ByteVector.FromString("TBPM", TagLib.StringType.Latin1)));
-                if (BpmFormatter.TryParse(text, out var parsed))
-                {
-                    return parsed;
-                }
+                return primaryBpm;
             }
 
-            if (file.GetTag(TagLib.TagTypes.Xiph) is TagLib.Ogg.XiphComment xiph)
+            foreach (var tagType in BpmTagOrder)
             {
-                var text = FirstNonEmpty(xiph.GetField("BPM"));
-                if (text.Length == 0)
+                if (tagType == preferred)
                 {
-                    text = FirstNonEmpty(xiph.GetField("TBPM"));
+                    continue;
                 }
 
-                if (text.Length == 0)
+                if (TryReadBpmFromTag(file, tagType) is { } bpm)
                 {
-                    text = FirstNonEmpty(xiph.GetField("TEMPO"));
-                }
-
-                if (BpmFormatter.TryParse(text, out var parsed))
-                {
-                    return parsed;
-                }
-            }
-
-            if (file.GetTag(TagLib.TagTypes.Apple) is TagLib.Mpeg4.AppleTag apple &&
-                apple.BeatsPerMinute is > 0 and var appleBpm &&
-                BpmFormatter.IsValid(appleBpm))
-            {
-                return appleBpm;
-            }
-
-            if (file.GetTag(TagLib.TagTypes.Asf) is TagLib.Asf.Tag asf)
-            {
-                var text = FirstNonEmpty(asf.GetDescriptorString("WM/BeatsPerMinute"));
-                if (BpmFormatter.TryParse(text, out var parsed))
-                {
-                    return parsed;
-                }
-
-                if (asf.BeatsPerMinute is > 0 and var asfBpm && BpmFormatter.IsValid(asfBpm))
-                {
-                    return asfBpm;
-                }
-            }
-
-            if (file.GetTag(TagLib.TagTypes.Ape) is TagLib.Ape.Tag ape)
-            {
-                var text = FirstNonEmpty(
-                    ape.GetItem("BPM")?.ToString(),
-                    ape.GetItem("TBPM")?.ToString(),
-                    ape.GetItem("TEMPO")?.ToString());
-                if (BpmFormatter.TryParse(text, out var parsed))
-                {
-                    return parsed;
+                    return bpm;
                 }
             }
 
@@ -580,16 +601,106 @@ public sealed class TagLibTagService : ITagService
         return null;
     }
 
+    private static double? TryReadBpmFromTag(TagLib.File file, TagLib.TagTypes tagType)
+    {
+        switch (tagType)
+        {
+            case TagLib.TagTypes.Id3v2 when file.GetTag(TagLib.TagTypes.Id3v2) is TagLib.Id3v2.Tag id3v2:
+            {
+                var text = FirstNonEmpty(id3v2.GetTextAsString(
+                    TagLib.ByteVector.FromString("TBPM", TagLib.StringType.Latin1)));
+                return BpmFormatter.TryParse(text, out var parsed) ? parsed : null;
+            }
+
+            case TagLib.TagTypes.Xiph when file.GetTag(TagLib.TagTypes.Xiph) is TagLib.Ogg.XiphComment xiph:
+            {
+                var text = FirstNonEmpty(xiph.GetField("BPM"));
+                if (text.Length == 0)
+                {
+                    text = FirstNonEmpty(xiph.GetField("TBPM"));
+                }
+
+                if (text.Length == 0)
+                {
+                    text = FirstNonEmpty(xiph.GetField("TEMPO"));
+                }
+
+                return BpmFormatter.TryParse(text, out var parsed) ? parsed : null;
+            }
+
+            case TagLib.TagTypes.Apple when file.GetTag(TagLib.TagTypes.Apple) is TagLib.Mpeg4.AppleTag apple &&
+                apple.BeatsPerMinute is > 0 and var appleBpm &&
+                BpmFormatter.IsValid(appleBpm):
+                return appleBpm;
+
+            case TagLib.TagTypes.Asf when file.GetTag(TagLib.TagTypes.Asf) is TagLib.Asf.Tag asf:
+            {
+                var text = FirstNonEmpty(asf.GetDescriptorString("WM/BeatsPerMinute"));
+                if (BpmFormatter.TryParse(text, out var parsed))
+                {
+                    return parsed;
+                }
+
+                if (asf.BeatsPerMinute is > 0 and var asfBpm && BpmFormatter.IsValid(asfBpm))
+                {
+                    return asfBpm;
+                }
+
+                return null;
+            }
+
+            case TagLib.TagTypes.Ape when file.GetTag(TagLib.TagTypes.Ape) is TagLib.Ape.Tag ape:
+            {
+                var text = FirstNonEmpty(
+                    ape.GetItem("BPM")?.ToString(),
+                    ape.GetItem("TBPM")?.ToString(),
+                    ape.GetItem("TEMPO")?.ToString());
+                return BpmFormatter.TryParse(text, out var parsed) ? parsed : null;
+            }
+
+            default:
+                return null;
+        }
+    }
+
     /// <summary>
     /// 按音频格式写回标准 BPM 标签：FLAC/Xiph 与 ID3v2 支持 1 位小数（整拍写整数），
     /// Apple M4A/MP4 的 <c>tmpo</c> atom 按规范以 16-bit 无符号整数写入；值为 null 或非法时清除标签。
+    /// 同时清理 Xiph/APE 中的旧别名（TBPM / TEMPO）并同步文件中已存在的次级标签容器，
+    /// 避免更新或清除 BPM 后旧值从别名或次级标签复活。
     /// </summary>
     private static void WriteBpm(TagLib.File file, string path, double? bpm, bool roundId3ToInteger)
     {
         var hasValue = bpm is { } value && BpmFormatter.IsValid(value);
         var validValue = hasValue ? bpm!.Value : 0.0;
-        var rawTag = file.GetTag(DefaultTagTypeFor(path), true);
+        var primaryType = DefaultTagTypeFor(path);
+        var primaryTag = file.GetTag(primaryType, true);
 
+        if (primaryTag is not null)
+        {
+            WriteBpmToTag(primaryTag, hasValue, validValue, roundId3ToInteger);
+        }
+        else if (file.Tag is not null)
+        {
+            file.Tag.BeatsPerMinute = hasValue ? BpmFormatter.ToIntegerTag(validValue) : 0u;
+        }
+
+        foreach (var tagType in BpmTagOrder)
+        {
+            if (tagType == primaryType)
+            {
+                continue;
+            }
+
+            if (file.GetTag(tagType, false) is { } secondaryTag && !ReferenceEquals(secondaryTag, primaryTag))
+            {
+                WriteBpmToTag(secondaryTag, hasValue, validValue, roundId3ToInteger);
+            }
+        }
+    }
+
+    private static void WriteBpmToTag(TagLib.Tag rawTag, bool hasValue, double validValue, bool roundId3ToInteger)
+    {
         switch (rawTag)
         {
             case TagLib.Mpeg4.AppleTag apple:
@@ -610,6 +721,8 @@ public sealed class TagLibTagService : ITagService
                 break;
 
             case TagLib.Ogg.XiphComment xiph:
+                xiph.RemoveField("TBPM");
+                xiph.RemoveField("TEMPO");
                 if (hasValue)
                 {
                     xiph.SetField("BPM", [BpmFormatter.FormatTagText(validValue, roundToInteger: false)]);
@@ -634,6 +747,8 @@ public sealed class TagLibTagService : ITagService
                 break;
 
             case TagLib.Ape.Tag ape:
+                ape.RemoveItem("TBPM");
+                ape.RemoveItem("TEMPO");
                 if (hasValue)
                 {
                     ape.SetValue("BPM", BpmFormatter.FormatTagText(validValue, roundToInteger: false));
@@ -641,14 +756,6 @@ public sealed class TagLibTagService : ITagService
                 else
                 {
                     ape.RemoveItem("BPM");
-                }
-
-                break;
-
-            default:
-                if (file.Tag is not null)
-                {
-                    file.Tag.BeatsPerMinute = hasValue ? BpmFormatter.ToIntegerTag(validValue) : 0u;
                 }
 
                 break;
@@ -699,7 +806,8 @@ public sealed class TagLibTagService : ITagService
     }
 
     /// <summary>
-    /// 按文件扩展名的默认标签类型写回原始年份/日期文本（保留 "2023-05-12" 等细节）。
+    /// 按文件扩展名的默认标签类型写回原始年份/日期文本（保留 "2023-05-12" 等细节），
+    /// 并同步更新/清除文件中已存在的次级标签容器，避免多标签共存时读取到旧值。
     /// 文本为空表示调用方确认年份被清空：删除对应的原始字段，而不是只写 4 位年份。
     /// 调用方应先用 <see cref="ResolveYearText"/> 做过回退，避免 Year 有值却清空年份字段。
     /// </summary>
@@ -707,7 +815,30 @@ public sealed class TagLibTagService : ITagService
     {
         var text = yearText?.Trim();
         var hasText = !string.IsNullOrEmpty(text);
-        var rawTag = file.GetTag(DefaultTagTypeFor(path), true);
+        var primaryType = DefaultTagTypeFor(path);
+        var primaryTag = file.GetTag(primaryType, true);
+
+        if (primaryTag is not null)
+        {
+            WriteRawYearTextToTag(primaryTag, hasText, text);
+        }
+
+        foreach (var tagType in YearTextTagOrder)
+        {
+            if (tagType == primaryType)
+            {
+                continue;
+            }
+
+            if (file.GetTag(tagType, false) is { } secondaryTag && !ReferenceEquals(secondaryTag, primaryTag))
+            {
+                WriteRawYearTextToTag(secondaryTag, hasText, text);
+            }
+        }
+    }
+
+    private static void WriteRawYearTextToTag(TagLib.Tag rawTag, bool hasText, string? text)
+    {
         var dayAtom = TagLib.ByteVector.FromString("©day", TagLib.StringType.Latin1);
         var tdrcFrame = TagLib.ByteVector.FromString("TDRC", TagLib.StringType.Latin1);
         var tyerFrame = TagLib.ByteVector.FromString("TYER", TagLib.StringType.Latin1);
@@ -1194,10 +1325,6 @@ public sealed class TagLibTagService : ITagService
         name = name.Trim();
         key = key.Trim();
         value = value.Trim();
-        if (value.Length > 400)
-        {
-            value = string.Concat(value.AsSpan(0, 400), "…");
-        }
 
         if (!seen.Add($"{kind}\u0000{key}"))
         {
@@ -1342,18 +1469,22 @@ public sealed class TagLibTagService : ITagService
         "Cover Art (Front)", "Cover Art (Back)", "Cover Art (Other)"
     };
 
-    private static TagLib.TagTypes DefaultTagTypeFor(string path) =>
+    private static TagLib.TagTypes? TryGetDefaultTagType(string path) =>
         System.IO.Path.GetExtension(path).ToLowerInvariant() switch
         {
-            ".mp3" => TagLib.TagTypes.Id3v2,
+            ".mp3" or ".aac" => TagLib.TagTypes.Id3v2,
             ".flac" or ".ogg" or ".opus" => TagLib.TagTypes.Xiph,
             ".m4a" or ".mp4" or ".m4b" => TagLib.TagTypes.Apple,
             ".wav" => TagLib.TagTypes.Id3v2,
             ".aiff" or ".aif" => TagLib.TagTypes.Id3v2,
             ".wma" => TagLib.TagTypes.Asf,
             ".ape" => TagLib.TagTypes.Ape,
-            _ => throw new NotSupportedException($"暂不支持为该格式写入标签：{System.IO.Path.GetExtension(path)}")
+            _ => null
         };
+
+    internal static TagLib.TagTypes DefaultTagTypeFor(string path) =>
+        TryGetDefaultTagType(path)
+        ?? throw new NotSupportedException($"暂不支持为该格式写入标签：{System.IO.Path.GetExtension(path)}");
 
     private static TagLib.IPicture? SelectCover(TagLib.IPicture[]? pictures)
     {

@@ -18,6 +18,7 @@ public sealed class FileCoverCache : ICoverCache
 
     private const int StripeCount = 32;
     private const int StripeMask = StripeCount - 1;
+    private const int MaxAlbumNegativeEntries = 256;
     private static readonly TimeSpan LruTouchInterval = TimeSpan.FromHours(1);
 
     private readonly IAppLogger _logger;
@@ -41,7 +42,7 @@ public sealed class FileCoverCache : ICoverCache
         Directory.CreateDirectory(_coversDirectory);
     }
 
-    public string CoversDirectory => _coversDirectory;
+    public string CoversDirectory => Volatile.Read(ref _coversDirectory);
 
     /// <summary>封面缓存目录的容量上限（MB）；0 表示不限制。与波形缓存同一套 LRU 规则。</summary>
     public int LimitMb { get; set; } = 2048;
@@ -53,14 +54,27 @@ public sealed class FileCoverCache : ICoverCache
             return null;
         }
 
+        return ResolveInDirectory(Volatile.Read(ref _coversDirectory), coverKey);
+    }
+
+    private static string? ResolveInDirectory(string coversDirectory, string coverKey)
+    {
         foreach (var extension in SupportedCoverExtensions)
         {
-            var candidate = System.IO.Path.Combine(_coversDirectory, coverKey + extension);
+            var candidate = System.IO.Path.Combine(coversDirectory, coverKey + extension);
             // A zero-length file is a leftover from an interrupted write; treat it as missing
             // so the artwork is extracted again instead of being decoded (and failing forever).
-            if (File.Exists(candidate) && new FileInfo(candidate).Length > 0)
+            try
             {
-                return candidate;
+                var info = new FileInfo(candidate);
+                if (info.Exists && info.Length > 0)
+                {
+                    return candidate;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Ignore files disappearing concurrently during invalidation or relocation.
             }
         }
 
@@ -75,12 +89,16 @@ public sealed class FileCoverCache : ICoverCache
         }
 
         var stamp = $"{request.ModifiedAtUtc.Ticks}:{request.FileSize}";
-        var stampPath = System.IO.Path.Combine(_coversDirectory, request.CoverKey + ".stamp");
-        var marker = System.IO.Path.Combine(_coversDirectory, request.CoverKey + ".none");
+        var dirStamp = GetDirectoryStamp(request.TrackPath);
+        var negativeEntry = $"{stamp}|dir:{dirStamp}";
         var isAlbumKey = request.CoverKey.StartsWith("album_", StringComparison.Ordinal);
 
-        var existing = Resolve(request.CoverKey);
-        var cachedStamp = await ReadTextIfExistsAsync(stampPath, cancellationToken).ConfigureAwait(false);
+        var fastDirectory = Volatile.Read(ref _coversDirectory);
+        var fastStampPath = System.IO.Path.Combine(fastDirectory, request.CoverKey + ".stamp");
+        var fastMarker = System.IO.Path.Combine(fastDirectory, request.CoverKey + ".none");
+
+        var existing = ResolveInDirectory(fastDirectory, request.CoverKey);
+        var cachedStamp = await ReadTextIfExistsAsync(fastStampPath, cancellationToken).ConfigureAwait(false);
         if (existing is not null)
         {
             // Album covers are shared by every track of the album, so an individual track's
@@ -92,17 +110,24 @@ public sealed class FileCoverCache : ICoverCache
             }
         }
 
-        if (existing is null &&
-            await ReadTextIfExistsAsync(marker, cancellationToken).ConfigureAwait(false) == stamp)
+        if (existing is null)
         {
-            return null;
+            var fastMarkerContent = await ReadTextIfExistsAsync(fastMarker, cancellationToken).ConfigureAwait(false);
+            if (NegativeMarkerMatches(fastMarkerContent, negativeEntry, isAlbumKey))
+            {
+                return null;
+            }
         }
 
         var gate = GetKeyGate(request.CoverKey);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            existing = Resolve(request.CoverKey);
+            var coversDirectory = Volatile.Read(ref _coversDirectory);
+            var stampPath = System.IO.Path.Combine(coversDirectory, request.CoverKey + ".stamp");
+            var marker = System.IO.Path.Combine(coversDirectory, request.CoverKey + ".none");
+
+            existing = ResolveInDirectory(coversDirectory, request.CoverKey);
             cachedStamp = await ReadTextIfExistsAsync(stampPath, cancellationToken).ConfigureAwait(false);
             if (existing is not null && (isAlbumKey || cachedStamp == stamp))
             {
@@ -113,11 +138,11 @@ public sealed class FileCoverCache : ICoverCache
             if (!isAlbumKey && existing is not null && cachedStamp != stamp)
             {
                 // A per-file cover is stale: the source file changed since it was extracted.
-                DeleteCachedEntry(request.CoverKey);
+                DeleteCachedEntry(coversDirectory, request.CoverKey);
             }
 
-            if (File.Exists(marker) &&
-                await File.ReadAllTextAsync(marker, cancellationToken).ConfigureAwait(false) == stamp)
+            var markerContent = await ReadTextIfExistsAsync(marker, cancellationToken).ConfigureAwait(false);
+            if (NegativeMarkerMatches(markerContent, negativeEntry, isAlbumKey))
             {
                 return null;
             }
@@ -133,19 +158,20 @@ public sealed class FileCoverCache : ICoverCache
                 }
             }
 
-            var path = bytes is null ? null : await WriteAsync(request.CoverKey, bytes, mime, cancellationToken);
+            var path = bytes is null
+                ? null
+                : await WriteAsync(coversDirectory, request.CoverKey, bytes, mime, cancellationToken).ConfigureAwait(false);
             if (path is null)
             {
-                await File.WriteAllTextAsync(marker, stamp, cancellationToken);
+                var updatedMarker = isAlbumKey
+                    ? BuildUpdatedAlbumNegativeMarker(markerContent, negativeEntry)
+                    : negativeEntry;
+                await WriteTextAtomicallyAsync(marker, updatedMarker, cancellationToken).ConfigureAwait(false);
                 return null;
             }
 
-            if (File.Exists(marker))
-            {
-                File.Delete(marker);
-            }
-
-            await File.WriteAllTextAsync(stampPath, stamp, cancellationToken);
+            TryDelete(marker);
+            await WriteTextAtomicallyAsync(stampPath, stamp, cancellationToken).ConfigureAwait(false);
             return path;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -221,18 +247,27 @@ public sealed class FileCoverCache : ICoverCache
             return;
         }
 
-        DeleteCachedEntry(coverKey);
+        var gate = GetKeyGate(coverKey);
+        gate.Wait();
+        try
+        {
+            DeleteCachedEntry(Volatile.Read(ref _coversDirectory), coverKey);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
-    private void DeleteCachedEntry(string coverKey)
+    private void DeleteCachedEntry(string coversDirectory, string coverKey)
     {
         foreach (var extension in SupportedCoverExtensions)
         {
-            TryDelete(System.IO.Path.Combine(_coversDirectory, coverKey + extension));
+            TryDelete(System.IO.Path.Combine(coversDirectory, coverKey + extension));
         }
 
-        TryDelete(System.IO.Path.Combine(_coversDirectory, coverKey + ".none"));
-        TryDelete(System.IO.Path.Combine(_coversDirectory, coverKey + ".stamp"));
+        TryDelete(System.IO.Path.Combine(coversDirectory, coverKey + ".none"));
+        TryDelete(System.IO.Path.Combine(coversDirectory, coverKey + ".stamp"));
     }
 
     private void TryDelete(string path)
@@ -261,10 +296,104 @@ public sealed class FileCoverCache : ICoverCache
         {
             return await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }
+    }
+
+    private async Task WriteTextAtomicallyAsync(string targetPath, string content, CancellationToken cancellationToken)
+    {
+        var directory = System.IO.Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var tempPath = targetPath + ".tmp" + Guid.NewGuid().ToString("N");
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, content, cancellationToken).ConfigureAwait(false);
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                TryDelete(tempPath);
+            }
+        }
+    }
+
+    private static long GetDirectoryStamp(string trackPath)
+    {
+        try
+        {
+            var container = MediaPath.GetContainerPath(trackPath);
+            var directory = System.IO.Path.GetDirectoryName(container);
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return 0;
+            }
+
+            return Directory.GetLastWriteTimeUtc(directory).Ticks;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static bool NegativeMarkerMatches(string? markerContent, string negativeEntry, bool isAlbumKey)
+    {
+        if (string.IsNullOrWhiteSpace(markerContent))
+        {
+            return false;
+        }
+
+        if (!isAlbumKey)
+        {
+            return string.Equals(markerContent.Trim(), negativeEntry, StringComparison.Ordinal);
+        }
+
+        foreach (var rawLine in markerContent.Split('\n'))
+        {
+            if (string.Equals(rawLine.Trim(), negativeEntry, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string BuildUpdatedAlbumNegativeMarker(string? existingContent, string negativeEntry)
+    {
+        var lines = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(existingContent))
+        {
+            foreach (var rawLine in existingContent.Split('\n'))
+            {
+                var line = rawLine.Trim();
+                if (line.Length > 0 && seen.Add(line))
+                {
+                    lines.Add(line);
+                }
+            }
+        }
+
+        if (seen.Add(negativeEntry))
+        {
+            lines.Add(negativeEntry);
+        }
+
+        if (lines.Count > MaxAlbumNegativeEntries)
+        {
+            lines.RemoveRange(0, lines.Count - MaxAlbumNegativeEntries);
+        }
+
+        return string.Join('\n', lines);
     }
 
     /// <summary>
@@ -290,7 +419,7 @@ public sealed class FileCoverCache : ICoverCache
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            _logger.Warn($"封面缓存裁剪失败 directory={_coversDirectory} error={exception.Message}");
+            _logger.Warn($"封面缓存裁剪失败 directory={Volatile.Read(ref _coversDirectory)} error={exception.Message}");
             return 0;
         }
         finally
@@ -301,7 +430,8 @@ public sealed class FileCoverCache : ICoverCache
 
     private int TrimToLimit(CancellationToken cancellationToken)
     {
-        if (LimitMb <= 0 || !Directory.Exists(_coversDirectory))
+        var coversDirectory = Volatile.Read(ref _coversDirectory);
+        if (LimitMb <= 0 || !Directory.Exists(coversDirectory))
         {
             return 0;
         }
@@ -309,7 +439,7 @@ public sealed class FileCoverCache : ICoverCache
         var limitBytes = (long)LimitMb * 1024 * 1024;
         var files = new List<FileInfo>();
         long total = 0;
-        foreach (var path in Directory.EnumerateFiles(_coversDirectory))
+        foreach (var path in Directory.EnumerateFiles(coversDirectory))
         {
             var extension = System.IO.Path.GetExtension(path);
             if (!SupportedCoverExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
@@ -353,8 +483,8 @@ public sealed class FileCoverCache : ICoverCache
                 removed++;
 
                 // 伴生标记必须一起删：否则 .stamp 会指向一个不存在的封面，.none 会挡住重新提取。
-                TryDelete(System.IO.Path.Combine(_coversDirectory, key + ".stamp"));
-                TryDelete(System.IO.Path.Combine(_coversDirectory, key + ".none"));
+                TryDelete(System.IO.Path.Combine(coversDirectory, key + ".stamp"));
+                TryDelete(System.IO.Path.Combine(coversDirectory, key + ".none"));
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -370,14 +500,15 @@ public sealed class FileCoverCache : ICoverCache
         await AcquireMaintenanceLocksAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var coversDirectory = Volatile.Read(ref _coversDirectory);
             await Task.Run(() =>
             {
-                if (!Directory.Exists(_coversDirectory))
+                if (!Directory.Exists(coversDirectory))
                 {
                     return;
                 }
 
-                foreach (var file in Directory.EnumerateFiles(_coversDirectory))
+                foreach (var file in Directory.EnumerateFiles(coversDirectory))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     try
@@ -403,29 +534,34 @@ public sealed class FileCoverCache : ICoverCache
         try
         {
             Directory.CreateDirectory(newRoot);
-            var oldRoot = _coversDirectory;
-            _coversDirectory = newRoot;
+            var oldRoot = Volatile.Read(ref _coversDirectory);
 
-            if (string.Equals(oldRoot, newRoot, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(oldRoot))
+            if (string.Equals(System.IO.Path.GetFullPath(oldRoot), System.IO.Path.GetFullPath(newRoot), StringComparison.OrdinalIgnoreCase))
             {
+                Volatile.Write(ref _coversDirectory, newRoot);
                 return;
             }
 
-            await Task.Run(() =>
+            if (Directory.Exists(oldRoot))
             {
-                foreach (var file in Directory.EnumerateFiles(oldRoot))
+                await Task.Run(() =>
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    try
+                    foreach (var file in Directory.EnumerateFiles(oldRoot))
                     {
-                        File.Move(file, System.IO.Path.Combine(newRoot, System.IO.Path.GetFileName(file)), false);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            File.Move(file, System.IO.Path.Combine(newRoot, System.IO.Path.GetFileName(file)), overwrite: true);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.Warn($"Could not move cached cover {file}: {ex.Message}");
+                        }
                     }
-                    catch (Exception ex)
-                    {
-                        _logger.Warn($"Could not move cached cover {file}: {ex.Message}");
-                    }
-                }
-            }, cancellationToken).ConfigureAwait(false);
+                }, cancellationToken).ConfigureAwait(false);
+            }
+
+            Volatile.Write(ref _coversDirectory, newRoot);
         }
         finally
         {
@@ -488,7 +624,12 @@ public sealed class FileCoverCache : ICoverCache
         }
     }
 
-    private async Task<string?> WriteAsync(string coverKey, byte[] bytes, string? mime, CancellationToken cancellationToken)
+    private async Task<string?> WriteAsync(
+        string coversDirectory,
+        string coverKey,
+        byte[] bytes,
+        string? mime,
+        CancellationToken cancellationToken)
     {
         var extension = ExtensionFor(mime, bytes);
         if (extension is null)
@@ -496,8 +637,8 @@ public sealed class FileCoverCache : ICoverCache
             return null;
         }
 
-        var path = System.IO.Path.Combine(_coversDirectory, coverKey + extension);
-        Directory.CreateDirectory(_coversDirectory);
+        var path = System.IO.Path.Combine(coversDirectory, coverKey + extension);
+        Directory.CreateDirectory(coversDirectory);
 
         // Write to a temporary file and move it into place atomically: a concurrent reader
         // must never observe a half-written image file (decoding one would fail permanently
@@ -513,6 +654,16 @@ public sealed class FileCoverCache : ICoverCache
             if (File.Exists(tempPath))
             {
                 TryDelete(tempPath);
+            }
+        }
+
+        // Remove any stale sibling cover files with other extensions (e.g. old .jpg when new cover is .png)
+        // so Resolve() cannot keep picking the stale extension.
+        foreach (var otherExtension in SupportedCoverExtensions)
+        {
+            if (!string.Equals(otherExtension, extension, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDelete(System.IO.Path.Combine(coversDirectory, coverKey + otherExtension));
             }
         }
 

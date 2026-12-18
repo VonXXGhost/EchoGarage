@@ -52,11 +52,11 @@ internal static class MediaKeyHookService
 
     private static readonly object Gate = new();
     private static readonly LowLevelKeyboardProc HookProc = HookCallback;
+    private static readonly HashSet<int> SuppressedKeyUps = [];
 
     private static IntPtr _hookHandle;
     private static int _installThreadId;
     private static int _refCount;
-    private static bool _suppressNextKeyUp;
     private static Action<string>? _captureHandler;
     private static EventHandler<MediaKeyHookEventArgs>? _mediaKeyDown;
 
@@ -70,6 +70,17 @@ internal static class MediaKeyHookService
     /// <summary>True while the low-level hook is installed.</summary>
     public static bool IsInstalled => _hookHandle != IntPtr.Zero;
 
+    internal static int RefCount
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _refCount;
+            }
+        }
+    }
+
     /// <summary>
     /// Routes media keys to <paramref name="handler"/> (suppressing them for every other
     /// application) and installs the hook if needed. Pair with <see cref="EndCapture"/>.
@@ -77,21 +88,30 @@ internal static class MediaKeyHookService
     public static void BeginCapture(Action<string> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        AddRef();
-        Volatile.Write(ref _captureHandler, handler);
+        lock (Gate)
+        {
+            var wasCapturing = _captureHandler is not null;
+            Volatile.Write(ref _captureHandler, handler);
+            if (!wasCapturing)
+            {
+                AddRefLocked();
+            }
+        }
     }
 
     /// <summary>Stops routing media keys to <paramref name="handler"/> and releases its hook reference.</summary>
     public static void EndCapture(Action<string> handler)
     {
-        var current = Volatile.Read(ref _captureHandler);
-        if (current is null || !current.Equals(handler))
+        lock (Gate)
         {
-            return;
-        }
+            if (_captureHandler is null || !_captureHandler.Equals(handler))
+            {
+                return;
+            }
 
-        Volatile.Write(ref _captureHandler, null);
-        Release();
+            Volatile.Write(ref _captureHandler, null);
+            ReleaseLocked();
+        }
     }
 
     /// <summary>Keeps the hook installed; call once per logical owner and pair with <see cref="Release"/>.</summary>
@@ -99,11 +119,7 @@ internal static class MediaKeyHookService
     {
         lock (Gate)
         {
-            _refCount++;
-            if (_refCount == 1)
-            {
-                Install();
-            }
+            AddRefLocked();
         }
     }
 
@@ -112,16 +128,30 @@ internal static class MediaKeyHookService
     {
         lock (Gate)
         {
-            if (_refCount == 0)
-            {
-                return;
-            }
+            ReleaseLocked();
+        }
+    }
 
-            _refCount--;
-            if (_refCount == 0)
-            {
-                Uninstall();
-            }
+    private static void AddRefLocked()
+    {
+        _refCount++;
+        if (_refCount == 1)
+        {
+            Install();
+        }
+    }
+
+    private static void ReleaseLocked()
+    {
+        if (_refCount == 0)
+        {
+            return;
+        }
+
+        _refCount--;
+        if (_refCount == 0)
+        {
+            Uninstall();
         }
     }
 
@@ -161,7 +191,7 @@ internal static class MediaKeyHookService
         }
 
         _hookHandle = IntPtr.Zero;
-        _suppressNextKeyUp = false;
+        SuppressedKeyUps.Clear();
     }
 
     private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -179,7 +209,7 @@ internal static class MediaKeyHookService
                     var capture = Volatile.Read(ref _captureHandler);
                     if (capture is not null)
                     {
-                        _suppressNextKeyUp = true;
+                        SuppressedKeyUps.Add(virtualKey);
                         capture(keyName);
                         return new IntPtr(1);
                     }
@@ -188,15 +218,14 @@ internal static class MediaKeyHookService
                     _mediaKeyDown?.Invoke(null, args);
                     if (args.Handled)
                     {
-                        _suppressNextKeyUp = true;
+                        SuppressedKeyUps.Add(virtualKey);
                         return new IntPtr(1);
                     }
                 }
                 else if ((message is WmKeyUp or WmSysKeyUp) &&
-                         _suppressNextKeyUp &&
-                         HotkeyGesture.IsMediaVirtualKey(virtualKey))
+                         HotkeyGesture.IsMediaVirtualKey(virtualKey) &&
+                         SuppressedKeyUps.Remove(virtualKey))
                 {
-                    _suppressNextKeyUp = false;
                     return new IntPtr(1);
                 }
             }

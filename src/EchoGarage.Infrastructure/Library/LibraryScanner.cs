@@ -61,9 +61,6 @@ public sealed class LibraryScanner : ILibraryScanner
             return new ScanResult(folder.Path, 0, 0, 0, 0, 0, stopwatch.Elapsed);
         }
 
-        var existing = (await _repository.GetTrackStatesAsync(folder.Id, cancellationToken))
-            .ToDictionary(s => s.Path, StringComparer.OrdinalIgnoreCase);
-
         var files = EnumerateMediaFiles(folder.Path);
         if (files is null)
         {
@@ -71,7 +68,11 @@ public sealed class LibraryScanner : ILibraryScanner
             return new ScanResult(folder.Path, 0, 0, 0, 0, 0, stopwatch.Elapsed);
         }
 
-        var items = ExpandScanItems(files);
+        var diskFileLookup = BuildDiskFileLookup(files);
+        var existingStates = await _repository.GetTrackStatesAsync(folder.Id, cancellationToken);
+        var existing = BuildExistingStateMap(existingStates, diskFileLookup, out var duplicateStalePaths);
+
+        var items = ExpandScanItems(files, existing);
         progress?.Report(new ScanProgress(folder.Path, 0, items.Count, null, "比对文件"));
 
         var expected = new HashSet<string>(items.Select(item => item.StoragePath), StringComparer.OrdinalIgnoreCase);
@@ -82,6 +83,12 @@ public sealed class LibraryScanner : ILibraryScanner
         foreach (var item in items)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (item.UnprobedCueTrack is not null)
+            {
+                unchangedCueCandidates.Add(item);
+                continue;
+            }
+
             if (existing.TryGetValue(item.StoragePath, out var state) &&
                 !state.IsMissing &&
                 IsUnchanged(item, state))
@@ -112,7 +119,7 @@ public sealed class LibraryScanner : ILibraryScanner
             foreach (var candidate in unchangedCueCandidates)
             {
                 if (existingCueRows.TryGetValue(candidate.StoragePath, out var cachedRow) &&
-                    CueMetadataMatches(candidate.CueTrack!, cachedRow))
+                    CueMetadataMatches(candidate, cachedRow))
                 {
                     skipped++;
                 }
@@ -125,7 +132,7 @@ public sealed class LibraryScanner : ILibraryScanner
 
         var removed = existing
             .Where(kv => !kv.Value.IsMissing && !expected.Contains(kv.Key))
-            .Select(kv => kv.Key)
+            .Select(kv => kv.Value.Path)
             .ToList();
 
         var indexed = new ConcurrentBag<Track>();
@@ -166,10 +173,13 @@ public sealed class LibraryScanner : ILibraryScanner
             await Task.CompletedTask;
         }).ConfigureAwait(false);
 
-        if (!indexed.IsEmpty)
+        var indexedList = indexed.ToList();
+        if (indexedList.Count > 0)
         {
-            await _repository.UpsertTracksAsync(indexed.ToList(), cancellationToken);
+            await _repository.UpsertTracksAsync(indexedList, cancellationToken);
         }
+
+        CollectStaleCaseDuplicatePaths(existing, expected, indexedList, duplicateStalePaths, removed);
 
         if (removed.Count > 0)
         {
@@ -178,7 +188,8 @@ public sealed class LibraryScanner : ILibraryScanner
 
         await _repository.UpdateFolderScanTimeAsync(folder.Id, DateTime.UtcNow, cancellationToken);
         stopwatch.Stop();
-        var result = new ScanResult(folder.Path, indexed.Count, changed.Count, removed.Count, skipped, failed, stopwatch.Elapsed);
+        // Added 按历史契约记录本次写入（新增 + 更新）的总数；Updated 置 0 避免调用方把 Added + Updated 重复累加。
+        var result = new ScanResult(folder.Path, indexedList.Count, 0, removed.Count, skipped, failed, stopwatch.Elapsed);
         _logger.Info($"Scan finished for {folder.Path}: added/updated={result.Added}, removed={result.Removed}, unchanged={result.Skipped}, failed={result.Failed}, elapsed={result.Elapsed.TotalSeconds:F1}s");
         return result;
     }
@@ -233,7 +244,11 @@ public sealed class LibraryScanner : ILibraryScanner
         return track;
     }
 
-    public async Task<IReadOnlyList<Track>> IndexFilesAsync(IEnumerable<string> paths, bool inLibrary,
+    public Task<IReadOnlyList<Track>> IndexFilesAsync(IEnumerable<string> paths, bool inLibrary,
+        IProgress<ScanProgress>? progress = null, CancellationToken cancellationToken = default) =>
+        IndexFilesAsync(paths, inLibrary, folderId: null, progress, cancellationToken);
+
+    public async Task<IReadOnlyList<Track>> IndexFilesAsync(IEnumerable<string> paths, bool inLibrary, long? folderId,
         IProgress<ScanProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         var normalizedPaths = new List<string>();
@@ -248,6 +263,7 @@ public sealed class LibraryScanner : ILibraryScanner
         // 先展开 .cue 并记录其覆盖的音频文件，避免拖入/打开整个 CUE 专辑目录时把整轨音频也当成独立曲目重复导入。
         var storages = new List<string>(normalizedPaths.Count);
         var coveredAudio = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var resolvedCueTracks = new Dictionary<string, ResolvedCueTrack>(StringComparer.OrdinalIgnoreCase);
         foreach (var normalized in normalizedPaths)
         {
             if (!PathUtil.IsCueSheet(normalized))
@@ -259,6 +275,7 @@ public sealed class LibraryScanner : ILibraryScanner
             foreach (var cueTrack in cueTracks)
             {
                 coveredAudio.Add(cueTrack.AudioPath);
+                resolvedCueTracks[cueTrack.StoragePath] = cueTrack;
                 storages.Add(cueTrack.StoragePath);
             }
         }
@@ -279,6 +296,24 @@ public sealed class LibraryScanner : ILibraryScanner
             if (coveredAudio.Contains(normalized))
             {
                 continue;
+            }
+
+            // 媒体库内的音频若被同级有效 .cue 引用，不能按独立单轨入库，否则会与 CUE 分轨行重复；
+            // 仅当关联 CUE 真正解析出可用分轨时才改走分轨（损坏 CUE 或外部文件仍按普通文件处理）。
+            if (inLibrary)
+            {
+                var siblingCueTracks = FindValidCueTracksForAudio(normalized);
+                if (siblingCueTracks.Count > 0)
+                {
+                    coveredAudio.Add(normalized);
+                    foreach (var cueTrack in siblingCueTracks)
+                    {
+                        resolvedCueTracks[cueTrack.StoragePath] = cueTrack;
+                        storages.Add(cueTrack.StoragePath);
+                    }
+
+                    continue;
+                }
             }
 
             storages.Add(normalized);
@@ -303,16 +338,18 @@ public sealed class LibraryScanner : ILibraryScanner
             {
                 existingMap.TryGetValue(storagePath, out var existing);
                 Track? track;
-                if (_cueSheets.TryResolve(storagePath, out var resolved) && resolved is not null)
+                if ((resolvedCueTracks.TryGetValue(storagePath, out var resolved) ||
+                     _cueSheets.TryResolve(storagePath, out resolved)) &&
+                    resolved is not null)
                 {
                     var cueInfo = new FileInfo(resolved.Sheet.Path);
                     track = cueInfo.Exists
-                        ? BuildCueTrack(resolved, cueInfo, inLibrary, null, existing)
+                        ? BuildCueTrack(resolved, cueInfo, inLibrary, folderId, existing)
                         : null;
                 }
                 else if (!MediaPath.IsCuePath(storagePath) && File.Exists(storagePath))
                 {
-                    track = BuildTrack(new ScanItem(storagePath, null, null), inLibrary, null, existing);
+                    track = BuildTrack(new ScanItem(storagePath, null, null), inLibrary, folderId, existing);
                 }
                 else
                 {
@@ -346,11 +383,45 @@ public sealed class LibraryScanner : ILibraryScanner
         return results.OrderBy(t => t.Path, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    private List<ResolvedCueTrack> FindValidCueTracksForAudio(string audioPath)
+    {
+        var cuePaths = _cueSheets.FindCueSheetsForAudio(audioPath);
+        if (cuePaths.Count == 0)
+        {
+            return [];
+        }
+
+        var matched = new List<ResolvedCueTrack>();
+        foreach (var cuePath in cuePaths)
+        {
+            var cueTracks = _cueSheets.LoadTracks(cuePath);
+            foreach (var cueTrack in cueTracks)
+            {
+                if (string.Equals(cueTrack.AudioPath, audioPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched.Add(cueTrack);
+                }
+            }
+        }
+
+        return matched;
+    }
+
     private Track? BuildTrack(ScanItem item, bool inLibrary, long? folderId, Track? existingTrack)
     {
         if (item.CueTrack is not null && item.CueInfo is not null)
         {
             return BuildCueTrack(item.CueTrack, item.CueInfo, inLibrary, folderId, existingTrack);
+        }
+
+        if (item.UnprobedCueTrack is not null && item.CueInfo is not null)
+        {
+            if (!_cueSheets.TryResolve(item.StoragePath, out var resolved) || resolved is null)
+            {
+                return null;
+            }
+
+            return BuildCueTrack(resolved, item.CueInfo, inLibrary, folderId, existingTrack);
         }
 
         FileInfo info;
@@ -387,7 +458,7 @@ public sealed class LibraryScanner : ILibraryScanner
         var track = new Track
         {
             Path = item.StoragePath,
-            FolderId = folderId ?? (inLibrary ? existingTrack?.FolderId : null),
+            FolderId = folderId ?? ((inLibrary || existingTrack?.IsInLibrary == true) ? existingTrack?.FolderId : null),
             IsInLibrary = inLibrary || existingTrack?.IsInLibrary == true,
             IsMissing = false,
             Title = title,
@@ -455,7 +526,7 @@ public sealed class LibraryScanner : ILibraryScanner
         var track = new Track
         {
             Path = resolved.StoragePath,
-            FolderId = folderId ?? (inLibrary ? existingTrack?.FolderId : null),
+            FolderId = folderId ?? ((inLibrary || existingTrack?.IsInLibrary == true) ? existingTrack?.FolderId : null),
             IsInLibrary = inLibrary || existingTrack?.IsInLibrary == true,
             IsMissing = false,
             Title = title,
@@ -542,8 +613,11 @@ public sealed class LibraryScanner : ILibraryScanner
     /// <summary>
     /// Expands the files found on disk into scan items. A valid CUE sheet becomes one item
     /// per track, and the audio files it references are not indexed as standalone rows.
+    /// When every track of a parsed sheet already matches <paramref name="existing"/> by
+    /// file size, modification timestamp, and non-last track boundaries, skips probing the
+    /// backing audio file so cold-startup rescans avoid redundant TagLib/FFmpeg reads.
     /// </summary>
-    private List<ScanItem> ExpandScanItems(List<string> files)
+    private List<ScanItem> ExpandScanItems(List<string> files, IReadOnlyDictionary<string, TrackState> existing)
     {
         var cueFiles = files.Where(PathUtil.IsCueSheet).ToList();
         var audioFiles = files.Where(f => !PathUtil.IsCueSheet(f)).ToList();
@@ -560,13 +634,6 @@ public sealed class LibraryScanner : ILibraryScanner
                 continue;
             }
 
-            var tracks = _cueSheets.LoadTracks(cueFile);
-            if (tracks.Count == 0)
-            {
-                _logger.Warn($"CUE 文件没有可用的音频条目：{cueFile}");
-                continue;
-            }
-
             FileInfo info;
             try
             {
@@ -579,6 +646,24 @@ public sealed class LibraryScanner : ILibraryScanner
             catch (Exception ex)
             {
                 _logger.Warn($"Cannot stat CUE file {sheet.Path}: {ex.Message}");
+                continue;
+            }
+
+            if (TryBuildUnprobedCueItems(sheet, info, existing, out var unprobedItems))
+            {
+                foreach (var item in unprobedItems)
+                {
+                    coveredAudio.Add(item.UnprobedAudioPath ?? item.UnprobedCueTrack!.FilePath);
+                    items.Add(item);
+                }
+
+                continue;
+            }
+
+            var tracks = _cueSheets.LoadTracks(cueFile);
+            if (tracks.Count == 0)
+            {
+                _logger.Warn($"CUE 文件没有可用的音频条目：{cueFile}");
                 continue;
             }
 
@@ -604,25 +689,149 @@ public sealed class LibraryScanner : ILibraryScanner
             .ToList();
     }
 
+    private bool TryBuildUnprobedCueItems(
+        CueSheet sheet,
+        FileInfo cueInfo,
+        IReadOnlyDictionary<string, TrackState> existing,
+        out List<ScanItem> items)
+    {
+        items = [];
+        if (sheet.Tracks.Count == 0 || existing.Count == 0)
+        {
+            return false;
+        }
+
+        var audioInfos = new Dictionary<string, (string ActualPath, long Length, DateTime ModifiedAtUtc)>(StringComparer.OrdinalIgnoreCase);
+        var candidateItems = new List<ScanItem>(sheet.Tracks.Count);
+
+        foreach (var track in sheet.Tracks)
+        {
+            if (!audioInfos.TryGetValue(track.FilePath, out var audioMeta))
+            {
+                try
+                {
+                    var (exists, actualPath, _) = _cueSheets.ResolveAudioPath(track.FilePath);
+                    if (!exists)
+                    {
+                        return false;
+                    }
+
+                    var audioInfo = new FileInfo(actualPath);
+                    if (!audioInfo.Exists || audioInfo.Length <= 0)
+                    {
+                        return false;
+                    }
+
+                    audioMeta = (actualPath, audioInfo.Length, audioInfo.LastWriteTimeUtc);
+                    audioInfos[track.FilePath] = audioMeta;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            var storagePath = MediaPath.ComposeCuePath(sheet.Path, track.Number);
+            if (!existing.TryGetValue(storagePath, out var state) ||
+                state.IsMissing ||
+                state.DurationMs <= 0)
+            {
+                return false;
+            }
+
+            var expectedModifiedAtUtc = audioMeta.ModifiedAtUtc > cueInfo.LastWriteTimeUtc
+                ? audioMeta.ModifiedAtUtc
+                : cueInfo.LastWriteTimeUtc;
+            if (state.FileSize != audioMeta.Length || state.ModifiedAtUtc != expectedModifiedAtUtc)
+            {
+                return false;
+            }
+
+            if (track.End is { } trackEnd)
+            {
+                var duration = trackEnd - track.Start;
+                if (duration <= TimeSpan.Zero)
+                {
+                    return false;
+                }
+
+                var expectedDurationMs = (int)Math.Clamp(duration.TotalMilliseconds, 1, int.MaxValue);
+                if (state.DurationMs != expectedDurationMs)
+                {
+                    return false;
+                }
+            }
+
+            candidateItems.Add(new ScanItem(storagePath, null, cueInfo, sheet, track, audioMeta.ActualPath));
+        }
+
+        items = candidateItems;
+        return true;
+    }
+
     private List<string>? EnumerateMediaFiles(string folderPath)
     {
-        var options = new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = true,
-            ReturnSpecialDirectories = false,
-            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System
-        };
-
         try
         {
-            var entries = _enumerateFiles is not null
-                ? _enumerateFiles(folderPath)
-                : Directory.EnumerateFiles(folderPath, "*", options);
-            return entries
-                .Where(PathUtil.IsSupportedAudio)
-                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            if (_enumerateFiles is not null)
+            {
+                return _enumerateFiles(folderPath)
+                    .Where(PathUtil.IsSupportedAudio)
+                    .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+
+            var fileOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = false,
+                IgnoreInaccessible = true,
+                ReturnSpecialDirectories = false,
+                AttributesToSkip = FileAttributes.System
+            };
+            var directoryOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = false,
+                IgnoreInaccessible = true,
+                ReturnSpecialDirectories = false,
+                AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System
+            };
+
+            var results = new List<string>();
+            var pending = new Stack<string>();
+            pending.Push(folderPath);
+            var isRoot = true;
+
+            while (pending.Count > 0)
+            {
+                var current = pending.Pop();
+                var checkingRoot = isRoot;
+                isRoot = false;
+
+                try
+                {
+                    // 仅对子目录跳过 ReparsePoint（避免符号链接/联接点递归死循环），保留带 ReparsePoint
+                    // 的普通文件（如 OneDrive Files On-Demand 占位文件），避免云端曲目被静默跳过。
+                    foreach (var file in Directory.EnumerateFiles(current, "*", fileOptions))
+                    {
+                        if (PathUtil.IsSupportedAudio(file))
+                        {
+                            results.Add(file);
+                        }
+                    }
+
+                    foreach (var subdir in Directory.EnumerateDirectories(current, "*", directoryOptions))
+                    {
+                        pending.Push(subdir);
+                    }
+                }
+                catch (Exception ex) when (!checkingRoot && ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.Debug($"Skipping inaccessible subdirectory {current}: {ex.Message}");
+                }
+            }
+
+            results.Sort(StringComparer.OrdinalIgnoreCase);
+            return results;
         }
         catch (Exception ex)
         {
@@ -631,14 +840,213 @@ public sealed class LibraryScanner : ILibraryScanner
         }
     }
 
+    private static Dictionary<string, string> BuildDiskFileLookup(List<string> files)
+    {
+        var lookup = new Dictionary<string, string>(files.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var file in files)
+        {
+            lookup.TryAdd(file, file);
+        }
+
+        return lookup;
+    }
+
+    private static Dictionary<string, TrackState> BuildExistingStateMap(
+        IReadOnlyList<TrackState> existingStates,
+        IReadOnlyDictionary<string, string> diskFileLookup,
+        out List<string> duplicateStalePaths)
+    {
+        var map = new Dictionary<string, TrackState>(existingStates.Count, StringComparer.OrdinalIgnoreCase);
+        duplicateStalePaths = [];
+        foreach (var state in existingStates)
+        {
+            if (!map.TryGetValue(state.Path, out var current))
+            {
+                map[state.Path] = state;
+                continue;
+            }
+
+            // SQLite 的 COLLATE NOCASE 只折叠 ASCII 大小写，非 ASCII 字符大小写改名（如 café/CAFÉ）
+            // 会在库里留下两条 OrdinalIgnoreCase 相等的行；保留匹配磁盘路径或活跃/更新的那条，
+            // 把多余旧路径收集起来标记缺失，避免扫描因字典键冲突崩溃。
+            var expectedDiskPath = ResolveExpectedDiskPath(state.Path, diskFileLookup);
+            if (ShouldPreferTrackState(state, current, expectedDiskPath))
+            {
+                if (!current.IsMissing)
+                {
+                    duplicateStalePaths.Add(current.Path);
+                }
+
+                map[state.Path] = state;
+            }
+            else if (!state.IsMissing)
+            {
+                duplicateStalePaths.Add(state.Path);
+            }
+        }
+
+        return map;
+    }
+
+    private static string? ResolveExpectedDiskPath(string storagePath, IReadOnlyDictionary<string, string> diskFileLookup)
+    {
+        if (MediaPath.TryParseCuePath(storagePath, out var cuePath, out var trackNumber))
+        {
+            return diskFileLookup.TryGetValue(cuePath, out var diskCuePath)
+                ? MediaPath.ComposeCuePath(diskCuePath, trackNumber)
+                : null;
+        }
+
+        return diskFileLookup.TryGetValue(storagePath, out var diskPath) ? diskPath : null;
+    }
+
+    private static bool ShouldPreferTrackState(TrackState candidate, TrackState current, string? expectedDiskPath)
+    {
+        if (expectedDiskPath is not null)
+        {
+            var candidateMatchesDisk = SqliteNoCaseEquals(candidate.Path, expectedDiskPath);
+            var currentMatchesDisk = SqliteNoCaseEquals(current.Path, expectedDiskPath);
+            if (candidateMatchesDisk != currentMatchesDisk)
+            {
+                return candidateMatchesDisk;
+            }
+        }
+
+        if (candidate.IsMissing != current.IsMissing)
+        {
+            return !candidate.IsMissing;
+        }
+
+        if ((candidate.DurationMs > 0) != (current.DurationMs > 0))
+        {
+            return candidate.DurationMs > 0;
+        }
+
+        return candidate.ModifiedAtUtc > current.ModifiedAtUtc;
+    }
+
+    private static void CollectStaleCaseDuplicatePaths(
+        IReadOnlyDictionary<string, TrackState> existing,
+        IReadOnlySet<string> expected,
+        IReadOnlyList<Track> indexed,
+        IReadOnlyList<string> duplicateStalePaths,
+        List<string> removed)
+    {
+        // 非 ASCII 字符大小写改名并重新索引后，旧大小写路径与新路径在 SQLite COLLATE NOCASE 下视为不同行，
+        // 需要把旧行标记缺失以免出现两条重复记录。
+        foreach (var track in indexed)
+        {
+            if (existing.TryGetValue(track.Path, out var previous) &&
+                !previous.IsMissing &&
+                !SqliteNoCaseEquals(previous.Path, track.Path))
+            {
+                removed.Add(previous.Path);
+            }
+        }
+
+        if (duplicateStalePaths.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var stalePath in duplicateStalePaths)
+        {
+            var matchesIndexed = indexed.Any(t => SqliteNoCaseEquals(t.Path, stalePath));
+            if (matchesIndexed)
+            {
+                continue;
+            }
+
+            if (expected.Contains(stalePath) &&
+                existing.TryGetValue(stalePath, out var kept) &&
+                !kept.IsMissing &&
+                SqliteNoCaseEquals(kept.Path, stalePath))
+            {
+                continue;
+            }
+
+            removed.Add(stalePath);
+        }
+    }
+
+    /// <summary>Matches SQLite's built-in ASCII-only <c>COLLATE NOCASE</c> equality.</summary>
+    private static bool SqliteNoCaseEquals(string a, string b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < a.Length; i++)
+        {
+            var ca = a[i];
+            var cb = b[i];
+            if (ca == cb)
+            {
+                continue;
+            }
+
+            if (ca is >= 'A' and <= 'Z')
+            {
+                ca = (char)(ca + 32);
+            }
+
+            if (cb is >= 'A' and <= 'Z')
+            {
+                cb = (char)(cb + 32);
+            }
+
+            if (ca != cb)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool CueMetadataMatches(ScanItem candidate, Track existing)
+    {
+        if (candidate.CueTrack is { } resolved)
+        {
+            return CueMetadataMatches(resolved, existing);
+        }
+
+        if (candidate.UnprobedCueSheet is { } sheet && candidate.UnprobedCueTrack is { } track)
+        {
+            var expectedTitle = string.IsNullOrWhiteSpace(track.Title)
+                ? $"{System.IO.Path.GetFileNameWithoutExtension(sheet.Path)} ({track.Number:00})"
+                : track.Title;
+            var expectedPerformer = track.Performer ?? sheet.Performer ?? string.Empty;
+            var expectedAlbum = sheet.Title ?? System.IO.Path.GetFileNameWithoutExtension(sheet.Path);
+            var expectedAlbumArtist = sheet.Performer ?? track.Performer ?? string.Empty;
+
+            var expectedCodec = PathUtil.ExtensionDisplay(candidate.UnprobedAudioPath ?? track.FilePath);
+            return existing.TrackNumber == track.Number &&
+                   existing.Year == sheet.Year &&
+                   string.Equals(existing.Codec, expectedCodec, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(existing.Title, expectedTitle, StringComparison.Ordinal) &&
+                   string.Equals(existing.Artist, expectedPerformer, StringComparison.Ordinal) &&
+                   string.Equals(existing.Album, expectedAlbum, StringComparison.Ordinal) &&
+                   string.Equals(existing.AlbumArtist, expectedAlbumArtist, StringComparison.Ordinal) &&
+                   string.Equals(existing.Composer, track.Songwriter ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(existing.Genre, sheet.Genre ?? string.Empty, StringComparison.Ordinal) &&
+                   string.Equals(existing.Comment, sheet.Comment ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        return false;
+    }
+
     private static bool CueMetadataMatches(ResolvedCueTrack resolved, Track existing)
     {
         var expectedTitle = string.IsNullOrWhiteSpace(resolved.Title)
             ? $"{System.IO.Path.GetFileNameWithoutExtension(resolved.Sheet.Path)} ({resolved.Track.Number:00})"
             : resolved.Title;
+        var expectedCodec = PathUtil.ExtensionDisplay(resolved.AudioPath);
         return existing.DurationMs == resolved.DurationMs &&
                existing.TrackNumber == resolved.Track.Number &&
                existing.Year == resolved.Year &&
+               string.Equals(existing.Codec, expectedCodec, StringComparison.OrdinalIgnoreCase) &&
                string.Equals(existing.Title, expectedTitle, StringComparison.Ordinal) &&
                string.Equals(existing.Artist, resolved.Performer ?? string.Empty, StringComparison.Ordinal) &&
                string.Equals(existing.Album, resolved.Album ?? string.Empty, StringComparison.Ordinal) &&
@@ -648,5 +1056,11 @@ public sealed class LibraryScanner : ILibraryScanner
                string.Equals(existing.Comment, resolved.Sheet.Comment ?? string.Empty, StringComparison.Ordinal);
     }
 
-    private sealed record ScanItem(string StoragePath, ResolvedCueTrack? CueTrack, FileInfo? CueInfo);
+    private sealed record ScanItem(
+        string StoragePath,
+        ResolvedCueTrack? CueTrack,
+        FileInfo? CueInfo,
+        CueSheet? UnprobedCueSheet = null,
+        CueTrack? UnprobedCueTrack = null,
+        string? UnprobedAudioPath = null);
 }

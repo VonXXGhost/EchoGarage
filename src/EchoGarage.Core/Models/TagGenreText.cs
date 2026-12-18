@@ -16,7 +16,7 @@ public static class TagGenreText
     /// <summary>流派字典的最大条目数，防止配置文件被异常数据撑大。</summary>
     public const int MaxEntries = 500;
 
-    private static readonly char[] Separators = [',', ';', '，'];
+    private static readonly char[] Separators = [',', ';', '，', '；'];
 
     /// <summary>把一段文本按逗号 / 分号拆成流派列表；去除空白项与首尾空格。</summary>
     public static IReadOnlyList<string> Split(string? text)
@@ -49,7 +49,7 @@ public static class TagGenreText
         return result;
     }
 
-    /// <summary>用统一分隔符拼接流派，按忽略大小写去重并保持首次出现的顺序。</summary>
+    /// <summary>用统一分隔符拼接流派，先按分隔符拆分单项，再按忽略大小写去重并保持首次出现的顺序。</summary>
     public static string Join(IEnumerable<string?>? values)
     {
         if (values is null)
@@ -66,10 +66,13 @@ public static class TagGenreText
                 continue;
             }
 
-            var token = NormalizeEntry(value);
-            if (token.Length > 0 && seen.Add(token))
+            foreach (var rawPart in Split(value))
             {
-                parts.Add(token);
+                var token = NormalizeEntry(rawPart);
+                if (token.Length > 0 && seen.Add(token))
+                {
+                    parts.Add(token);
+                }
             }
         }
 
@@ -274,7 +277,7 @@ public static class TagGenreText
         return builder.ToString();
     }
 
-    private static bool IsSeparator(char c) => c is ',' or ';' or '，';
+    private static bool IsSeparator(char c) => c is ',' or ';' or '，' or '；';
 
     private static (int Start, int End) FindSegment(string source, int position)
     {

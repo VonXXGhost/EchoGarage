@@ -208,8 +208,8 @@ public sealed class WaveformService : IWaveformService
                 _logger.Warn($"Waveform analysis slow path={path} ms={stopwatch.ElapsedMilliseconds} columns={peaks.ColumnCount}");
             }
 
-            // 只有完成快照才写缓存（ADR-015 §6.10）；缓存写失败不影响本次结果。
-            if (peaks.IsComplete)
+            // 只有非空且完整的快照才写缓存（ADR-015 §6.10）；避免未知时长或空快照污染磁盘缓存。
+            if (peaks.IsComplete && peaks.ColumnCount > 0)
             {
                 try
                 {

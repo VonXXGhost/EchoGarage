@@ -2,6 +2,7 @@ using Dapper;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
+using Microsoft.Data.Sqlite;
 
 namespace EchoGarage.Infrastructure.Data;
 
@@ -12,6 +13,7 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
         """;
 
     private const string SnapshotTrackColumns = """
+        COALESCE(t.Id, 0) AS Id, t.FolderId,
         i.Id AS PlaylistItemId, i.TrackPath AS Path,
         CASE WHEN t.Id IS NULL THEN 0 ELSE t.IsInLibrary END AS IsInLibrary,
         CASE WHEN t.Id IS NULL THEN 1 ELSE t.IsMissing END AS IsMissing,
@@ -299,10 +301,10 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
         // 与 UpdateTrackPathAsync 一致：先规范化成完整路径（分隔符 / 相对路径 / 引号），
         // 单个坏路径不能让整批播放列表清理失败，因此用 TryNormalize 跳过而不是抛异常。
         var normalized = new List<string>(paths.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in paths)
         {
-            if (PathUtil.TryNormalize(path, out var candidate) &&
-                !normalized.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            if (PathUtil.TryNormalize(path, out var candidate) && seen.Add(candidate))
             {
                 normalized.Add(candidate);
             }
@@ -367,25 +369,170 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
             }
         }
 
-        foreach (var smart in playlists.Where(p => p.IsSmart))
+        var smartPlaylists = playlists.Where(p => p.IsSmart).ToList();
+        if (smartPlaylists.Count > 0)
         {
-            var query = SmartQueryBuilder.Build(smart.GetSmartDefinition());
-            var count = await connection.ExecuteScalarAsync<int>(
-                $"SELECT COUNT(*) FROM tracks t WHERE {query.WhereSql};",
-                new DynamicParameters(query.Parameters));
-            counts[smart.Id] = count;
+            await CountSmartPlaylistsAsync(connection, smartPlaylists, counts, cancellationToken);
         }
 
         return counts;
     }
 
+    private const string SmartBaseClause = "t.IsInLibrary = 1 AND t.IsMissing = 0";
+    private const string SmartBasePrefix = SmartBaseClause + " AND ";
+    private const int SmartCountBatchMaxPlaylists = 50;
+    private const int SmartCountBatchMaxParameters = 400;
+
+    private async Task CountSmartPlaylistsAsync(
+        SqliteConnection connection,
+        List<Playlist> smartPlaylists,
+        Dictionary<long, int> counts,
+        CancellationToken cancellationToken)
+    {
+        var prepared = new List<(Playlist Playlist, SmartQuery Query)>(smartPlaylists.Count);
+        foreach (var smart in smartPlaylists)
+        {
+            prepared.Add((smart, SmartQueryBuilder.Build(smart.GetSmartDefinition())));
+        }
+
+        var batch = new List<(Playlist Playlist, SmartQuery Query)>(Math.Min(prepared.Count, SmartCountBatchMaxPlaylists));
+        var batchParameters = 0;
+
+        foreach (var item in prepared)
+        {
+            var paramCount = item.Query.Parameters.Count;
+            if (batch.Count > 0 &&
+                (batch.Count >= SmartCountBatchMaxPlaylists || batchParameters + paramCount > SmartCountBatchMaxParameters))
+            {
+                await ExecuteSmartCountBatchAsync(connection, batch, counts, cancellationToken);
+                batch.Clear();
+                batchParameters = 0;
+            }
+
+            batch.Add(item);
+            batchParameters += paramCount;
+        }
+
+        if (batch.Count > 0)
+        {
+            await ExecuteSmartCountBatchAsync(connection, batch, counts, cancellationToken);
+        }
+    }
+
+    private async Task ExecuteSmartCountBatchAsync(
+        SqliteConnection connection,
+        List<(Playlist Playlist, SmartQuery Query)> batch,
+        Dictionary<long, int> counts,
+        CancellationToken cancellationToken)
+    {
+        if (batch.Count == 1)
+        {
+            var (playlist, query) = batch[0];
+            counts[playlist.Id] = await ExecuteSingleSmartCountAsync(connection, playlist.Id, query, cancellationToken);
+            return;
+        }
+
+        try
+        {
+            var expressions = new List<string>(batch.Count);
+            var combinedParameters = new List<(string Name, object? Value)>();
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var query = batch[i].Query;
+                if (string.Equals(query.WhereSql, SmartBaseClause, StringComparison.Ordinal))
+                {
+                    expressions.Add($"COUNT(*) AS C{i}");
+                    continue;
+                }
+
+                var conditionFragment = query.WhereSql.StartsWith(SmartBasePrefix, StringComparison.Ordinal)
+                    ? query.WhereSql[SmartBasePrefix.Length..]
+                    : query.WhereSql;
+                var rewritten = RewriteSmartParameters(conditionFragment, query.Parameters, i, combinedParameters);
+                expressions.Add($"COALESCE(SUM(CASE WHEN ({rewritten}) THEN 1 ELSE 0 END), 0) AS C{i}");
+            }
+
+            var sql = $"SELECT {string.Join(", ", expressions)} FROM tracks t WHERE {SmartBaseClause};";
+            await using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            foreach (var (name, value) in combinedParameters)
+            {
+                command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            }
+
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                for (var i = 0; i < batch.Count; i++)
+                {
+                    counts[batch[i].Playlist.Id] = reader.IsDBNull(i) ? 0 : reader.GetInt32(i);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.Warn($"Batch smart playlist count query failed; falling back to per-playlist queries: {ex.Message}");
+            foreach (var (playlist, query) in batch)
+            {
+                counts[playlist.Id] = await ExecuteSingleSmartCountAsync(connection, playlist.Id, query, cancellationToken);
+            }
+        }
+    }
+
+    private async Task<int> ExecuteSingleSmartCountAsync(
+        SqliteConnection connection,
+        long playlistId,
+        SmartQuery query,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                $"SELECT COUNT(*) FROM tracks t WHERE {query.WhereSql};",
+                new DynamicParameters(query.Parameters),
+                cancellationToken: cancellationToken));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.Warn($"Smart playlist count failed for playlist {playlistId}: {ex.Message}");
+            return 0;
+        }
+    }
+
+    private static string RewriteSmartParameters(
+        string sqlFragment,
+        IReadOnlyDictionary<string, object?> sourceParameters,
+        int slotIndex,
+        List<(string Name, object? Value)> targetParameters)
+    {
+        if (sourceParameters.Count == 0)
+        {
+            return sqlFragment;
+        }
+
+        var rewritten = sqlFragment;
+        // 按参数名长度降序替换（例如 @r10 先于 @r1），避免前缀误替换。
+        foreach (var kv in sourceParameters.OrderByDescending(p => p.Key.Length))
+        {
+            var renamed = $"@s{slotIndex}_{kv.Key.TrimStart('@')}";
+            rewritten = rewritten.Replace(kv.Key, renamed, StringComparison.OrdinalIgnoreCase);
+            targetParameters.Add((renamed, kv.Value));
+        }
+
+        return rewritten;
+    }
+
     public async Task<int> RemoveMissingPlaylistItemsAsync(long playlistId, CancellationToken cancellationToken = default)
     {
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        var items = (await connection.QueryAsync<(long Id, string TrackPath)>(new CommandDefinition(
-            "SELECT Id, TrackPath FROM playlist_items WHERE PlaylistId = @playlistId;",
-            new { playlistId },
-            cancellationToken: cancellationToken))).ToList();
+        List<(long Id, string TrackPath)> items;
+        await using (var readConnection = await _database.OpenConnectionAsync(cancellationToken))
+        {
+            items = (await readConnection.QueryAsync<(long Id, string TrackPath)>(new CommandDefinition(
+                "SELECT Id, TrackPath FROM playlist_items WHERE PlaylistId = @playlistId;",
+                new { playlistId },
+                cancellationToken: cancellationToken))).ToList();
+        }
+
         if (items.Count == 0)
         {
             return 0;
@@ -394,6 +541,7 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
         var missingIds = new List<long>();
         foreach (var (id, trackPath) in items)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(trackPath))
             {
                 missingIds.Add(id);
@@ -412,18 +560,19 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
             return 0;
         }
 
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var writeConnection = await _database.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await writeConnection.BeginTransactionAsync(cancellationToken);
         var removed = 0;
         foreach (var batch in missingIds.Chunk(500))
         {
-            removed += await connection.ExecuteAsync(new CommandDefinition(
+            removed += await writeConnection.ExecuteAsync(new CommandDefinition(
                 "DELETE FROM playlist_items WHERE Id IN @batch;",
                 new { batch },
                 transaction,
                 cancellationToken: cancellationToken));
         }
 
-        await connection.ExecuteAsync(new CommandDefinition(
+        await writeConnection.ExecuteAsync(new CommandDefinition(
             "UPDATE playlists SET UpdatedAtUtc = @now WHERE Id = @playlistId;",
             new { playlistId, now = DateTime.UtcNow },
             transaction,

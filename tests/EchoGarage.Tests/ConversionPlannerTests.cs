@@ -92,11 +92,11 @@ public sealed class ConversionPlannerTests
         preset.FileNameTemplate = "%filename%";
         var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            Path.Combine(@"C:\music", "b.wav")
+            Path.Combine(@"C:\music", "a.wav")
         };
 
         var plan = ConversionPlanner.Plan(
-            [MakeTrack(@"C:\music\a.wav", "A"), MakeTrack(@"C:\music\b.wav", "B")],
+            [MakeTrack(@"C:\music\a.mp3", "A"), MakeTrack(@"C:\music\b.wav", "B")],
             preset,
             existing.Contains);
 

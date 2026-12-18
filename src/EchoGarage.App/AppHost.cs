@@ -29,6 +29,7 @@ public sealed class AppHost : IAsyncDisposable
 
     private readonly Stopwatch _lifetime = Stopwatch.StartNew();
     private readonly SpectrumAnalyzer _spectrumAnalyzer;
+    private readonly CancellationTokenSource _shutdownCts = new();
     private bool _shutdown;
     private FileWaveformCache? _waveformCacheImpl;
     private FileCoverCache? _coverCacheImpl;
@@ -208,9 +209,20 @@ public sealed class AppHost : IAsyncDisposable
     /// </summary>
     public void StartWarmup()
     {
-        _ = Task.Run(() =>
+        var token = _shutdownCts.Token;
+        if (_shutdown || token.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
         {
             var stopwatch = Stopwatch.StartNew();
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
             try
             {
                 DeviceMonitor.Start();
@@ -218,6 +230,11 @@ public sealed class AppHost : IAsyncDisposable
             catch (Exception ex)
             {
                 Logger.Warn($"Audio device monitor start failed: {ex.Message}");
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                return;
             }
 
             try
@@ -229,9 +246,19 @@ public sealed class AppHost : IAsyncDisposable
                 Logger.Warn($"Stale temp folder cleanup failed: {ex.Message}");
             }
 
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
             if (Logger is FileLogger fileLogger)
             {
                 fileLogger.PruneOldLogs();
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                return;
             }
 
             try
@@ -243,23 +270,37 @@ public sealed class AppHost : IAsyncDisposable
                 Logger.Warn($"Audio warmup failed: {ex.Message}");
             }
 
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
             try
             {
-                using var connection = Database.OpenConnectionAsync().GetAwaiter().GetResult();
-                using var command = connection.CreateCommand();
+                await using var connection = await Database.OpenConnectionAsync(token).ConfigureAwait(false);
+                await using var command = connection.CreateCommand();
                 command.CommandText = "SELECT COUNT(*) FROM tracks;";
-                command.ExecuteScalar();
+                await command.ExecuteScalarAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch (Exception ex)
             {
                 Logger.Warn($"Database warmup failed: {ex.Message}");
             }
 
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
             TrimWaveformCache();
             TrimCoverCache();
 
             Logger.Info($"Warmup finished in {stopwatch.ElapsedMilliseconds} ms.");
-        });
+        }, token);
     }
 
     /// <summary>
@@ -268,7 +309,8 @@ public sealed class AppHost : IAsyncDisposable
     /// </summary>
     public void TrimWaveformCache()
     {
-        if (_waveformCacheImpl is not { } cache)
+        var token = _shutdownCts.Token;
+        if (_shutdown || token.IsCancellationRequested || _waveformCacheImpl is not { } cache)
         {
             return;
         }
@@ -278,17 +320,21 @@ public sealed class AppHost : IAsyncDisposable
         {
             try
             {
-                var removed = await cache.TrimAsync();
+                var removed = await cache.TrimAsync(token).ConfigureAwait(false);
                 if (removed > 0)
                 {
                     Logger.Info($"Waveform cache trimmed: removed {removed} file(s), limit {cache.LimitMb} MB.");
                 }
             }
+            catch (OperationCanceledException)
+            {
+                // Shutdown requested.
+            }
             catch (Exception ex)
             {
                 Logger.Warn($"Waveform cache trim failed: {ex.Message}");
             }
-        });
+        }, token);
     }
 
     /// <summary>
@@ -296,7 +342,8 @@ public sealed class AppHost : IAsyncDisposable
     /// </summary>
     public void TrimCoverCache()
     {
-        if (_coverCacheImpl is not { } cache)
+        var token = _shutdownCts.Token;
+        if (_shutdown || token.IsCancellationRequested || _coverCacheImpl is not { } cache)
         {
             return;
         }
@@ -306,17 +353,21 @@ public sealed class AppHost : IAsyncDisposable
         {
             try
             {
-                var removed = await cache.TrimAsync();
+                var removed = await cache.TrimAsync(token).ConfigureAwait(false);
                 if (removed > 0)
                 {
                     Logger.Info($"Cover cache trimmed: removed {removed} file(s), limit {cache.LimitMb} MB.");
                 }
             }
+            catch (OperationCanceledException)
+            {
+                // Shutdown requested.
+            }
             catch (Exception ex)
             {
                 Logger.Warn($"Cover cache trim failed: {ex.Message}");
             }
-        });
+        }, token);
     }
 
     public async Task ApplyCacheDirectoryAsync(string newDirectory, CancellationToken cancellationToken = default)
@@ -329,7 +380,7 @@ public sealed class AppHost : IAsyncDisposable
         {
             await Covers.RelocateAsync(newDirectory, cancellationToken);
             Settings.Current.CacheDirectory = Covers.CoversDirectory;
-            CoverImages.ClearMemoryCache();
+            CoverImages?.ClearMemoryCache();
             await Settings.SaveAsync(cancellationToken);
         }
 
@@ -364,6 +415,15 @@ public sealed class AppHost : IAsyncDisposable
         _shutdown = true;
         try
         {
+            _shutdownCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore.
+        }
+
+        try
+        {
             // 不要用 Player.Volume 覆盖设置：ADR-033 后 Player.Volume 是“显示音量 × 模式上限”
             // 的实际增益，显示音量已由 MainViewModel 在退出时写回 Settings.Volume。
             if (Settings is JsonSettingsService json)
@@ -376,22 +436,39 @@ public sealed class AppHost : IAsyncDisposable
             Logger.Warn($"Saving settings on exit failed: {ex.Message}");
         }
 
+        SafeDispose(nameof(SystemMediaControls), SystemMediaControls);
+        SafeDispose(nameof(DeviceMonitor), DeviceMonitor);
+        SafeDispose(nameof(Watcher), Watcher);
+        SafeDispose(nameof(Player), Player);
+        SafeDispose(nameof(Bpm), Bpm);
+        SafeDispose(nameof(Spectrum), _spectrumAnalyzer);
+        SafeDispose(nameof(CoverImages), CoverImages);
+
+        Logger.Info($"Application exiting after {_lifetime.Elapsed.TotalMinutes:F1} minutes.");
         try
         {
-            SystemMediaControls.Dispose();
-            DeviceMonitor.Dispose();
-            Watcher.Dispose();
-            Player.Dispose();
-            Bpm.Dispose();
-            _spectrumAnalyzer.Dispose();
-            CoverImages.Dispose();
+            (Logger as IDisposable)?.Dispose();
+        }
+        catch
+        {
+            // Never throw during shutdown.
+        }
+    }
+
+    private void SafeDispose(string serviceName, IDisposable? disposable)
+    {
+        if (disposable is null)
+        {
+            return;
+        }
+
+        try
+        {
+            disposable.Dispose();
         }
         catch (Exception ex)
         {
-            Logger.Warn($"Disposing services failed: {ex.Message}");
+            Logger.Warn($"Disposing {serviceName} failed: {ex.Message}");
         }
-
-        Logger.Info($"Application exiting after {_lifetime.Elapsed.TotalMinutes:F1} minutes.");
-        (Logger as IDisposable)?.Dispose();
     }
 }

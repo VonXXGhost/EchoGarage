@@ -1049,6 +1049,119 @@ public sealed class CueSheetTests : IDisposable
         }
     }
 
+    [Fact]
+    public void CueRegistry_MissingDeclaredWav_FallsBackToSameStemLosslessPreferringApeOverMp3()
+    {
+        var paths = CreatePaths();
+        using var logger = new FileLogger(paths);
+        var registry = new CueSheetRegistry(logger);
+
+        var albumDir = _workspace.CreateFolder("CueFallbackPriority");
+        var apePath = Path.Combine(albumDir, "Demo Album A.ape");
+        var mp3Path = Path.Combine(albumDir, "Demo Album A.mp3");
+        TestAudio.CreateApe(apePath, totalFrames: 3, blocksPerFrame: 73728, sampleRate: 44100);
+        // 放一个同主干低优先级文件，验证无损扩展名（.ape）优先于有损扩展名（.mp3）。
+        File.WriteAllBytes(mp3Path, [0x00, 0x01, 0x02]);
+
+        var cuePath = Path.Combine(albumDir, "Demo Album A.cue");
+        File.WriteAllText(cuePath, """
+            PERFORMER "Demo Artist"
+            TITLE "Demo Album A"
+            FILE "Demo Album A.wav" WAVE
+              TRACK 01 AUDIO
+                TITLE "Demo Track 01"
+                INDEX 01 00:00:00
+              TRACK 02 AUDIO
+                TITLE "Demo Track 02"
+                INDEX 01 00:02:00
+            """);
+
+        var resolved = registry.LoadTracks(cuePath);
+        Assert.Equal(2, resolved.Count);
+        Assert.All(resolved, track =>
+            Assert.Equal(PathUtil.NormalizeFilePath(apePath), track.AudioPath, StringComparer.OrdinalIgnoreCase));
+
+        Assert.True(registry.TryResolve(MediaPath.ComposeCuePath(cuePath, 2), out var track2));
+        Assert.NotNull(track2);
+        Assert.Equal(PathUtil.NormalizeFilePath(apePath), track2!.AudioPath, StringComparer.OrdinalIgnoreCase);
+
+        // 若同目录中精确声明的 .wav 恢复存在，必须优先命中精确声明而非回退文件。
+        var wavPath = Path.Combine(albumDir, "Demo Album A.wav");
+        TestAudio.CreateWav(wavPath, seconds: 4);
+        Assert.True(registry.TryResolve(MediaPath.ComposeCuePath(cuePath, 1), out var exactTrack1));
+        Assert.Equal(PathUtil.NormalizeFilePath(wavPath), exactTrack1!.AudioPath, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Scanner_AndWatcherLookup_DeduplicateFallbackFlacAndPlayFallbackSegment()
+    {
+        var flacExe = TestTools.ResolveTool("flac.exe");
+        if (flacExe is null)
+        {
+            Assert.Skip("tools\\flac.exe is not available.");
+        }
+
+        var (library, scanner, cueSheets, folderPath) = CreateLibrary();
+        var folder = await library.AddFolderAsync(folderPath);
+        var albumDir = Directory.CreateDirectory(Path.Combine(folderPath, "Demo Album Fallback")).FullName;
+        var tempWav = Path.Combine(albumDir, "_temp_source.wav");
+        var flacPath = Path.Combine(albumDir, "Demo Disc.flac");
+        CreateSegmentedSineWav(tempWav, sampleRate: 44100, [(2.0, 440.0, 0.30f), (2.0, 880.0, 0.30f)]);
+        using (var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = flacExe,
+            Arguments = $"-f -s \"{tempWav}\" -o \"{flacPath}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        }))
+        {
+            Assert.NotNull(process);
+            await process!.WaitForExitAsync();
+            Assert.Equal(0, process.ExitCode);
+        }
+
+        File.Delete(tempWav);
+
+        var cuePath = Path.Combine(albumDir, "Demo Album Fallback.cue");
+        File.WriteAllText(cuePath, """
+            PERFORMER "Demo Artist"
+            TITLE "Demo Album A"
+            FILE "Demo Disc.wav" WAVE
+              TRACK 01 AUDIO
+                TITLE "Demo Track 01"
+                INDEX 01 00:00:00
+              TRACK 02 AUDIO
+                TITLE "Demo Track 02"
+                INDEX 01 00:02:00
+            """);
+
+        // 1. 首次扫描：CUE 回退命中 Demo Disc.flac，且不把 Demo Disc.flac 重复索引为独立音轨。
+        var firstScan = await scanner.ScanFolderAsync(folder);
+        Assert.Equal(2, firstScan.Added);
+        var tracks = await library.GetLibraryTracksAsync(folder.Id);
+        Assert.Equal(2, tracks.Count);
+        Assert.All(tracks, t => Assert.True(MediaPath.IsCuePath(t.Path)));
+        Assert.All(tracks, t => Assert.Equal("FLAC", t.Codec));
+
+        // 2. 二次无变更扫描走未探测快路径，同样不得重复建行或把回退 FLAC 漏成独立音轨。
+        var secondScan = await scanner.ScanFolderAsync(folder);
+        Assert.Equal(0, secondScan.Added);
+        Assert.Equal(0, secondScan.Removed);
+        Assert.Equal(2, (await library.GetLibraryTracksAsync(folder.Id)).Count);
+
+        // 3. 分轨解码器经 AudioReaderFactory 正常播放回退 FLAC 的第 2 轨。
+        Assert.InRange(ReadInitialPeak(MediaPath.ComposeCuePath(cuePath, 2), cueSheets), 0.22f, 0.38f);
+
+        // 4. FindCueSheetsForAudio 在回退 FLAC 存在及被删除后均能识别其归属该 CUE（供监听重扫标 missing）。
+        Assert.Contains(PathUtil.NormalizeFilePath(cuePath), cueSheets.FindCueSheetsForAudio(flacPath), StringComparer.OrdinalIgnoreCase);
+        File.Delete(flacPath);
+        Assert.Contains(PathUtil.NormalizeFilePath(cuePath), cueSheets.FindCueSheetsForAudio(flacPath), StringComparer.OrdinalIgnoreCase);
+
+        var afterDeleteScan = await scanner.ScanFolderAsync(folder);
+        Assert.Equal(2, afterDeleteScan.Removed);
+        Assert.Empty(await library.GetLibraryTracksAsync(folder.Id));
+    }
+
     private (SqliteLibraryRepository Library, LibraryScanner Scanner, CueSheetRegistry CueSheets, string FolderPath)
         CreateLibrary()
     {

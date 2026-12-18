@@ -114,11 +114,12 @@ public sealed class SpectrumProcessor
     public double[] ComputeBandDb(ReadOnlySpan<float> mono)
     {
         var count = Math.Min(FftSize, mono.Length);
-        var offset = mono.Length - count;
+        var srcOffset = mono.Length - count;
+        var padLeft = FftSize - count;
         var peak = 0f;
         for (var i = 0; i < FftSize; i++)
         {
-            var sample = i >= count ? 0f : mono[offset + i];
+            var sample = i < padLeft ? 0f : mono[srcOffset + (i - padLeft)];
             var absolute = Math.Abs(sample);
             if (absolute > peak)
             {

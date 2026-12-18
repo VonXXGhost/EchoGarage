@@ -872,6 +872,7 @@
 
                 <DataGrid x:Name="TrackGrid" Grid.Row="1"
                           AutomationProperties.AutomationId="TrackGrid"
+                          RowStyle="{StaticResource TrackGridRowStyle}"
                           Visibility="{Binding IsGroupedViewActive, Converter={StaticResource InverseBoolToVisibility}}"
                           ItemsSource="{Binding TracksView}"
                           SelectedItem="{Binding SelectedRow, Mode=TwoWay}"
@@ -960,7 +961,7 @@
                               ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                               VirtualizingPanel.IsVirtualizing="True"
                               VirtualizingPanel.VirtualizationMode="Recycling"
-                              VirtualizingPanel.CacheLength="2"
+                              VirtualizingPanel.CacheLength="1"
                               VirtualizingPanel.IsVirtualizingWhenGrouping="True"
                               UseLayoutRounding="True">
                         <ListView.GroupStyle>
@@ -1735,6 +1736,7 @@
                                   ScrollViewer.VerticalScrollBarVisibility="Auto"
                                   VirtualizingPanel.IsVirtualizing="True"
                                   VirtualizingPanel.VirtualizationMode="Recycling"
+                                  VirtualizingPanel.ScrollUnit="Pixel"
                                   VirtualizingPanel.CacheLength="2"
                                   PreviewMouseRightButtonDown="OnNowPlayingPageListPreviewMouseRightButtonDown"
                                   SelectionChanged="OnNowPlayingPageSelectionChanged"

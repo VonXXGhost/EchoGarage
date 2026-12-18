@@ -142,7 +142,9 @@ public static class ConversionPlanner
                     {
                         item.OutputPath = ConversionNaming.MakeUniquePath(
                             item.OutputPath,
-                            candidate => fileExists(candidate) || usedPaths.Contains(candidate));
+                            candidate => fileExists(candidate)
+                                || usedPaths.Contains(candidate)
+                                || MatchesSource(candidate, item.Track.Path, physicalSource));
                     }
 
                     usedPaths.Add(item.OutputPath);

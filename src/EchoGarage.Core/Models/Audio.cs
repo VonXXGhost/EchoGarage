@@ -82,6 +82,7 @@ public sealed class AudioPlaybackStateChangedEventArgs : EventArgs
     public string? TrackPath { get; init; }
     public string? Error { get; init; }
     public string? Notice { get; init; }
+    public long SessionId { get; init; }
 }
 
 /// <summary>

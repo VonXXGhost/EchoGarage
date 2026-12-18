@@ -14,7 +14,9 @@ public partial class SettingsWindow : ThemedWindow
     private readonly AppHost _host;
     private readonly MainViewModel _vm;
     private readonly DispatcherTimer _saveDebounceTimer;
+    private readonly CancellationTokenSource _windowCts = new();
     private bool _pendingDebouncedSave;
+    private bool _closed;
 
     public SettingsWindow(AppHost host, MainViewModel vm)
     {
@@ -371,6 +373,14 @@ public partial class SettingsWindow : ThemedWindow
             _pendingDebouncedSave = false;
             _ = SaveSettingsCoreAsync();
         }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _closed = true;
+        _windowCts.Cancel();
+        _windowCts.Dispose();
+        base.OnClosed(e);
     }
 
     private void OnClose(object sender, RoutedEventArgs e) => Close();
