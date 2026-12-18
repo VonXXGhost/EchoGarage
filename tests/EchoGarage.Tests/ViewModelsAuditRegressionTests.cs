@@ -1,6 +1,9 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Text.Json;
+using System.Windows.Controls;
+using System.Windows.Data;
+using Selector = System.Windows.Controls.Primitives.Selector;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -391,6 +394,167 @@ public sealed class ViewModelsAuditRegressionTests
         Assert.Single(single);
         Assert.Same(playable[0], single[0]);
     }
+
+    // =====================================================================
+    // 10b. MainViewModel: Real WPF-bound DataGrid/ListView selection clear outside DeferRefresh
+    // =====================================================================
+
+    [Fact]
+    public Task MainViewModel_WpfBoundSelectors_RemoveSelectedRefreshAndSwitchSource_DoNotThrowDuringDeferRefresh() =>
+        RunWithHostAsync(async (host, vm, _, _) =>
+        {
+            var tracksA = new[]
+            {
+                MakeTrack(@"D:\DemoMusic\a01.flac", "Demo Track 01", "Demo Artist", "Demo Album A", "Demo Artist", 1, 1),
+                MakeTrack(@"D:\DemoMusic\a02.flac", "Demo Track 02", "Demo Artist", "Demo Album A", "Demo Artist", 1, 2),
+                MakeTrack(@"D:\DemoMusic\a03.flac", "Demo Track 03", "Demo Artist", "Demo Album A", "Demo Artist", 1, 3)
+            };
+            var tracksB = new[]
+            {
+                MakeTrack(@"D:\DemoMusic\b01.flac", "Demo Track B01", "Demo Artist", "Demo Album B", "Demo Artist", 1, 1),
+                MakeTrack(@"D:\DemoMusic\b02.flac", "Demo Track B02", "Demo Artist", "Demo Album B", "Demo Artist", 1, 2)
+            };
+            await host.LibraryRepository.UpsertTracksAsync(tracksA.Concat(tracksB).ToArray());
+
+            var playlistA = await host.PlaylistRepository.CreatePlaylistAsync("Demo Playlist A", PlaylistKind.Normal, null);
+            var playlistB = await host.PlaylistRepository.CreatePlaylistAsync("Demo Playlist B", PlaylistKind.Normal, null);
+            await host.PlaylistRepository.AddPlaylistItemsAsync(playlistA.Id, tracksA);
+            await host.PlaylistRepository.AddPlaylistItemsAsync(playlistB.Id, tracksB);
+
+            // Wire real WPF DataGrid & ListView with the same TwoWay SelectedItem bindings as MainWindow.xaml.
+            var trackGrid = new DataGrid { DataContext = vm, SelectionMode = DataGridSelectionMode.Extended };
+            BindingOperations.SetBinding(trackGrid, ItemsControl.ItemsSourceProperty, new Binding(nameof(MainViewModel.TracksView)));
+            BindingOperations.SetBinding(trackGrid, Selector.SelectedItemProperty,
+                new Binding(nameof(MainViewModel.SelectedRow)) { Mode = BindingMode.TwoWay });
+            trackGrid.SelectionChanged += (_, e) =>
+            {
+                foreach (var removed in e.RemovedItems.OfType<TrackRowViewModel>())
+                {
+                    removed.IsSelected = false;
+                }
+
+                vm.SelectedRows.Clear();
+                foreach (var selected in trackGrid.SelectedItems.OfType<TrackRowViewModel>())
+                {
+                    selected.IsSelected = true;
+                    vm.SelectedRows.Add(selected);
+                }
+            };
+
+            var groupedList = new ListView { DataContext = vm, SelectionMode = SelectionMode.Extended };
+            BindingOperations.SetBinding(groupedList, ItemsControl.ItemsSourceProperty, new Binding(nameof(MainViewModel.GroupedTracksView)));
+            BindingOperations.SetBinding(groupedList, Selector.SelectedItemProperty,
+                new Binding(nameof(MainViewModel.SelectedRow)) { Mode = BindingMode.TwoWay });
+            groupedList.SelectionChanged += (_, e) =>
+            {
+                foreach (var removed in e.RemovedItems.OfType<TrackRowViewModel>())
+                {
+                    removed.IsSelected = false;
+                }
+
+                vm.SelectedRows.Clear();
+                foreach (var selected in groupedList.SelectedItems.OfType<TrackRowViewModel>())
+                {
+                    selected.IsSelected = true;
+                    vm.SelectedRows.Add(selected);
+                }
+            };
+
+            await vm.ReloadSourcesPublicAsync();
+            var nodeA = vm.Sources.First(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlistA.Id);
+            var nodeB = vm.Sources.First(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlistB.Id);
+            await vm.SelectSourceAsync(nodeA);
+            Assert.Equal(3, vm.Tracks.Count);
+
+            // Prove the harness exercises WPF's Selector.SetCurrentToSelected() -> VerifyRefreshNotDeferred() guard.
+            groupedList.SelectedItem = vm.Tracks[0];
+            Assert.Same(vm.Tracks[0], vm.SelectedRow);
+            Assert.Throws<InvalidOperationException>(() =>
+            {
+                using (vm.TracksView.DeferRefresh())
+                {
+                    vm.SelectedRow = null;
+                }
+            });
+
+            // 1) RemoveSelectedAsync while a track is selected must update UI immediately without throwing.
+            var toRemove = vm.Tracks[1];
+            groupedList.SelectedItem = toRemove;
+            Assert.Same(toRemove, vm.SelectedRow);
+            Assert.Contains(toRemove, vm.SelectedRows);
+
+            await vm.RemoveSelectedCommand.ExecuteAsync(null);
+            Assert.Equal(2, vm.Tracks.Count);
+            Assert.DoesNotContain(vm.Tracks, r => r.Track.Path == toRemove.Track.Path);
+            Assert.Null(vm.SelectedRow);
+            Assert.Empty(vm.SelectedRows);
+            Assert.DoesNotContain("失败", vm.StatusMessage, StringComparison.Ordinal);
+            Assert.Equal(2, vm.Sources.First(s => s.Playlist?.Id == playlistA.Id).Count);
+
+            // 2) RefreshCurrentSourceAsync(preserveSelection: true) (e.g. file watcher) while a row is selected.
+            var keepSelectedPath = vm.Tracks[0].Track.Path;
+            groupedList.SelectedItem = vm.Tracks[0];
+            Assert.NotNull(vm.SelectedRow);
+
+            await vm.RefreshCurrentSourceAsync(preserveSelection: true);
+            Assert.Equal(2, vm.Tracks.Count);
+            Assert.NotNull(vm.SelectedRow);
+            Assert.Equal(keepSelectedPath, vm.SelectedRow!.Track.Path);
+            Assert.Single(vm.SelectedRows);
+
+            // 3) SelectSourceAsync while a row is selected must switch cleanly without DeferRefresh exception.
+            nodeB = vm.Sources.First(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlistB.Id);
+            await vm.SelectSourceAsync(nodeB);
+            Assert.Equal("Demo Playlist B", vm.PlaylistTitle);
+            Assert.Equal(2, vm.Tracks.Count);
+            Assert.Equal(playlistB.Id, vm.SelectedSource?.Playlist?.Id);
+            Assert.Null(vm.SelectedRow);
+            Assert.Empty(vm.SelectedRows);
+            Assert.DoesNotContain("加载失败", vm.StatusMessage, StringComparison.Ordinal);
+
+            // Select a row in playlist B and switch back to playlist A.
+            groupedList.SelectedItem = vm.Tracks[1];
+            Assert.NotNull(vm.SelectedRow);
+            nodeA = vm.Sources.First(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlistA.Id);
+            await vm.SelectSourceAsync(nodeA);
+            Assert.Equal("Demo Playlist A", vm.PlaylistTitle);
+            Assert.Equal(2, vm.Tracks.Count);
+            Assert.Equal(playlistA.Id, vm.SelectedSource?.Playlist?.Id);
+            Assert.Null(vm.SelectedRow);
+        });
+
+    [Fact]
+    public Task MainViewModel_SelectSource_WhenLoadFails_RollsBackSelectedSourceToActiveSource() =>
+        RunWithHostAsync(async (host, vm, _, _) =>
+        {
+            var tracksA = new[]
+            {
+                MakeTrack(@"D:\DemoMusic\a01.flac", "Demo Track 01", "Demo Artist", "Demo Album A", "Demo Artist", 1, 1)
+            };
+            await host.LibraryRepository.UpsertTracksAsync(tracksA);
+
+            var playlistA = await host.PlaylistRepository.CreatePlaylistAsync("Demo Playlist A", PlaylistKind.Normal, null);
+            var playlistB = await host.PlaylistRepository.CreatePlaylistAsync("Demo Playlist B", PlaylistKind.Normal, null);
+            await host.PlaylistRepository.AddPlaylistItemsAsync(playlistA.Id, tracksA);
+
+            await vm.ReloadSourcesPublicAsync();
+            var nodeA = vm.Sources.First(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlistA.Id);
+            var nodeB = vm.Sources.First(s => s.Kind == SourceKind.Playlist && s.Playlist?.Id == playlistB.Id);
+
+            await vm.SelectSourceAsync(nodeA);
+            Assert.Equal(playlistA.Id, vm.SelectedSource?.Playlist?.Id);
+            Assert.Equal("Demo Playlist A", vm.PlaylistTitle);
+
+            // Simulate a failure during source switch after sidebar selection already moved to nodeB.
+            vm.LayoutProvider = () => throw new InvalidOperationException("Simulated capture failure");
+            await vm.SelectSourceAsync(nodeB);
+
+            // Sidebar selection must roll back to the still-displayed active source (Demo Playlist A).
+            Assert.Equal(playlistA.Id, vm.SelectedSource?.Playlist?.Id);
+            Assert.Equal("Demo Playlist A", vm.PlaylistTitle);
+            Assert.Single(vm.Tracks);
+            Assert.Contains("加载失败", vm.StatusMessage, StringComparison.Ordinal);
+        });
 
     // =====================================================================
     // 11. WebTagSearchViewModel: BuildMatches filters out missing/unwritable files (P2)

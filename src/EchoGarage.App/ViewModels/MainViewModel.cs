@@ -606,6 +606,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _host.Logger.Error("Selecting source failed", ex);
             if (!_isDisposed)
             {
+                if (!applied && _activeSource is not null && loadVersion == Volatile.Read(ref _sourceLoadVersion))
+                {
+                    var activeNode = Sources.FirstOrDefault(s => s.Matches(_activeSource)) ?? _activeSource;
+                    SetSelectedSourceSilently(activeNode);
+                }
+
                 SetStatus($"加载失败：{ex.Message}");
             }
         }
@@ -744,6 +750,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         double tracksRefreshMilliseconds;
         double viewRefreshMilliseconds;
 
+        // Drop stale selection references from the previous list BEFORE entering DeferRefresh():
+        // SelectedRow is TwoWay-bound to TrackGrid.SelectedItem and GroupedList.SelectedItem whose
+        // ItemsSource are ListCollectionViews. Clearing SelectedRow while a view is inside
+        // DeferRefresh() makes WPF's Selector.SetCurrentToSelected() call MoveCurrentToPosition(),
+        // which throws InvalidOperationException.
+        SelectedRow = null;
+        foreach (var selected in SelectedRows)
+        {
+            selected.IsSelected = false;
+        }
+
+        SelectedRows.Clear();
+
         // Both views stay deferred across the swap and the descriptor/filter updates: the Reset
         // produced by ReplaceAll and every SortDescriptions/GroupDescriptions/Filter change would
         // otherwise each trigger a full re-sort/re-group of the list (the dominant cost). The two
@@ -752,10 +771,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var tracksViewDefer = _tracksView.DeferRefresh();
         try
         {
-            // Drop stale selection references from the previous list before replacing rows.
-            SelectedRows.Clear();
-            SelectedRow = null;
-
             // One Reset instead of Clear() + N×Add(): every intermediate notification made both
             // collection views (and the DataGrid) re-run their sorting/filtering/regeneration work.
             Tracks.ReplaceAll(rows);
