@@ -1,6 +1,6 @@
 # ADR-006：配置与媒体库分离、缓存目录可配置
 
-- 状态：已批准（Accepted，2026-11-09，owner）
+- 状态：已批准（Accepted，2026-11-09，owner；2026-12-18 增补独立播放时长统计账本）
 - 日期：2026-11-09
 
 ## 背景
@@ -12,12 +12,13 @@
 1. **默认便携**：所有状态放在 exe 旁的 `EchoGarageData`，不读写 `%APPDATA%` / `%LOCALAPPDATA%`。
    - 软件配置：`<exe 目录>\EchoGarageData\config\settings.json`（`JsonSettingsService`，原子写入：临时文件 + 替换）。
    - 媒体库：`<exe 目录>\EchoGarageData\data\library.db`（SQLite，WAL）。
+   - 播放时长统计（2026-12-18 补充，ADR-038）：`<exe 目录>\EchoGarageData\data\playback-stats.json`（按本地自然日记录软件真实播放时长，原子写入，不随配置导入/导出夹带或覆盖，不随删库/清空缓存丢失）。
    - 日志：`<exe 目录>\EchoGarageData\data\Logs`，按天滚动，保留 30 天。
    - 封面缓存：默认 `<exe 目录>\EchoGarageData\data\Cache`，可在设置中修改：
      - 修改时先保存配置，再迁移已有封面文件，最后清空内存缓存；
      - 目录不可用时回退到默认目录并记录警告。
 2. 环境变量 `ECHOGARAGE_DATA_DIR` 可将以上全部重定向到一个根目录（测试、共享盘、程序目录只读时）。
-3. 导出只包含 `AppSettings`（含列预设与媒体库布局），不包含曲目、播放列表条目或缓存文件。
+3. 导出只包含 `AppSettings`（含列预设、媒体库布局与统计开关），不包含曲目、播放列表条目、缓存文件或播放时长统计账本。
 
 > 2026-11-09 owner 修订：原先使用 `%APPDATA%` / `%LOCALAPPDATA%`，现改为默认便携（数据在 exe 旁），
 > 避免受限账户 / 权限策略下无法启动；程序目录需要可写。

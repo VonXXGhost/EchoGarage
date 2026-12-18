@@ -13,10 +13,10 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | --- | --- | --- | --- | --- |
 | [ADR-001](ADR-001-platform-and-stack.md) | 平台与技术栈 | Accepted | 2026-11-09（2026-11-16 修订主题；2026-11-25 增补 BPM；2026-12-12 改用内置 FFmpeg 解码） | .NET 10 + WPF + NAudio + 内置 Audio-Only LGPL FFmpeg 7.1.6（ADR-037）+ TagLib# + SQLite；支持多主题（ADR-024）；BPM 离线测量按需懒加载 ONNX Runtime DirectML + Beat This! small0（ADR-034，非 BPM 零开销） |
 | [ADR-002](ADR-002-layered-architecture.md) | 分层架构与组合根 | Accepted | 2026-11-09 | Core / Infrastructure / App 单向依赖，能力经接口暴露，AppHost 统一装配 |
-| [ADR-003](ADR-003-files-are-truth.md) | 文件即真相——标签、封面与元数据缓存 | Accepted | 2026-11-09（2026-11-21 补充容量上限；2026-11-25 增补手动 BPM 状态） | 标签 / 时长 / 封面从文件读取，数据库只做缓存；播放计数 / 评分及未落盘手动修正 BPM（ADR-034）等软件状态除外；封面缓存键由 `CoverKeyFactory` 生成；封面缓存内存上限 1 GB（字节 LRU）+ 磁盘上限默认 2 GB，解码尺寸随 DPI |
+| [ADR-003](ADR-003-files-are-truth.md) | 文件即真相——标签、封面与元数据缓存 | Accepted | 2026-11-09（2026-11-21 补充容量上限；2026-11-25 增补手动 BPM 状态；2026-12-18 增补播放时长账本边界） | 标签 / 时长 / 封面从文件读取，数据库只做缓存；播放计数 / 评分及未落盘手动修正 BPM（ADR-034）等软件状态除外；软件级按日播放时长统计独立存于 `playback-stats.json`（ADR-038）；封面缓存键由 `CoverKeyFactory` 生成；封面缓存内存上限 1 GB（字节 LRU）+ 磁盘上限默认 2 GB，解码尺寸随 DPI |
 | [ADR-004](ADR-004-playlist-model.md) | 播放列表模型（普通 / 智能 / 默认） | Accepted | 2026-11-09（2026-12-02 增补 schema v7；2026-12-18 增补 schema v8） | 普通列表存显式条目，智能列表存条件；默认列表由外部打开覆盖；媒体库外条目由 ADR-018 刷新；schema v7 新增 `IX_playlist_items_TrackPath`，schema v8 新增 `IX_tracks_Library_Folder` |
 | [ADR-005](ADR-005-playlist-view-layouts.md) | 每个播放列表独立的显示布局与预设 | Accepted | 2026-11-09（2026-12-12 修订内置「默认分组」） | 每个播放列表独立记忆列显示 / 宽度 / 顺序 / 排序，全局预设内置「默认分组 / 标准 / 简洁 / 文件管理」且以「默认分组」为初始默认布局；排序列只需能映射到 `ColumnCatalog`，允许隐藏列排序 |
-| [ADR-006](ADR-006-settings-vs-library.md) | 配置与媒体库分离、缓存目录可配置 | Accepted | 2026-11-09 | `settings.json` 与 `library.db` 分离；默认便携到 exe 旁 `EchoGarageData`；导出配置不含媒体库内容 |
+| [ADR-006](ADR-006-settings-vs-library.md) | 配置与媒体库分离、缓存目录可配置 | Accepted | 2026-11-09（2026-12-18 增补播放时长账本） | `settings.json`、`library.db` 与 `playback-stats.json`（ADR-038）分离；默认便携到 exe 旁 `EchoGarageData`；导出配置不含媒体库内容与播放统计账本 |
 | [ADR-007](ADR-007-file-watching.md) | 文件监听与缓存失效 | Accepted | 2026-11-09 | FileSystemWatcher + 去抖，增量比对大小与修改时间；封面失效规则见 ADR-003 |
 | [ADR-008](ADR-008-single-instance-default-player.md) | 单实例与默认播放器行为 | Accepted | 2026-11-09 | 命名互斥体 + 管道转发；文件关联是可选、手动、按格式勾选的操作，只写打开方式候选，不覆盖默认处理程序 |
 | [ADR-009](ADR-009-wasapi-audio-pipeline.md) | WASAPI 音频管线 | Accepted | 2026-11-09（2026-11-22 修订 §8；2026-12-02 修订 §4；2026-12-12 修订 §1/§7） | 共享模式走混音格式；独占模式按设备格式阶梯重采样，失败临时回退共享（不改写设置并状态栏提示）；解码器为共享句柄的 `SharedAudioFileReader`（WAV/AIFF 原生 + 内置 FFmpeg 7.1.6，ADR-020 / ADR-037） |
@@ -44,6 +44,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-035](ADR-035-genre-dictionary.md) | 流派字典（设置项、优先候选与快速收录） | Accepted | 2026-12-09（2026-12-10 批准） | 流派字典存 `settings.json`（≤500 条，大小写原样）；标签页流派候选字典优先、按光标所在逗号分段匹配，只替换当前 token；流派栏 24×24 图标按钮快速收录（默认首字母大写、不强制）；多流派统一半角逗号 + 空格读写，TagLib 兼容旧分号值 |
 | [ADR-036](ADR-036-cue-single-file-album.md) | CUE 单文件专辑支持 | Accepted | 2026-12-12（2026-12-12 改用 FFmpeg；2026-12-18 增补同主干扩展名回退） | 虚拟路径 `<cue路径>\|cue:<两位分轨号>` 不改 schema；纯 Core 解析器 + 严格编码评分（UTF-8 / Shift-JIS / GBK）+ 同目录同主干无损优先扩展名回退（`.wav → .flac/.ape` 等）+ `CueSegmentReader` / `FfmpegAudioReader` 精确寻址（支持 FLAC / WAV / APE / ALAC / OGG / Opus 整轨）；支持分轨播放、波形（含离线 `.cue` 失效）、本地手动 BPM 与单轨/批量格式转换（防覆盖源整轨）；拦截直接改写整轨的标签/响度/文件操作/M3U8 导出 |
 | [ADR-037](ADR-037-ffmpeg-audio-decoder-and-formats.md) | 内置 Audio-Only LGPL FFmpeg 解码器并新增 ALAC / Opus / OGG / APE 支持 | Accepted | 2026-12-12（2026-12-12 批准） | 内置可复现构建的纯 LGPL v2.1 FFmpeg 7.1.6（win-x64，~3.18 MB，零 MinGW 运行库依赖）+ 薄 C-ABI `echogarage_ffmpeg.dll`，经自定义 `AVIOContext` 保持 ADR-020 共享句柄与样本级精确寻址，彻底移除 Windows Media Foundation；新增 ALAC / Opus / OGG / APE 解码、TagLib#（含 APEv2 / ALAC 识别 / 码率与位深补全）、文件关联与 CUE 全链路支持 |
+| [ADR-038](ADR-038-playback-duration-stats.md) | 软件级按日真实播放时长统计 | Accepted | 2026-12-18（2026-12-18 批准） | 不区分歌曲，独立存放在 `data\playback-stats.json`（按本地自然日 `yyyy-MM-dd` 记毫秒整数，与 `library.db` / 清空缓存 / 配置导入导出解耦）；挂在 `BufferedAudioSampleProvider` 有效音频帧出口无锁累加（共享/独占统一，排除暂停/跳转/欠载/协商重试/0% 静音与诊断启动），零启动 IO、空闲零唤醒、60 s 周期 + 暂停 1.5 s 防抖 + 跨零点 + 退出同步原子落盘；一期在「设置 → 关于」展示累计时长与开关 |
 
 ## 相关长期知识（KB）
 
@@ -97,3 +98,4 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - 2026-12-12：批准 ADR-005 / ADR-013 修订（内置「默认分组」预设并设为初始默认布局：按 `AlbumArtist` 升序分组、时间列右固定、标题/艺术家/时间启用次要信息 `{genre}` / `{composer}` / `{bitrate}/{sampleRate}`；内置预设扩充为「默认分组 / 标准 / 简洁 / 文件管理」且受 `ViewLayoutFactory.IsBuiltInPreset` 统一保护；「列与布局」对话框内应用预设同步应用列固定与排序；兼容旧配置不覆盖既有 `LibraryLayout`）。
 - 2026-12-12：批准 ADR-037（内置 Audio-Only LGPL v2.1 FFmpeg 7.1.6 动态库 + `echogarage_ffmpeg.dll` 取代 Windows Media Foundation，移除 `AccurateMediaFoundationReader`，新增 ALAC / Opus / OGG / APE 全链路解码、标签与 CUE 支持；同步修订 ADR-001 / ADR-009 / ADR-017 / ADR-020 / ADR-036 与 KB-001）与 ADR-015 修订（首次启动默认进度条由滑块改为波形视图，兼容既有配置）。
 - 2026-12-18：批准增补 ADR-004（SQLite schema v8 新增 `IX_tracks_Library_Folder ON tracks(IsInLibrary, IsMissing, FolderId)` 复合索引，加速文件夹曲目查询与计数）与 ADR-036 修订（CUE 声明的音频文件缺失时按无损优先顺序自动回退匹配同目录同名主干的受支持音频文件，并同步适配扫描、去重与文件监听）。
+- 2026-12-18：批准 ADR-038（软件级按日真实播放时长统计：独立 `data\playback-stats.json` 按本地自然日毫秒记账，共享/独占统一在 `BufferedAudioSampleProvider` 有效帧出口无锁累加，零启动 IO、60 s 周期 + 暂停 1.5 s 防抖 + 跨零点 + 退出同步原子落盘，一期在「设置 → 关于」展示累计值与开关）；同步补充 ADR-003 与 ADR-006 数据边界说明。
