@@ -1036,6 +1036,26 @@
         <Setter Property="LabelBrush" Value="{DynamicResource SpectrumLabelBrush}" />
     </Style>
 
+    <!-- ============ Chord timeline visualizer (ADR-039) ============ -->
+    <!-- 颜色全部来自五套主题令牌；控件本身不出现硬编码字面颜色。 -->
+    <Style TargetType="{x:Type controls:ChordTimelineView}">
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="MinHeight" Value="54" />
+        <Setter Property="SurfaceBrush" Value="{DynamicResource PanelBackgroundBrush}" />
+        <Setter Property="AltSurfaceBrush" Value="{DynamicResource PanelAltBackgroundBrush}" />
+        <Setter Property="AccentBrush" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="AccentSoftBrush" Value="{DynamicResource AccentSoftBrush}" />
+        <Setter Property="TextPrimaryBrush" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="TextSecondaryBrush" Value="{DynamicResource TextSecondaryBrush}" />
+        <Setter Property="TextMutedBrush" Value="{DynamicResource TextMutedBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+        <Setter Property="BarlineBrush" Value="{DynamicResource BorderStrongBrush}" />
+        <Setter Property="PlayheadBrush" Value="{DynamicResource WaveformPlayheadBrush}" />
+        <Setter Property="HoverBrush" Value="{DynamicResource RowHoverBrush}" />
+        <Setter Property="DisplayFontFamily" Value="{DynamicResource UiFont}" />
+    </Style>
+
     <!-- 进度区左端的形态切换按钮：与右侧顺序 / 随机按钮一致，只靠图标区分当前形态，
          不画“已启用”底色（owner 2026-11-14 反馈）。 -->
     <Style x:Key="WaveformModeToggle" TargetType="ToggleButton">

@@ -1,6 +1,6 @@
 # ADR-006：配置与媒体库分离、缓存目录可配置
 
-- 状态：已批准（Accepted，2026-11-09，owner；2026-12-18 增补独立播放时长统计账本）
+- 状态：已批准（Accepted，2026-11-09，owner；2026-12-18 增补独立播放时长统计账本；2026-12-19 增补便携外置和弦引擎目录）
 - 日期：2026-11-09
 
 ## 背景
@@ -13,6 +13,7 @@
    - 软件配置：`<exe 目录>\EchoGarageData\config\settings.json`（`JsonSettingsService`，原子写入：临时文件 + 替换）。
    - 媒体库：`<exe 目录>\EchoGarageData\data\library.db`（SQLite，WAL）。
    - 播放时长统计（2026-12-18 补充，ADR-038）：`<exe 目录>\EchoGarageData\data\playback-stats.json`（按本地自然日记录软件真实播放时长，原子写入，不随配置导入/导出夹带或覆盖，不随删库/清空缓存丢失）。
+   - 外置和弦引擎（2026-12-19 补充，ADR-039）：`<exe 目录>\EchoGarageData\data\ChordEngine\`（用户一键安装的隔离 `uv` / Python / PyTorch / BF16 模型资产，覆盖升级程序不丢失、导出配置不包含、支持设置页一键卸载）。
    - 日志：`<exe 目录>\EchoGarageData\data\Logs`，按天滚动，保留 30 天。
    - 封面缓存：默认 `<exe 目录>\EchoGarageData\data\Cache`，可在设置中修改：
      - 修改时先保存配置，再迁移已有封面文件，最后清空内存缓存；

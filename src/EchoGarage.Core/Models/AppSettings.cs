@@ -124,6 +124,9 @@ public sealed class AppSettings
     /// <summary>「正在播放」页 BPM 测量、模型与展示设置（ADR-034）。</summary>
     public BpmSettings Bpm { get; set; } = new();
 
+    /// <summary>外置高精度和弦分析引擎（镜像、空闲卸载、预分析）设置（ADR-039）。</summary>
+    public ChordEngineSettings ChordEngine { get; set; } = new();
+
     public double WindowWidth { get; set; } = 1440;
     public double WindowHeight { get; set; } = 880;
     public double? WindowLeft { get; set; }

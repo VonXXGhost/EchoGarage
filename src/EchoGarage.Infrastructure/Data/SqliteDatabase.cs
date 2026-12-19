@@ -95,6 +95,12 @@ public sealed class SqliteDatabase
         if (version < 8)
         {
             await MigrateToVersion8Async(connection, cancellationToken);
+            version = 8;
+        }
+
+        if (version < 9)
+        {
+            await MigrateToVersion9Async(connection, cancellationToken);
         }
 
         await connection.ExecuteAsync(new CommandDefinition("PRAGMA optimize;", cancellationToken: cancellationToken));
@@ -322,6 +328,31 @@ public sealed class SqliteDatabase
 
         await transaction.CommitAsync(cancellationToken);
         _logger.Info("SQLite schema migrated to version 8 (IX_tracks_Library_Folder).");
+    }
+
+    private async Task MigrateToVersion9Async(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        // ADR-039：新增独立和弦分析缓存表 track_chord_cache，存放自动和弦/调性/强拍缓存（可清理）与
+        // 用户手动调性校准 ManualKeyOverride（受保护，清空缓存不删）。
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await connection.ExecuteAsync(new CommandDefinition("""
+            CREATE TABLE IF NOT EXISTS track_chord_cache (
+                Path              TEXT NOT NULL COLLATE NOCASE PRIMARY KEY,
+                FileSize          INTEGER NOT NULL,
+                ModifiedAtUtc     TEXT NOT NULL,
+                DurationMs        INTEGER NOT NULL,
+                EngineId          TEXT NOT NULL DEFAULT '',
+                EngineVersion     INTEGER NOT NULL DEFAULT 0,
+                ChordsJson        TEXT NULL,
+                KeySegmentsJson   TEXT NULL,
+                DownbeatsJson     TEXT NULL,
+                ManualKeyOverride TEXT NULL,
+                UpdatedAtUtc      TEXT NOT NULL
+            );
+            PRAGMA user_version = 9;
+            """, transaction: transaction, cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
+        _logger.Info("SQLite schema migrated to version 9 (track_chord_cache).");
     }
 
     public Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken = default) =>

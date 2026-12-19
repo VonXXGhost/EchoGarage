@@ -13,6 +13,8 @@
 
 - 当前没有待批准的提案。
 
+2026-12-19 批准的 ADR-039（「正在播放」页和弦分析可视化、外置高精度引擎 SheetSage2 一键镜像部署与缓存持久化）与 KB-022（ACR 技术调研、SheetSage2 架构剖析、国内镜像部署与罗马数字关系大调记谱规范）已移入 `docs/adr/ADR-039-now-playing-chord-visualization.md` 与 `docs/kb/KB-022-chord-recognition-research.md`（同步补充 ADR-001 / ADR-003 / ADR-006 / ADR-023 / ADR-031 并更新索引），提案文件已删除。
+
 2026-12-19 批准的 ADR-036 修订（分轨多 FILE 型 CUE 的扫描边界与 `REM DISCNUMBER` / `CATALOG` 补充）已并入
 `docs/adr/ADR-036-cue-single-file-album.md` 并更新 `docs/adr/ADR-index.md`，提案文件已删除。
 

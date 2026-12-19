@@ -378,12 +378,17 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
                 DELETE FROM track_bpm_cache
                 WHERE Path = @newNormalized AND Path <> @oldNormalized
                   AND EXISTS (SELECT 1 FROM track_bpm_cache WHERE Path = @oldNormalized);
+                DELETE FROM track_chord_cache
+                WHERE Path = @newNormalized AND Path <> @oldNormalized
+                  AND EXISTS (SELECT 1 FROM track_chord_cache WHERE Path = @oldNormalized);
                 """,
                 new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
         }
 
-        await connection.ExecuteAsync(new CommandDefinition(
-            "UPDATE track_bpm_cache SET Path = @newNormalized WHERE Path = @oldNormalized;",
+        await connection.ExecuteAsync(new CommandDefinition("""
+            UPDATE track_bpm_cache SET Path = @newNormalized WHERE Path = @oldNormalized;
+            UPDATE track_chord_cache SET Path = @newNormalized WHERE Path = @oldNormalized;
+            """,
             new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
         await transaction.CommitAsync(cancellationToken);
         _logger.Debug($"Track path updated {oldNormalized} -> {newNormalized} (folderId={(folderId?.ToString() ?? "null")})");

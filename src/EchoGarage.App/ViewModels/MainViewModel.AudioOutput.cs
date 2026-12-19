@@ -151,6 +151,12 @@ public sealed partial class MainViewModel
         SpectrumOptions = EchoGarage.Core.Models.SpectrumOptions.From(visualization.Spectrum);
         OnPropertyChanged(nameof(ShowVisualizer));
         OnPropertyChanged(nameof(VisualizerFrameRateLimit));
+        OnPropertyChanged(nameof(EffectiveNowPlayingVisualizerKind));
+        OnPropertyChanged(nameof(ShowNowPlayingVizCard));
+        OnPropertyChanged(nameof(IsNowPlayingSpectrumVisible));
+        OnPropertyChanged(nameof(IsNowPlayingChordsVisible));
+        RefreshChordDisplayPreferences();
+        RefreshNowPlayingChords();
     }
 
     partial void OnVolumeChanged(double value)

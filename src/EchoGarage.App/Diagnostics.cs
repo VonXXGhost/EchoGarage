@@ -32,6 +32,24 @@ internal static class Diagnostics
         await Task.Delay(500);
         SaveWindowVisual(main, Path.Combine(directory, "page-now-playing.png"));
 
+        // 捕获「正在播放」页和弦进行可视化（ADR-039：演示数据，含斜杠低音与转调，不修改用户设置）
+        var prevVizKind = vm.Settings.Visualization.NowPlayingKind;
+        vm.Settings.Visualization.NowPlayingKind = NowPlayingVisualizerKind.Chords;
+        vm.RefreshVisualizer();
+        if (vm.HasCurrentTrack && !vm.IsChordEngineInstalled)
+        {
+            await main.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            await Task.Delay(250);
+            SaveWindowVisual(main, Path.Combine(directory, "page-now-playing-chords-notinstalled.png"));
+        }
+
+        vm.ApplyDiagnosticChordState(CreateDemoChordDisplayState());
+        await main.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+        await Task.Delay(350);
+        SaveWindowVisual(main, Path.Combine(directory, "page-now-playing-chords.png"));
+        vm.Settings.Visualization.NowPlayingKind = prevVizKind;
+        vm.RefreshVisualizer();
+
         if (vm.HasCurrentTrack)
         {
             main.OpenBpmPopupForDiagnostics();
@@ -122,6 +140,9 @@ internal static class Diagnostics
         var settingsPlaybackWindow = new SettingsWindow(host, vm);
         settingsPlaybackWindow.SelectPage("Playback");
         await CaptureWindowAsync(settingsPlaybackWindow, directory, "dialog-settings-playback.png", main, host.Logger);
+        var settingsPlaybackChordsWindow = new SettingsWindow(host, vm);
+        settingsPlaybackChordsWindow.OpenChordSettingsSection();
+        await CaptureWindowAsync(settingsPlaybackChordsWindow, directory, "dialog-settings-playback-chords.png", main, host.Logger);
         var settingsFilesWindow = new SettingsWindow(host, vm);
         settingsFilesWindow.SelectPage("Files");
         await CaptureWindowAsync(settingsFilesWindow, directory, "dialog-settings-files.png", main, host.Logger);
@@ -319,5 +340,51 @@ internal static class Diagnostics
                 Visit(VisualTreeHelper.GetChild(node, i), results);
             }
         }
+    }
+
+    /// <summary>生成一组包含七和弦、斜杠低音转位、真实小节线与升半音转调的演示和弦状态（供 --chords 与 --screenshot-all 验证界面渲染）。</summary>
+    internal static ChordDisplayState CreateDemoChordDisplayState()
+    {
+        var chords = new List<ChordEvent>
+        {
+            new(0, 1800, "F:maj7"),
+            new(1800, 3600, "G:maj/3"),
+            new(3600, 5400, "E:min7"),
+            new(5400, 7200, "A:min7"),
+            new(7200, 9000, "D:min7"),
+            new(9000, 10800, "F:maj/2"),
+            new(10800, 12600, "C:maj7"),
+            new(12600, 14400, "F#:hdim7"),
+            new(14400, 16200, "E:7/3"),
+            new(16200, 18000, "A:min/b7"),
+            // 转调至 D♭ Major (+1 半音)
+            new(18000, 19800, "Gb:maj7"),
+            new(19800, 21600, "Ab:maj/3"),
+            new(21600, 23400, "F:min7"),
+            new(23400, 25200, "Bb:min7"),
+            new(25200, 27000, "Eb:min7"),
+            new(27000, 28800, "Gb:maj/2"),
+            new(28800, 32400, "Db:maj7")
+        };
+        var keys = new List<KeySegment>
+        {
+            new(0, 18000, "A:minor"),
+            new(18000, 36000, "Db:major")
+        };
+        var downbeats = new List<DownbeatMarker>();
+        for (long t = 0; t <= 32400; t += 1800)
+        {
+            downbeats.Add(new DownbeatMarker(t, 4, 4));
+        }
+
+        return new ChordDisplayState(
+            HasAnalysis: true,
+            IsFromCache: true,
+            Chords: chords,
+            KeySegments: keys,
+            Downbeats: downbeats,
+            ManualKeyOverride: null,
+            EngineId: "sheetsage2-bf16",
+            DeviceDescription: "Demo");
     }
 }

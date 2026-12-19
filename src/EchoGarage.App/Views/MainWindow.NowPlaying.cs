@@ -1850,7 +1850,9 @@ public partial class MainWindow
         NowPlayingTagCardHost.Visibility = _vm.HasCurrentTrack && !hideTagCard
             ? Visibility.Visible
             : Visibility.Collapsed;
-        NowPlayingVizCard.MinHeight = shortHeight ? 60 : 120;
+        NowPlayingVizCard.MinHeight = shortHeight ? 92 : 120;
+        NowPlayingVizHeader.Visibility = size.Height < 340 ? Visibility.Collapsed : Visibility.Visible;
+        NowPlayingVizHeader.Margin = shortHeight ? new Thickness(0, 0, 0, 3) : new Thickness(0, 0, 0, 6);
 
         _host.Logger.Debug(
             $"Now-playing page metrics: size={size.Width:F0}x{size.Height:F0}, cover={cover}, vizMin={NowPlayingVizCard.MinHeight}, tagCard={NowPlayingTagCardHost.Visibility}");
@@ -1864,5 +1866,80 @@ public partial class MainWindow
         }
 
         _coverViewer = null;
+    }
+
+    // =====================================================================
+    // 「正在播放」页和弦可视化交互（ADR-039）
+    // =====================================================================
+
+    private void OnNowPlayingChordSeekRequested(object? sender, double targetSeconds)
+    {
+        if (!_vm.HasCurrentTrack)
+        {
+            return;
+        }
+
+        _vm.CommitSeek(targetSeconds);
+    }
+
+    private void OnNowPlayingChordKeyClick(object sender, RoutedEventArgs e)
+    {
+        if (!_vm.ShowChordTimelineState)
+        {
+            return;
+        }
+
+        if (ChordManualKeyCombo.Items.Count == 0)
+        {
+            foreach (var (keyValue, label) in ChordKeyHelper.ManualKeyOptions)
+            {
+                ChordManualKeyCombo.Items.Add(new ComboBoxItem { Content = label, Tag = keyValue });
+            }
+        }
+
+        var posMs = Math.Max(0L, (long)Math.Round(_vm.PositionSeconds * 1000.0));
+        var activeKey = ChordTimelineQuery.ResolveKeyAt(
+            _vm.NowPlayingChordState.KeySegments,
+            _vm.NowPlayingChordState.ManualKeyOverride,
+            posMs);
+        var targetCanon = activeKey?.CanonicalName;
+
+        ComboBoxItem? match = null;
+        foreach (var item in ChordManualKeyCombo.Items.OfType<ComboBoxItem>())
+        {
+            if (item.Tag is string tag &&
+                string.Equals(tag, targetCanon, StringComparison.OrdinalIgnoreCase))
+            {
+                match = item;
+                break;
+            }
+        }
+
+        ChordManualKeyCombo.SelectedItem = match ?? ChordManualKeyCombo.Items.OfType<ComboBoxItem>().FirstOrDefault();
+        NowPlayingChordKeyPopup.IsOpen = true;
+    }
+
+    private async void OnNowPlayingChordKeyApplyClick(object sender, RoutedEventArgs e)
+    {
+        var selectedKey = (ChordManualKeyCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+        NowPlayingChordKeyPopup.IsOpen = false;
+        if (!string.IsNullOrWhiteSpace(selectedKey))
+        {
+            await _vm.SaveNowPlayingManualKeyAsync(selectedKey);
+        }
+    }
+
+    private async void OnNowPlayingChordKeyResetClick(object sender, RoutedEventArgs e)
+    {
+        NowPlayingChordKeyPopup.IsOpen = false;
+        await _vm.SaveNowPlayingManualKeyAsync(null);
+    }
+
+    private void OnNowPlayingOpenChordSettingsClick(object sender, RoutedEventArgs e)
+    {
+        var window = new SettingsWindow(_host, _vm) { Owner = this };
+        window.OpenChordSettingsSection();
+        window.ShowDialog();
+        ApplyLayout();
     }
 }

@@ -349,11 +349,13 @@ public sealed partial class MainViewModel
         if (value)
         {
             RebuildNowPlayingPlaylist();
+            RefreshNowPlayingChords();
         }
         else
         {
             // Release row references held only for the Now Playing page list when leaving the page.
             NowPlayingPlaylistRows = [];
+            CancelChordOperations();
         }
     }
 
@@ -489,6 +491,11 @@ public sealed partial class MainViewModel
         NowPlayingPath = string.Empty;
         _nowPlayingBpmLoadedPath = null;
         ApplyNowPlayingBpmState(BpmDisplayState.Empty);
+        _nowPlayingChordTrackPath = null;
+        CancelChordOperations();
+        NowPlayingChordState = ChordDisplayState.Empty;
+        ChordErrorMessage = string.Empty;
+        UpdateNowPlayingChordHeader(0, force: true);
         NowPlayingFormatText = EmptyTagText;
         _hasOutputInfoSnapshot = false;
         _lastOutputFormat = null;
@@ -999,6 +1006,7 @@ public sealed partial class MainViewModel
     {
         CancelCts(ref _bpmLoadCts);
         CancelBpmMeasurement();
+        CancelChordOperations();
     }
 
     private void CancelBpmMeasurement()

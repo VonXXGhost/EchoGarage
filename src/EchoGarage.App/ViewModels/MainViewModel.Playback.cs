@@ -135,6 +135,10 @@ public sealed partial class MainViewModel
         {
             await PlayRowAsync(row);
         }
+        else if (File.Exists(normalized))
+        {
+            await HandleExternalFilesAsync([normalized]);
+        }
     }
 
     /// <summary>Used by the developer diagnostics to verify seek behavior without UI input.</summary>
@@ -227,6 +231,7 @@ public sealed partial class MainViewModel
         UpdateNowPlayingMetadata(row);
         BeginNowPlayingCoverLoad(row.Track);
         BeginNowPlayingBpmLoad(row.Track);
+        RefreshNowPlayingChords();
         DurationSeconds = row.Track.DurationMs / 1000.0;
         DurationText = DisplayFormatter.Duration(row.Track.DurationMs);
         PositionSeconds = 0;
@@ -1082,6 +1087,7 @@ public sealed partial class MainViewModel
 
             PositionSeconds = Math.Clamp(position.TotalSeconds, 0, Math.Max(duration.TotalSeconds, 0.1));
             PositionText = DisplayFormatter.Duration(position);
+            UpdateNowPlayingChordHeader(PositionSeconds);
         }
     }
 
@@ -1152,6 +1158,7 @@ public sealed partial class MainViewModel
         _host.Player.Seek(TimeSpan.FromSeconds(target));
         PositionSeconds = target;
         PositionText = DisplayFormatter.Duration(TimeSpan.FromSeconds(target));
+        UpdateNowPlayingChordHeader(target);
 
         if (_host.Player.TryReadPlaybackSnapshot(out var afterState, out var afterPos, out _))
         {

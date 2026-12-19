@@ -1668,17 +1668,233 @@
                             </Grid>
                         </Grid>
 
-                        <!-- 频谱可视化：复用现有 SpectrumView（与专辑面板共用同一个数据源；隐藏时不渲染）。 -->
+                        <!-- 底部可视化卡片：支持分段频谱图（ADR-023）与和弦进行（ADR-039，仅限本页、按需分析）。 -->
                         <Border x:Name="NowPlayingVizCard" Grid.Row="1" Margin="0,18,0,0" CornerRadius="12" MinHeight="120"
                                 Background="{DynamicResource PanelBackgroundBrush}"
                                 BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                                Padding="12,10,12,8"
-                                Visibility="{Binding ShowVisualizer, Converter={StaticResource BoolToVisibility}}">
-                            <controls:SpectrumView x:Name="NowPlayingPageSpectrum"
-                                                   Source="{Binding Spectrum}"
-                                                   Options="{Binding SpectrumOptions}"
-                                                   FrameRateLimit="{Binding VisualizerFrameRateLimit}"
-                                                   AutomationProperties.AutomationId="NowPlayingPageSpectrum" />
+                                Padding="12,8,12,8"
+                                Visibility="{Binding ShowNowPlayingVizCard, Converter={StaticResource BoolToVisibility}}">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+
+                                <!-- 卡片顶栏：和弦模式下显示调性校准 / 转调 / 显示偏好；右侧常驻「频谱 | 和弦」切换胶囊。 -->
+                                <Grid x:Name="NowPlayingVizHeader" Grid.Row="0" Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center"
+                                                Visibility="{Binding IsNowPlayingChordsVisible, Converter={StaticResource BoolToVisibility}}">
+                                        <Button x:Name="NowPlayingChordKeyButton"
+                                                Style="{StaticResource FlatButton}"
+                                                Padding="8,2" FontSize="11.5"
+                                                IsEnabled="{Binding ShowChordTimelineState}"
+                                                ToolTip="{Binding ChordKeyBadgeTooltip}"
+                                                Click="OnNowPlayingChordKeyClick"
+                                                AutomationProperties.AutomationId="NowPlayingChordKeyButton">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock Text="Key " Foreground="{DynamicResource TextMutedBrush}" FontSize="11" />
+                                                <TextBlock Text="{Binding NowPlayingChordKeyText}"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                <TextBlock Text=" ▾" Margin="2,0,0,0" FontSize="10"
+                                                           Foreground="{DynamicResource TextMutedBrush}" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <Popup x:Name="NowPlayingChordKeyPopup"
+                                               PlacementTarget="{Binding ElementName=NowPlayingChordKeyButton}"
+                                               Placement="Top" VerticalOffset="-6"
+                                               StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+                                            <Grid Margin="10,10,10,12">
+                                                <Border Background="{DynamicResource PopupBackgroundBrush}"
+                                                        BorderBrush="{DynamicResource BorderStrongBrush}"
+                                                        BorderThickness="1" CornerRadius="10" Padding="12,10"
+                                                        Width="280" Effect="{StaticResource PopupShadow}">
+                                                    <StackPanel>
+                                                        <TextBlock Text="校准主调（罗马数字按关系大调记级）"
+                                                                   FontSize="12" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                        <TextBlock Text="手动校准仅保存于本地缓存，清空分析缓存时会保留。"
+                                                                   FontSize="10.5" Margin="0,3,0,8" TextWrapping="Wrap"
+                                                                   Foreground="{DynamicResource TextMutedBrush}" />
+                                                        <ComboBox x:Name="ChordManualKeyCombo" Margin="0,0,0,10" />
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <Button Grid.Column="0" Content="恢复自动识别"
+                                                                    Style="{StaticResource FlatButton}"
+                                                                    HorizontalAlignment="Left" Padding="8,4" FontSize="11.5"
+                                                                    Click="OnNowPlayingChordKeyResetClick" />
+                                                            <Button Grid.Column="1" Content="应用"
+                                                                    Style="{StaticResource AccentButton}"
+                                                                    Padding="14,4" FontSize="11.5"
+                                                                    Click="OnNowPlayingChordKeyApplyClick" />
+                                                        </Grid>
+                                                    </StackPanel>
+                                                </Border>
+                                            </Grid>
+                                        </Popup>
+
+                                        <Border Margin="6,0,0,0" Padding="6,2" CornerRadius="5"
+                                                Background="{DynamicResource AccentSoftBrush}"
+                                                BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1"
+                                                ToolTip="{Binding NowPlayingChordModulationTooltip}"
+                                                Visibility="{Binding HasNowPlayingChordModulation, Converter={StaticResource BoolToVisibility}}">
+                                            <TextBlock Text="{Binding NowPlayingChordModulationBadge}"
+                                                       FontSize="10.5" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource AccentBrush}" />
+                                        </Border>
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,8,0"
+                                                    Visibility="{Binding ShowChordTimelineState, Converter={StaticResource BoolToVisibility}}">
+                                            <Button Content="{Binding ChordSimplifiedToggleText}"
+                                                    Style="{StaticResource FlatButton}"
+                                                    Padding="7,2" FontSize="11" Margin="0,0,4,0"
+                                                    ToolTip="切换完整和弦（含 9/11/13 延伸音）与精简显示（零重算）"
+                                                    Command="{Binding ToggleChordSimplifiedCommand}" />
+                                            <Button Content="{Binding ChordPrimaryToggleText}"
+                                                    Style="{StaticResource FlatButton}"
+                                                    Padding="7,2" FontSize="11" Margin="0,0,4,0"
+                                                    ToolTip="互换经典音名与关系大调罗马数字的上下主副显示顺序"
+                                                    Command="{Binding ToggleChordPrimaryLineCommand}" />
+                                            <Button Content="重测"
+                                                    Style="{StaticResource FlatButton}"
+                                                    Padding="7,2" FontSize="11"
+                                                    ToolTip="重新使用 SheetSage2 分析当前曲目的和弦与调性"
+                                                    Command="{Binding RetryCurrentChordAnalysisCommand}" />
+                                        </StackPanel>
+
+                                        <Border Background="{DynamicResource PanelAltBackgroundBrush}"
+                                                BorderBrush="{DynamicResource BorderBrush}"
+                                                BorderThickness="1" CornerRadius="6" Padding="2">
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button Content="频谱" Padding="8,2" FontSize="11" Cursor="Hand"
+                                                        Command="{Binding SwitchNowPlayingToSpectrumCommand}"
+                                                        AutomationProperties.AutomationId="NowPlayingVizSwitchSpectrum">
+                                                    <Button.Style>
+                                                        <Style TargetType="Button" BasedOn="{StaticResource FlatButton}">
+                                                            <Setter Property="BorderThickness" Value="0" />
+                                                            <Setter Property="Background" Value="Transparent" />
+                                                            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsNowPlayingSpectrumVisible}" Value="True">
+                                                                    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+                                                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+                                                                    <Setter Property="FontWeight" Value="SemiBold" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Button.Style>
+                                                </Button>
+                                                <Button Content="和弦" Padding="8,2" FontSize="11" Cursor="Hand"
+                                                        Command="{Binding SwitchNowPlayingToChordsCommand}"
+                                                        AutomationProperties.AutomationId="NowPlayingVizSwitchChords">
+                                                    <Button.Style>
+                                                        <Style TargetType="Button" BasedOn="{StaticResource FlatButton}">
+                                                            <Setter Property="BorderThickness" Value="0" />
+                                                            <Setter Property="Background" Value="Transparent" />
+                                                            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsNowPlayingChordsVisible}" Value="True">
+                                                                    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+                                                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+                                                                    <Setter Property="FontWeight" Value="SemiBold" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Button.Style>
+                                                </Button>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- 频谱可视化（与专辑面板共用数据源，隐藏时不渲染） -->
+                                <controls:SpectrumView x:Name="NowPlayingPageSpectrum" Grid.Row="1"
+                                                       Source="{Binding Spectrum}"
+                                                       Options="{Binding SpectrumOptions}"
+                                                       FrameRateLimit="{Binding VisualizerFrameRateLimit}"
+                                                       Visibility="{Binding IsNowPlayingSpectrumVisible, Converter={StaticResource BoolToVisibility}}"
+                                                       AutomationProperties.AutomationId="NowPlayingPageSpectrum" />
+
+                                <!-- 和弦进行可视化（ADR-039，仅限本页、按需分析） -->
+                                <Grid x:Name="NowPlayingChordHost" Grid.Row="1"
+                                      Visibility="{Binding IsNowPlayingChordsVisible, Converter={StaticResource BoolToVisibility}}">
+                                    <controls:ChordTimelineView x:Name="NowPlayingChordTimeline"
+                                                                ChordState="{Binding NowPlayingChordState}"
+                                                                DisplaySettings="{Binding ChordDisplaySettingsSnapshot}"
+                                                                PositionSeconds="{Binding PositionSeconds}"
+                                                                IsPlaying="{Binding IsPlaying}"
+                                                                FrameRateLimit="{Binding VisualizerFrameRateLimit}"
+                                                                SeekRequested="OnNowPlayingChordSeekRequested"
+                                                                Visibility="{Binding ShowChordTimelineState, Converter={StaticResource BoolToVisibility}}"
+                                                                AutomationProperties.AutomationId="NowPlayingChordTimeline" />
+
+                                    <!-- 未安装外置高精度引擎时的温和引导 -->
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                Visibility="{Binding ShowChordNotInstalledState, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock Text="尚未安装高精度和弦引擎（SheetSage2 · 推荐 NVIDIA 独显）"
+                                                   HorizontalAlignment="Center" FontSize="12.5" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}" />
+                                        <TextBlock Text="仅在设置页一键隔离安装（支持国内镜像），不内置低精度模型，未开启时零开销。"
+                                                   HorizontalAlignment="Center" FontSize="11" Margin="0,4,0,10"
+                                                   Foreground="{DynamicResource TextMutedBrush}" />
+                                        <Button Content="前往设置一键安装" Style="{StaticResource AccentButton}"
+                                                HorizontalAlignment="Center" Padding="14,5" FontSize="11.5"
+                                                Click="OnNowPlayingOpenChordSettingsClick"
+                                                AutomationProperties.AutomationId="NowPlayingInstallChordEngineButton" />
+                                    </StackPanel>
+
+                                    <!-- 后台分析进度态 -->
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Width="360"
+                                                Visibility="{Binding ShowChordLoadingState, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock Text="{Binding ChordAnalysisStageText}"
+                                                   HorizontalAlignment="Center" FontSize="12"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <ProgressBar Minimum="0" Maximum="1" Height="6" Margin="0,8,0,8"
+                                                     Value="{Binding ChordAnalysisProgress}"
+                                                     Foreground="{DynamicResource AccentBrush}"
+                                                     Background="{DynamicResource ProgressTrackBrush}"
+                                                     BorderThickness="0" />
+                                        <Button Content="取消分析" Style="{StaticResource FlatButton}"
+                                                HorizontalAlignment="Center" Padding="10,3" FontSize="11"
+                                                Command="{Binding CancelCurrentChordAnalysisCommand}" />
+                                    </StackPanel>
+
+                                    <!-- 可恢复错误态 -->
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460"
+                                                Visibility="{Binding ShowChordErrorState, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock Text="{Binding ChordErrorMessage}"
+                                                   HorizontalAlignment="Center" TextAlignment="Center"
+                                                   TextWrapping="Wrap" FontSize="12"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0">
+                                            <Button Content="重试" Style="{StaticResource SecondaryButton}"
+                                                    Padding="12,4" FontSize="11.5" Margin="0,0,8,0"
+                                                    Command="{Binding RetryCurrentChordAnalysisCommand}" />
+                                            <Button Content="引擎设置" Style="{StaticResource FlatButton}"
+                                                    Padding="10,4" FontSize="11.5"
+                                                    Click="OnNowPlayingOpenChordSettingsClick" />
+                                        </StackPanel>
+                                    </StackPanel>
+
+                                    <!-- 未播放占位 -->
+                                    <TextBlock Text="播放歌曲后将在此显示经典与罗马数字（关系大调）和弦进行"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="12" Foreground="{DynamicResource TextMutedBrush}"
+                                               Visibility="{Binding ShowChordIdleEmptyState, Converter={StaticResource BoolToVisibility}}" />
+                                </Grid>
+                            </Grid>
                         </Border>
                     </Grid>
                 </Grid>

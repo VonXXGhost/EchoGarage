@@ -372,6 +372,7 @@ public partial class SettingsWindow
         try
         {
             SelectComboTag(VisualizerKindBox, visualization.Kind.ToString());
+            SelectComboTag(NowPlayingVisualizerKindBox, visualization.NowPlayingKind.ToString());
             SelectComboTag(VisualizerFrameRateBox, visualization.FrameRateLimit.ToString());
             SelectComboNearest(SpectrumBandBox, spectrum.BandCount);
             SelectComboNearest(SpectrumFftBox, spectrum.FftSize);
@@ -408,6 +409,7 @@ public partial class SettingsWindow
         var spectrum = visualization.Spectrum;
 
         visualization.Kind = ReadEnumTag(VisualizerKindBox, VisualizerKind.Spectrum);
+        visualization.NowPlayingKind = ReadEnumTag(NowPlayingVisualizerKindBox, NowPlayingVisualizerKind.FollowGlobal);
         visualization.FrameRateLimit = ReadEnumTag(VisualizerFrameRateBox, VisualizerFrameRate.Unlimited);
         spectrum.BandCount = ReadIntTag(SpectrumBandBox, spectrum.BandCount);
         spectrum.FftSize = ReadIntTag(SpectrumFftBox, spectrum.FftSize);
@@ -434,6 +436,7 @@ public partial class SettingsWindow
     {
         _host.Settings.Current.Visualization = new VisualizationSettings();
         PopulateVisualizer();
+        PopulateChordSettings();
         _vm.RefreshVisualizer();
         SaveSettings();
     }

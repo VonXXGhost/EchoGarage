@@ -169,6 +169,30 @@ public partial class App : Application
                 window.SaveScreenshot(visualizerScreenshot);
             }
 
+            var chordsIndex = Array.FindIndex(e.Args,
+                a => string.Equals(a, "--chords", StringComparison.OrdinalIgnoreCase));
+            if (chordsIndex >= 0 && chordsIndex + 2 < e.Args.Length)
+            {
+                // ADR-039 诊断开关：--chords <音频文件> <png>
+                // 在「正在播放」页切换到和弦可视化，注入/展示和弦与转调时间轴并截图，不修改用户配置。
+                var chordFile = e.Args[chordsIndex + 1];
+                var chordScreenshot = e.Args[chordsIndex + 2];
+                await window.ViewModel.PlayPathForDiagnosticsAsync(chordFile);
+                window.ViewModel.IsNowPlayingPageActive = true;
+                var prevKind = window.ViewModel.Settings.Visualization.NowPlayingKind;
+                window.ViewModel.Settings.Visualization.NowPlayingKind = NowPlayingVisualizerKind.Chords;
+                window.ViewModel.RefreshVisualizer();
+                if (!window.ViewModel.NowPlayingChordState.HasAnalysis)
+                {
+                    window.ViewModel.ApplyDiagnosticChordState(Diagnostics.CreateDemoChordDisplayState());
+                }
+
+                window.ViewModel.SeekForDiagnostics(14.8);
+                await Task.Delay(500);
+                window.SaveScreenshot(chordScreenshot);
+                window.ViewModel.Settings.Visualization.NowPlayingKind = prevKind;
+            }
+
             Host.Logger.Info($"Startup complete in {Timeline.ElapsedSinceStart.TotalMilliseconds:F0} ms " +
                              $"(window shown at {Timeline.ElapsedAt("window-shown").TotalMilliseconds:F0} ms).");
 
@@ -251,7 +275,8 @@ public partial class App : Application
         HasSwitch(args, "--screenshot") ||
         HasSwitch(args, "--screenshot-all") ||
         HasSwitch(args, "--waveform") ||
-        HasSwitch(args, "--visualizer");
+        HasSwitch(args, "--visualizer") ||
+        HasSwitch(args, "--chords");
 
     private static bool HasSwitch(string[] args, string name) =>
         Array.Exists(args, a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase));

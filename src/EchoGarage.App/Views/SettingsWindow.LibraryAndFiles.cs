@@ -267,6 +267,7 @@ public partial class SettingsWindow
             cover: true,
             waveform: false,
             bpm: false,
+            chords: false,
             prompt: "清空封面缓存",
             detail: "删除后滚动列表时会重新解码并写入新的封面缓存。",
             done: "封面缓存已清空，滚动列表时会重新生成。");
@@ -278,6 +279,7 @@ public partial class SettingsWindow
             cover: false,
             waveform: true,
             bpm: false,
+            chords: false,
             prompt: "清空波形缓存",
             detail: "删除后再次播放歌曲时会重新分析波形（每首约 0.3–1 秒后台任务）。",
             done: "波形缓存已清空，重新播放时会重新分析。");
@@ -289,9 +291,22 @@ public partial class SettingsWindow
             cover: false,
             waveform: false,
             bpm: true,
+            chords: false,
             prompt: "清空 BPM 测量缓存",
             detail: "仅删除算法自动测量的 BPM 缓存，你手动修正过的 BPM 记录会完整保留。",
             done: "BPM 测量缓存已清空（手动修正记录已保留）。");
+    }
+
+    private async void OnClearChordCache(object sender, RoutedEventArgs e)
+    {
+        await ClearCacheSafeAsync(
+            cover: false,
+            waveform: false,
+            bpm: false,
+            chords: true,
+            prompt: "清空和弦分析缓存",
+            detail: "仅删除自动分析生成的和弦与调性缓存，你手动校准过的主调记录会完整保留。",
+            done: "和弦分析缓存已清空（手动调性校准已保留）。");
     }
 
     private async void OnClearAllCaches(object sender, RoutedEventArgs e)
@@ -300,16 +315,17 @@ public partial class SettingsWindow
             cover: true,
             waveform: true,
             bpm: true,
+            chords: true,
             prompt: "清空全部缓存",
-            detail: "封面、波形及 BPM 自动测量缓存都会被清空；手动修正过的 BPM、媒体库与设置不受影响。",
-            done: "封面、波形与 BPM 测量缓存已清空。");
+            detail: "封面、波形、BPM 与和弦自动分析缓存都会被清空；手动修正过的 BPM、手动调性校准、外置引擎本体、媒体库与设置不受影响。",
+            done: "封面、波形、BPM 与和弦分析缓存已清空。");
     }
 
-    private async Task ClearCacheSafeAsync(bool cover, bool waveform, bool bpm, string prompt, string detail, string done)
+    private async Task ClearCacheSafeAsync(bool cover, bool waveform, bool bpm, bool chords, string prompt, string detail, string done)
     {
         try
         {
-            await ClearCacheAsync(cover, waveform, bpm, prompt, detail, done);
+            await ClearCacheAsync(cover, waveform, bpm, chords, prompt, detail, done);
         }
         catch (Exception ex)
         {
@@ -318,7 +334,7 @@ public partial class SettingsWindow
         }
     }
 
-    private async Task ClearCacheAsync(bool cover, bool waveform, bool bpm, string prompt, string detail, string done)
+    private async Task ClearCacheAsync(bool cover, bool waveform, bool bpm, bool chords, string prompt, string detail, string done)
     {
         if ((cover || waveform) && !EnsureCacheDirectoryApplied())
         {
@@ -333,6 +349,7 @@ public partial class SettingsWindow
         }
 
         var bpmStats = bpm ? await _host.Bpm.GetCacheStatsAsync() : new BpmCacheStats(0, 0, 0);
+        var chordStats = chords ? await _host.Chords.GetCacheStatsAsync() : new ChordCacheStats(0, 0, 0);
         if (_closed)
         {
             return;
@@ -347,6 +364,11 @@ public partial class SettingsWindow
         if (bpm)
         {
             summaryParts.Add($"{bpmStats.MeasuredCount} 条 BPM 测量记录");
+        }
+
+        if (chords)
+        {
+            summaryParts.Add($"{chordStats.AnalyzedCount} 首和弦分析记录");
         }
 
         var countText = string.Join("，", summaryParts);
@@ -375,6 +397,12 @@ public partial class SettingsWindow
             {
                 await _host.Bpm.ClearMeasuredCacheAsync();
                 _vm.RefreshNowPlayingBpmDisplay(reloadFromStore: true);
+            }
+
+            if (chords)
+            {
+                await _host.Chords.ClearAnalysisCacheAsync();
+                _vm.RefreshChordEngineState(reloadCurrentTrack: true);
             }
 
             CacheStatusText.Text = done;
@@ -431,6 +459,17 @@ public partial class SettingsWindow
                 _host.Logger.Debug($"BPM cache count failed: {ex.Message}");
             }
 
+            var chordAnalyzed = 0;
+            try
+            {
+                var chordStats = await _host.Chords.GetCacheStatsAsync();
+                chordAnalyzed = chordStats.AnalyzedCount;
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Debug($"Chord cache count failed: {ex.Message}");
+            }
+
             if (_closed || !ClearCacheMenu.IsOpen)
             {
                 return;
@@ -439,7 +478,8 @@ public partial class SettingsWindow
             ClearCoverCacheItem.Header = $"清空封面缓存（{coverFiles} 个文件）";
             ClearWaveformCacheItem.Header = $"清空波形缓存（{waveformFiles} 个文件）";
             ClearBpmCacheItem.Header = $"清空 BPM 测量缓存（{bpmMeasured} 条记录）";
-            ClearAllCachesItem.Header = $"清空全部缓存（{coverFiles + waveformFiles} 个文件，{bpmMeasured} 条 BPM）";
+            ClearChordCacheItem.Header = $"清空和弦分析缓存（{chordAnalyzed} 首）";
+            ClearAllCachesItem.Header = $"清空全部缓存（{coverFiles + waveformFiles} 个文件，{bpmMeasured} 条 BPM，{chordAnalyzed} 首和弦）";
         }
         catch (Exception ex)
         {

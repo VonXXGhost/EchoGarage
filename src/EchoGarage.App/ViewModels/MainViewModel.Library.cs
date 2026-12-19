@@ -2235,6 +2235,15 @@ public sealed partial class MainViewModel
                         {
                             _host.Logger.Warn($"Removing BPM cache for deleted files failed: {ex.Message}");
                         }
+
+                        try
+                        {
+                            await _host.ChordCache.DeletePathsAsync(deleted);
+                        }
+                        catch (Exception ex)
+                        {
+                            _host.Logger.Warn($"Removing chord cache for deleted files failed: {ex.Message}");
+                        }
                     });
                 }
                 finally

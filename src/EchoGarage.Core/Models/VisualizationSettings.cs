@@ -146,6 +146,13 @@ public sealed class VisualizationSettings
     public VisualizerKind Kind { get; set; } = VisualizerKind.Spectrum;
 
     /// <summary>
+    /// 「正在播放」页底部可视化卡片的独立形态（ADR-039）。默认 <see cref="NowPlayingVisualizerKind.FollowGlobal"/>
+    /// 保持既有行为；选为 <see cref="NowPlayingVisualizerKind.Chords"/> 时仅在「正在播放」页启用和弦分析与显示，
+    /// 播放列表页右侧窄栏仍按 <see cref="Kind"/> 工作。
+    /// </summary>
+    public NowPlayingVisualizerKind NowPlayingKind { get; set; } = NowPlayingVisualizerKind.FollowGlobal;
+
+    /// <summary>
     /// 渲染帧率上限（ADR-023（A1 修订））。默认不限制，保持加入该选项前的行为；
     /// 挂在可视化级别而不是 <see cref="SpectrumSettings"/> 上，因为限制的是渲染循环而不是频谱分析参数，
     /// 后续其它可视化形态可以复用同一个上限。
@@ -155,14 +162,30 @@ public sealed class VisualizationSettings
     /// <summary>分段频谱图参数（切换形态时保留，切回来不丢）。</summary>
     public SpectrumSettings Spectrum { get; set; } = new();
 
+    /// <summary>「正在播放」页和弦可视化显示参数（切换形态时保留，ADR-039）。</summary>
+    public ChordDisplaySettings Chords { get; set; } = new();
+
+    /// <summary>解析「正在播放」页当前实际生效的可视化形态（将 <see cref="NowPlayingVisualizerKind.FollowGlobal"/> 映射到全局设置）。</summary>
+    public NowPlayingVisualizerKind ResolveNowPlayingKind() => NowPlayingKind switch
+    {
+        NowPlayingVisualizerKind.FollowGlobal => Kind == VisualizerKind.Spectrum
+            ? NowPlayingVisualizerKind.Spectrum
+            : NowPlayingVisualizerKind.None,
+        NowPlayingVisualizerKind.Spectrum => NowPlayingVisualizerKind.Spectrum,
+        NowPlayingVisualizerKind.Chords => NowPlayingVisualizerKind.Chords,
+        _ => NowPlayingVisualizerKind.None
+    };
+
     public VisualizationSettings Clone() => new()
     {
         Kind = Kind,
+        NowPlayingKind = NowPlayingKind,
         FrameRateLimit = FrameRateLimit,
-        Spectrum = Spectrum.Clone()
+        Spectrum = Spectrum.Clone(),
+        Chords = Chords.Clone()
     };
 
-    /// <summary>校验并规范化；未知形态回退为频谱图，未知帧率上限回退为不限制，频谱参数交给 <see cref="SpectrumSettings.Normalize"/>。</summary>
+    /// <summary>校验并规范化；未知形态回退为频谱图，未知帧率上限回退为不限制，频谱与和弦参数分别规范化。</summary>
     public static VisualizationSettings Normalize(VisualizationSettings? settings)
     {
         var result = settings ?? new VisualizationSettings();
@@ -171,12 +194,18 @@ public sealed class VisualizationSettings
             result.Kind = VisualizerKind.Spectrum;
         }
 
+        if (!Enum.IsDefined(result.NowPlayingKind))
+        {
+            result.NowPlayingKind = NowPlayingVisualizerKind.FollowGlobal;
+        }
+
         if (!Enum.IsDefined(result.FrameRateLimit))
         {
             result.FrameRateLimit = VisualizerFrameRate.Unlimited;
         }
 
         result.Spectrum = SpectrumSettings.Normalize(result.Spectrum);
+        result.Chords = ChordDisplaySettings.Normalize(result.Chords);
         return result;
     }
 }

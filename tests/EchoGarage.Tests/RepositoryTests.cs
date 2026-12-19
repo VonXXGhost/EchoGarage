@@ -109,7 +109,7 @@ public sealed class RepositoryTests : IDisposable
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
         var version = Convert.ToInt64(await versionCommand.ExecuteScalarAsync());
-        Assert.Equal(8, version);
+        Assert.Equal(9, version);
 
         await using var legacy = upgraded.CreateCommand();
         legacy.CommandText = "SELECT Composer, DurationMs FROM tracks WHERE Path = 'old/one.wav';";
@@ -162,7 +162,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
-        Assert.Equal(8, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
+        Assert.Equal(9, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
 
         await using var legacy = upgraded.CreateCommand();
         legacy.CommandText = "SELECT Composer, DurationMs FROM tracks WHERE Path = 'old/two.wav';";
@@ -222,7 +222,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCommand = upgraded.CreateCommand();
         versionCommand.CommandText = "PRAGMA user_version;";
-        Assert.Equal(8, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
+        Assert.Equal(9, Convert.ToInt64(await versionCommand.ExecuteScalarAsync()));
 
         await using var rows = upgraded.CreateCommand();
         rows.CommandText = "SELECT Path, DurationMs FROM tracks ORDER BY Path;";
@@ -918,7 +918,7 @@ public sealed class RepositoryTests : IDisposable
         await using var connection = await _database.OpenConnectionAsync();
         await using var versionCmd = connection.CreateCommand();
         versionCmd.CommandText = "PRAGMA user_version;";
-        Assert.Equal(8L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+        Assert.Equal(9L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
 
         await using var indexCmd = connection.CreateCommand();
         indexCmd.CommandText =
@@ -1006,7 +1006,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCmd = upgraded.CreateCommand();
         versionCmd.CommandText = "PRAGMA user_version;";
-        Assert.Equal(8L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+        Assert.Equal(9L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
 
         await using var indexCmd = upgraded.CreateCommand();
         indexCmd.CommandText =
@@ -1088,7 +1088,7 @@ public sealed class RepositoryTests : IDisposable
         await upgraded.OpenAsync();
         await using var versionCmd = upgraded.CreateCommand();
         versionCmd.CommandText = "PRAGMA user_version;";
-        Assert.Equal(8L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
+        Assert.Equal(9L, Convert.ToInt64(await versionCmd.ExecuteScalarAsync()));
 
         await using var indexCmd = upgraded.CreateCommand();
         indexCmd.CommandText =

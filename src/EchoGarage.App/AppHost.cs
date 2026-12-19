@@ -5,6 +5,7 @@ using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
 using EchoGarage.Infrastructure.Audio;
 using EchoGarage.Infrastructure.Caching;
+using EchoGarage.Infrastructure.Chords;
 using EchoGarage.Infrastructure.Configuration;
 using EchoGarage.Infrastructure.Conversion;
 using EchoGarage.Infrastructure.Cue;
@@ -79,6 +80,36 @@ public sealed class AppHost : IAsyncDisposable
             Settings,
             _webTagHttpFactory,
             Logger);
+
+        // ADR-039：外置高精度和弦分析引擎（SheetSage2）与 SQLite v9 缓存；构造时不启子进程、零启动开销。
+        ChordCache = new SqliteChordCache(Database, Logger);
+        var chordWorkerLocator = new ChordWorkerLocator();
+        SheetSage2WorkerHost? chordWorkerHost = null;
+        var chordEngine = new SheetSage2EngineManager(
+            Paths,
+            chordWorkerLocator,
+            () => Settings.Current.ChordEngine,
+            () => Settings.Current.Network,
+            _webTagHttpFactory,
+            Logger,
+            beforeUninstallAsync: ct => chordWorkerHost is not null ? chordWorkerHost.UnloadAsync(ct) : Task.CompletedTask);
+        chordWorkerHost = new SheetSage2WorkerHost(
+            () =>
+            {
+                var status = chordEngine.GetStatus();
+                var script = chordWorkerLocator.ResolveWorkerScript();
+                return status.IsInstalled &&
+                       !string.IsNullOrEmpty(status.PythonExecutablePath) &&
+                       !string.IsNullOrEmpty(script) &&
+                       !string.IsNullOrEmpty(status.ModelDirectory)
+                    ? (status.PythonExecutablePath, script, status.ModelDirectory)
+                    : null;
+            },
+            () => Settings.Current.ChordEngine.IdleUnloadSeconds,
+            Logger);
+        ChordEngine = chordEngine;
+        var chordAnalyzer = new SheetSage2ChordAnalyzer(Paths, chordWorkerHost, Logger, CueSheets);
+        Chords = new ChordService(chordAnalyzer, ChordCache, Logger, Media);
     }
 
     public AppPaths Paths { get; }
@@ -101,6 +132,12 @@ public sealed class AppHost : IAsyncDisposable
     public IBpmCache BpmCache { get; }
     /// <summary>Beat This! ONNX/DirectML BPM 测量与标签写回服务（ADR-034，按需懒加载）。</summary>
     public IBpmService Bpm { get; }
+    /// <summary>SQLite track_chord_cache 持久化缓存（ADR-039，schema v9）。</summary>
+    public IChordCache ChordCache { get; }
+    /// <summary>外置高精度和弦引擎（SheetSage2）一键镜像安装、验证与卸载管理器（ADR-039）。</summary>
+    public IChordEngineManager ChordEngine { get; }
+    /// <summary>「正在播放」页和弦查询、按需分析与手动调性校准服务（ADR-039，仅在显示时触发）。</summary>
+    public IChordService Chords { get; }
     public ILibraryScanner Scanner { get; }
     public IFileWatcherService Watcher { get; }
     /// <summary>按本地自然日独立记录的软件真实播放时长统计服务。</summary>
@@ -484,6 +521,7 @@ public sealed class AppHost : IAsyncDisposable
 
         SafeDispose(nameof(PlaybackStats), PlaybackStats);
         SafeDispose(nameof(Bpm), Bpm);
+        SafeDispose(nameof(Chords), Chords);
         SafeDispose(nameof(Spectrum), _spectrumAnalyzer);
         SafeDispose(nameof(CoverImages), CoverImages);
 

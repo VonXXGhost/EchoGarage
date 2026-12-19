@@ -435,6 +435,7 @@ public sealed class JsonSettingsService : ISettingsService
         settings.WebTags = WebTagSettings.Normalize(settings.WebTags);
         settings.Visualization = VisualizationSettings.Normalize(settings.Visualization);
         settings.Bpm = BpmSettings.Normalize(settings.Bpm);
+        settings.ChordEngine = ChordEngineSettings.Normalize(settings.ChordEngine);
 
         var builtIns = ViewLayoutFactory.CreateBuiltInPresets();
         foreach (var builtIn in builtIns)

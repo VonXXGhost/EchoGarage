@@ -72,6 +72,7 @@ public partial class SettingsWindow : ThemedWindow
         UpdateAssociationStatus();
         PopulateWebTagSettings();
         PopulateVisualizer();
+        PopulateChordSettings();
         PopulateGenreDictionary();
         PopulateTagNormalizationRules();
         SelectDefaultSettingsPage();
@@ -91,7 +92,7 @@ public partial class SettingsWindow : ThemedWindow
             }
         }
 
-        var version = assembly.GetName().Version?.ToString(3) ?? "1.0.1";
+        var version = assembly.GetName().Version?.ToString(3) ?? "1.1.0";
         return $"EchoGarage v{version}";
     }
 
@@ -520,6 +521,7 @@ public partial class SettingsWindow : ThemedWindow
     protected override void OnClosed(EventArgs e)
     {
         _closed = true;
+        CancelChordEngineInstallOnClose();
         _playbackStatsTimer.Stop();
         _windowCts.Cancel();
         _windowCts.Dispose();

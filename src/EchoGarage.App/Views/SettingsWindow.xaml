@@ -217,6 +217,22 @@
                                     <ColumnDefinition Width="90" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="正在播放页" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ComboBox x:Name="NowPlayingVisualizerKindBox" Grid.Column="1" Width="220" HorizontalAlignment="Left"
+                                          SelectionChanged="OnVisualizerComboChanged">
+                                    <ComboBoxItem Content="跟随全局可视化（默认）" Tag="FollowGlobal" />
+                                    <ComboBoxItem Content="分段频谱图" Tag="Spectrum" />
+                                    <ComboBoxItem Content="和弦进行（经典 + 罗马数字）" Tag="Chords" />
+                                    <ComboBoxItem Content="关闭" Tag="None" />
+                                </ComboBox>
+                            </Grid>
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="90" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="帧率上限" VerticalAlignment="Center"
                                            Foreground="{DynamicResource TextSecondaryBrush}" />
                                 <ComboBox x:Name="VisualizerFrameRateBox" Grid.Column="1" Width="200" HorizontalAlignment="Left"
@@ -401,6 +417,191 @@
                                     Margin="0,12,0,0" Click="OnResetVisualizerSettings" />
                         </StackPanel>
                     </Border>
+
+                    <!-- Chord visualization & external SheetSage2 engine (ADR-039) -->
+                    <TextBlock x:Name="ChordEngineSectionHeader" Text="和弦分析与外置引擎（SheetSage2）"
+                               Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                    <Border Background="{DynamicResource PanelBackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="6" Padding="14">
+                        <StackPanel>
+                            <TextBlock Text="仅限「正在播放」页启用和弦可视化时按需分析；本体不内置低精度模型，未开启时零内存与零显存开销。数字模式默认采用罗马数字并按关系大调记级。"
+                                       Foreground="{DynamicResource TextMutedBrush}" FontSize="11" TextWrapping="Wrap" />
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="100" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="主行显示" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ComboBox x:Name="ChordPrimaryLineBox" Grid.Column="1" Width="220" HorizontalAlignment="Left"
+                                          SelectionChanged="OnChordDisplayComboChanged">
+                                    <ComboBoxItem Content="经典音名优先（默认）" Tag="ClassicFirst" />
+                                    <ComboBoxItem Content="罗马数字优先" Tag="RomanFirst" />
+                                </ComboBox>
+                            </Grid>
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="100" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="罗马数字风格" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ComboBox x:Name="ChordRomanStyleBox" Grid.Column="1" Width="340" HorizontalAlignment="Left"
+                                          SelectionChanged="OnChordDisplayComboChanged">
+                                    <ComboBoxItem Content="日系 / ChordTube（大写：IIm7 · VIm7，默认）" Tag="JapaneseUppercase" />
+                                    <ComboBoxItem Content="欧美大小写风格（ii7 · vi7 · #ivø7）" Tag="WesternCase" />
+                                </ComboBox>
+                            </Grid>
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="100" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="和弦粒度" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ComboBox x:Name="ChordDetailBox" Grid.Column="1" Width="340" HorizontalAlignment="Left"
+                                          SelectionChanged="OnChordDisplayComboChanged">
+                                    <ComboBoxItem Content="完整（含 9/11/13 扩展音与转位，默认）" Tag="Full" />
+                                    <ComboBoxItem Content="精简（折叠高阶扩展音，保留七和弦与转位）" Tag="Simplified" />
+                                </ComboBox>
+                            </Grid>
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="100" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="空闲释放显存" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ComboBox x:Name="ChordIdleUnloadBox" Grid.Column="1" Width="220" HorizontalAlignment="Left"
+                                          SelectionChanged="OnChordEngineOptionChanged">
+                                    <ComboBoxItem Content="分析完立即退出释放" Tag="0" />
+                                    <ComboBoxItem Content="空闲 60 秒后退出（默认）" Tag="60" />
+                                    <ComboBoxItem Content="空闲 300 秒后退出" Tag="300" />
+                                </ComboBox>
+                            </Grid>
+
+                            <CheckBox x:Name="ChordPreAnalyzeNextCheck" Margin="0,10,0,0"
+                                      Content="「正在播放」页处于和弦模式时，自动在后台预分析播放队列下一首"
+                                      Checked="OnChordEngineToggleChanged" Unchecked="OnChordEngineToggleChanged" />
+
+                            <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,14,0,12" />
+
+                            <TextBlock Text="外置高精度引擎（m-a-p/SheetSage2 · MERT-v2 BF16）"
+                                       FontWeight="SemiBold" FontSize="12"
+                                       Foreground="{DynamicResource TextPrimaryBrush}" />
+                            <TextBlock x:Name="ChordGpuStatusText" Margin="0,4,0,0" FontSize="11.5"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="ChordEngineStatusText" Margin="0,3,0,0" FontSize="11.5"
+                                       Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                            <TextBlock Margin="0,5,0,0" FontSize="11" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource TextMutedBrush}"
+                                       Text="一键隔离安装至数据目录（不写系统 Python / PATH、无需手动装 CUDA Toolkit，安装期间需约 8 GB 临时空间，合并 BF16 后约占 4.5 GB）。上游权重采用 CC BY-NC 4.0 非商用协议，随用户操作直接从镜像或官方源下载，不随软件本体分发。" />
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="100" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="下载镜像源" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ComboBox x:Name="ChordMirrorPresetBox" Grid.Column="1" Width="390" HorizontalAlignment="Left"
+                                          SelectionChanged="OnChordMirrorPresetChanged">
+                                    <ComboBoxItem Content="国内镜像（推荐 · 清华 PyPI / npmmirror / 南大 / HF-Mirror）" Tag="ChinaMirror" />
+                                    <ComboBoxItem Content="官方直连（PyPI / GitHub / PyTorch / HuggingFace）" Tag="Official" />
+                                    <ComboBoxItem Content="自定义镜像 URL" Tag="Custom" />
+                                </ComboBox>
+                            </Grid>
+
+                            <Border x:Name="ChordCustomMirrorsPanel" Margin="0,8,0,0" Padding="10,8" CornerRadius="5"
+                                    Background="{DynamicResource PanelAltBackgroundBrush}"
+                                    BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                    Visibility="Collapsed">
+                                <StackPanel>
+                                    <TextBlock Text="留空的条目将自动回退至对应国内镜像默认值；所有下载均自动沿用「标签与转换」里的网络代理设置。"
+                                               FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap"
+                                               Margin="0,0,0,6" />
+                                    <Grid Margin="0,4,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="110" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="PyPI Simple" VerticalAlignment="Center" FontSize="11"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                        <TextBox x:Name="ChordCustomPypiBox" Grid.Column="1" Height="26" FontSize="11.5"
+                                                 TextChanged="OnChordCustomMirrorChanged" />
+                                    </Grid>
+                                    <Grid Margin="0,6,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="110" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="Python 独立镜像" VerticalAlignment="Center" FontSize="11"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                        <TextBox x:Name="ChordCustomPythonBox" Grid.Column="1" Height="26" FontSize="11.5"
+                                                 TextChanged="OnChordCustomMirrorChanged" />
+                                    </Grid>
+                                    <Grid Margin="0,6,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="110" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="PyTorch cu126" VerticalAlignment="Center" FontSize="11"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                        <TextBox x:Name="ChordCustomPytorchBox" Grid.Column="1" Height="26" FontSize="11.5"
+                                                 TextChanged="OnChordCustomMirrorChanged" />
+                                    </Grid>
+                                    <Grid Margin="0,6,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="110" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="HF Endpoint" VerticalAlignment="Center" FontSize="11"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" />
+                                        <TextBox x:Name="ChordCustomHfBox" Grid.Column="1" Height="26" FontSize="11.5"
+                                                 TextChanged="OnChordCustomMirrorChanged" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <WrapPanel Margin="0,12,0,0">
+                                <Button x:Name="ChordInstallButton" Content="一键安装引擎与模型"
+                                        Style="{StaticResource AccentButton}" Padding="12,5" Margin="0,0,8,6"
+                                        Click="OnChordInstallOrCancelClick"
+                                        AutomationProperties.AutomationId="ChordEngineInstallButton" />
+                                <Button x:Name="ChordVerifyButton" Content="验证引擎"
+                                        Style="{StaticResource SecondaryButton}" Padding="10,5" Margin="0,0,8,6"
+                                        Click="OnChordVerifyClick" />
+                                <Button Content="打开引擎目录"
+                                        Style="{StaticResource SecondaryButton}" Padding="10,5" Margin="0,0,8,6"
+                                        Click="OnOpenChordEngineFolderClick" />
+                                <Button x:Name="ChordUninstallButton" Content="一键卸载"
+                                        Style="{StaticResource SecondaryButton}" Padding="10,5" Margin="0,0,0,6"
+                                        Click="OnChordUninstallClick" />
+                            </WrapPanel>
+
+                            <StackPanel x:Name="ChordInstallProgressPanel" Margin="0,6,0,0" Visibility="Collapsed">
+                                <TextBlock x:Name="ChordInstallStageText" FontSize="11.5"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                                <ProgressBar x:Name="ChordInstallProgressBar" Minimum="0" Maximum="1" Height="6" Margin="0,6,0,6"
+                                             Foreground="{DynamicResource AccentBrush}"
+                                             Background="{DynamicResource ProgressTrackBrush}" BorderThickness="0" />
+                                <TextBox x:Name="ChordInstallLogBox" Height="96" IsReadOnly="True"
+                                         FontFamily="{StaticResource MonoFont}" FontSize="10.5"
+                                         TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto"
+                                         HorizontalScrollBarVisibility="Auto"
+                                         Background="{DynamicResource PanelAltBackgroundBrush}"
+                                         Foreground="{DynamicResource TextSecondaryBrush}" />
+                            </StackPanel>
+
+                            <TextBlock x:Name="ChordEngineFeedbackText" Margin="0,6,0,0" FontSize="11"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"
+                                       Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <StackPanel x:Name="PageHotkeys" Visibility="Collapsed">
@@ -557,6 +758,7 @@
                                             <MenuItem x:Name="ClearCoverCacheItem" Header="清空封面缓存" Click="OnClearCoverCache" />
                                             <MenuItem x:Name="ClearWaveformCacheItem" Header="清空波形缓存" Click="OnClearWaveformCache" />
                                             <MenuItem x:Name="ClearBpmCacheItem" Header="清空 BPM 测量缓存" Click="OnClearBpmCache" />
+                                            <MenuItem x:Name="ClearChordCacheItem" Header="清空和弦分析缓存" Click="OnClearChordCache" />
                                             <Separator />
                                             <MenuItem x:Name="ClearAllCachesItem" Header="清空全部缓存" Click="OnClearAllCaches" />
                                         </ContextMenu>

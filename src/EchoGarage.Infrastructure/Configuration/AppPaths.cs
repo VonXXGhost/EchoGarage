@@ -37,6 +37,7 @@ public sealed class AppPaths
         DataDirectory = System.IO.Path.Combine(RootDirectory, "data");
         DefaultCacheDirectory = System.IO.Path.Combine(DataDirectory, "Cache");
         ModelsDirectory = System.IO.Path.Combine(DataDirectory, "Models");
+        ChordEngineDirectory = System.IO.Path.Combine(DataDirectory, "ChordEngine");
         LogsDirectory = System.IO.Path.Combine(DataDirectory, "Logs");
         SettingsFile = System.IO.Path.Combine(ConfigDirectory, "settings.json");
         DatabaseFile = System.IO.Path.Combine(DataDirectory, "library.db");
@@ -57,6 +58,8 @@ public sealed class AppPaths
     public string DefaultCacheDirectory { get; }
     /// <summary>用户可选安装的高精度分析模型目录（如 beat_this_final0.onnx），随数据目录持久保留、升级程序不丢失。</summary>
     public string ModelsDirectory { get; }
+    /// <summary>外置高精度和弦分析引擎目录（隔离 Python/PyTorch 运行时与 BF16 模型，ADR-039）。</summary>
+    public string ChordEngineDirectory { get; }
     public string LogsDirectory { get; }
     public string SettingsFile { get; }
     public string DatabaseFile { get; }

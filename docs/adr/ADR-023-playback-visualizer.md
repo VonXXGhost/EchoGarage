@@ -374,6 +374,7 @@ analyzerAvg=0.184 ms analyzerMax=5.502 ms rate=48000Hz bands=40
 
 - **阶段一（本 ADR，已完成）**：面板精简 + 分段频谱图 + 参数设置 + 诊断开关 + 单测；
   2026-11-16 追加渲染帧率上限（30 / 60 / 120 / 144 / 180 / 不限制，默认不限制，见 §9.1）。
+- **「正在播放」页独立扩展（2026-12-19，ADR-039）**：列表页右栏保持既有 `VisualizerKind`（`None / Spectrum`）不变；「正在播放」页底部 `NowPlayingVizCard` 新增独立模式 `NowPlayingVisualizerKind`（`FollowGlobal / Spectrum / Chords / None`），支持和弦进行可视化并复用全局 `FrameRateLimit`。
 - 阶段二（未排期）：更多可视化形态（LED 分段柱、波形 / 示波器），在 `VisualizerKind` 上扩展枚举与渲染分支；
   若大窗口下出现布局抖动，把 `SpectrumView` 的 `OnRender` 换成 `DrawingVisual` 宿主（只触发渲染失效）。
 - 阶段三（未排期）：可视化区域高度可拖拽、全屏可视化窗口、配色预设。
