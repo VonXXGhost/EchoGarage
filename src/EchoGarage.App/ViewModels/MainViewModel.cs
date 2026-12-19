@@ -21,6 +21,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly ICollectionView _sourcesView;
     private readonly DispatcherTimer _statusTimer;
     private readonly DispatcherTimer _settingsTimer;
+    private readonly DispatcherTimer _loadingOverlayTimer;
     private readonly SemaphoreSlim _selectionGate = new(1, 1);
 
     private bool _suppressSourceSelection;
@@ -84,6 +85,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _settingsTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(800), DispatcherPriority.Background,
             OnSettingsTimerTick, _dispatcher);
         _settingsTimer.Stop();
+        // 仅在切换耗时超过 70 ms 时才显示加载遮罩，避免小列表瞬时切换闪烁与无谓帧延迟。
+        _loadingOverlayTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(70), DispatcherPriority.Render,
+            OnLoadingOverlayTimerTick, _dispatcher);
+        _loadingOverlayTimer.Stop();
         // Typing must not re-run the whole filter for every keystroke on large libraries.
         _filterTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(180), DispatcherPriority.Background,
             OnFilterTimerTick, _dispatcher);
@@ -476,7 +481,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void BeginLoading()
     {
         _loadingRequestCount++;
-        IsLoading = true;
+        if (_loadingRequestCount == 1 && !IsLoading)
+        {
+            _loadingOverlayTimer.Stop();
+            _loadingOverlayTimer.Start();
+        }
+    }
+
+    private void OnLoadingOverlayTimerTick(object? sender, EventArgs e)
+    {
+        _loadingOverlayTimer.Stop();
+        if (!_isDisposed && _loadingRequestCount > 0)
+        {
+            IsLoading = true;
+        }
     }
 
     private void EndLoading()
@@ -488,6 +506,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         if (_loadingRequestCount == 0)
         {
+            _loadingOverlayTimer.Stop();
             IsLoading = false;
         }
     }
@@ -507,16 +526,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         double databaseMilliseconds = 0;
         try
         {
-            // Paint the overlay before any of the blocking stages start: its fade-in has to
-            // animate on screen while the database query and the row rebuild run. Idle priority
-            // flushes the pending render (including the overlay's first animation frame) before
-            // the dispatcher continues with this method.
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            if (_isDisposed || loadVersion != Volatile.Read(ref _sourceLoadVersion))
-            {
-                return;
-            }
-
             await _selectionGate.WaitAsync();
             try
             {
@@ -527,13 +536,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                 gateMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
 
-                // On the very first selection there is no previous source/grid layout to persist;
-                // doing it anyway would overwrite the saved library layout with the default one
-                // (the window has not built its columns yet, so CaptureLayoutFromGrid returns null).
-                // Always persist to the source that is still on screen: the TwoWay SelectedItem
-                // binding has already replaced SelectedSource with the requested source, and using
-                // it here wrote the previous layout into the new source (which made grouping vanish
-                // when switching back to the library).
+                // Always persist to the source that is still on screen without mutating CurrentLayout
+                // (destination != null skips redundant OnCurrentLayoutChanged / RebuildGroupedView).
                 if (_activeSource is not null)
                 {
                     PersistCurrentLayout(null, destination: _activeSource);
@@ -545,8 +549,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 var loadStopwatch = Stopwatch.StartNew();
                 // Microsoft.Data.Sqlite's async API actually completes synchronously, so awaiting
                 // the query on the dispatcher would freeze the overlay animation for the whole
-                // read. Run it on the pool instead; SQLite/Dapper connections are not
-                // thread-affine and every query opens its own connection.
+                // read. Run it on the pool instead; SQLite connections are not thread-affine.
                 var tracks = await Task.Run(() => LoadTracksForSourceAsync(source));
                 databaseMilliseconds = loadStopwatch.Elapsed.TotalMilliseconds;
 
@@ -557,9 +560,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     return;
                 }
 
-                // Give the overlay a frame after the database read; row construction and the view
-                // rebuild that follow are the expensive stages of the switch.
-                await Dispatcher.Yield(DispatcherPriority.Render);
+                // 仅在曲目量较大或加载遮罩已显示时让出一帧绘制遮罩动画；小列表直接切入下一阶段。
+                if (tracks.Count > 250 || IsLoading)
+                {
+                    await Dispatcher.Yield(DispatcherPriority.Render);
+                }
 
                 if (_isDisposed ||
                     loadVersion != Volatile.Read(ref _sourceLoadVersion) ||
@@ -677,18 +682,34 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var primarySort = BuildPrimarySort(sortLayout);
         var sortDescriptions = groupedView ? BuildGroupedSort(primarySort, sortLayout) : primarySort;
 
-        var (rows, buildRowsMilliseconds, sortRowsMilliseconds) = await Task.Run(() =>
+        List<TrackRowViewModel> rows;
+        double buildRowsMilliseconds;
+        double sortRowsMilliseconds;
+        if (tracks.Count <= 64)
         {
             var buildStopwatch = Stopwatch.StartNew();
             var built = BuildTrackRows(tracks);
-            var buildMilliseconds = buildStopwatch.Elapsed.TotalMilliseconds;
+            buildRowsMilliseconds = buildStopwatch.Elapsed.TotalMilliseconds;
 
             var sortStopwatch = Stopwatch.StartNew();
-            var sorted = TrackRowSorter.Sort(built, sortDescriptions);
-            var sortMilliseconds = sortStopwatch.Elapsed.TotalMilliseconds;
+            rows = TrackRowSorter.Sort(built, sortDescriptions);
+            sortRowsMilliseconds = sortStopwatch.Elapsed.TotalMilliseconds;
+        }
+        else
+        {
+            (rows, buildRowsMilliseconds, sortRowsMilliseconds) = await Task.Run(() =>
+            {
+                var buildStopwatch = Stopwatch.StartNew();
+                var built = BuildTrackRows(tracks);
+                var buildMilliseconds = buildStopwatch.Elapsed.TotalMilliseconds;
 
-            return (sorted, buildMilliseconds, sortMilliseconds);
-        });
+                var sortStopwatch = Stopwatch.StartNew();
+                var sorted = TrackRowSorter.Sort(built, sortDescriptions);
+                var sortMilliseconds = sortStopwatch.Elapsed.TotalMilliseconds;
+
+                return (sorted, buildMilliseconds, sortMilliseconds);
+            });
+        }
         var backgroundMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
 
         if (_isDisposed ||
@@ -698,8 +719,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        // Let the overlay render after the background row build.
-        await Dispatcher.Yield(DispatcherPriority.Render);
+        // 仅在加载遮罩可见或大列表场景下让出渲染帧；小列表免去多余 16 ms 等待。
+        if (rows.Count > 250 || IsLoading)
+        {
+            await Dispatcher.Yield(DispatcherPriority.Render);
+        }
 
         if (_isDisposed ||
             (expectedLoadVersion is { } expectedAfterYield && expectedAfterYield != Volatile.Read(ref _sourceLoadVersion)) ||
@@ -833,8 +857,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         LayoutChanged?.Invoke(this, EventArgs.Empty);
         var layoutChangedMilliseconds = switchStopwatch.Elapsed.TotalMilliseconds;
 
-        // Render the rebuilt list once before the overlay fades out in the caller.
-        await Dispatcher.Yield(DispatcherPriority.Render);
+        // 仅在遮罩可见时等一帧渲染完成后再淡出；无遮罩的快速切换直接完成。
+        if (IsLoading)
+        {
+            await Dispatcher.Yield(DispatcherPriority.Render);
+        }
 
         _host.Logger.Info(
             $"List switch: {source.Kind} '{source.Name}' rows={rows.Count}, " +
@@ -1215,15 +1242,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public async Task ShutdownAsync()
+    public async Task ShutdownAsync(PlaylistViewLayout? capturedLayout = null)
     {
         _positionTimer.Stop();
         _statusTimer.Stop();
         _watcherTimer.Stop();
         _settingsTimer.Stop();
+        _loadingOverlayTimer.Stop();
         _filterTimer.Stop();
         _groupCoverTrimTimer?.Stop();
-        PersistCurrentLayout();
+        await PersistCurrentLayoutAsync(capturedLayout, captureFromView: capturedLayout is null, updateCurrentLayout: false);
         // 音量在调节时已按“设备 + 模式”即时记忆（ADR-033）；这里只同步全局回落音量。
         Settings.Volume = Math.Clamp(Volume / 100.0, 0, 1);
         Settings.OutputMode = OutputModeIndex == 1 ? OutputMode.Exclusive : OutputMode.Shared;
@@ -1259,6 +1287,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _statusTimer.Stop();
         _watcherTimer.Stop();
         _settingsTimer.Stop();
+        _loadingOverlayTimer.Stop();
         _filterTimer.Stop();
         _groupCoverTrimTimer?.Stop();
         CancelCts(ref _scanCts);

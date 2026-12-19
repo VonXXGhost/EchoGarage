@@ -14,6 +14,9 @@ namespace EchoGarage.Infrastructure.Audio;
 public sealed class WaveformService : IWaveformService
 {
     private static readonly TimeSpan DefaultSlowThreshold = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan FailedRetryCooldown = TimeSpan.FromSeconds(30);
+
+    private readonly record struct FailedEntry(long RetryAfterTicks, long SourceWriteTicks);
 
     private readonly IWaveformAnalyzer _analyzer;
     private readonly IWaveformCache _cache;
@@ -26,8 +29,8 @@ public sealed class WaveformService : IWaveformService
     /// <summary>同一路径的并发请求共享同一个任务（避免重复解码同一首歌）。</summary>
     private readonly ConcurrentDictionary<string, Task<WaveformPeaks?>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>会话内负缓存：分析失败的文件在本次运行期间不再重试。</summary>
-    private readonly ConcurrentDictionary<string, byte> _failed = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>带冷却与文件戳校验的负缓存：避免瞬时 SMB / 文件锁失败把该曲目永久禁用整次会话。</summary>
+    private readonly ConcurrentDictionary<string, FailedEntry> _failed = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>全局单飞：同一时刻只分析一首，避免多个解码线程抢磁盘 / CPU。</summary>
     private readonly SemaphoreSlim _analysisGate = new(1, 1);
@@ -62,7 +65,7 @@ public sealed class WaveformService : IWaveformService
         }
 
         var path = NormalizePath(filePath);
-        if (_failed.ContainsKey(path))
+        if (IsTemporarilyFailed(path))
         {
             return null;
         }
@@ -109,16 +112,20 @@ public sealed class WaveformService : IWaveformService
         try
         {
             var result = await AnalyzeCoreAsync(path, progress, cancellationToken).ConfigureAwait(false);
+            // 必须先从 _inFlight 移除再唤醒等待者，防止其他调用者在取消/结束瞬间重新拿到过时的共享任务。
+            _inFlight.TryRemove(new KeyValuePair<string, Task<WaveformPeaks?>>(path, completion.Task));
             completion.TrySetResult(result);
             return result;
         }
         catch (OperationCanceledException exception)
         {
+            _inFlight.TryRemove(new KeyValuePair<string, Task<WaveformPeaks?>>(path, completion.Task));
             completion.TrySetCanceled(exception.CancellationToken);
             throw;
         }
         catch (Exception exception)
         {
+            _inFlight.TryRemove(new KeyValuePair<string, Task<WaveformPeaks?>>(path, completion.Task));
             completion.TrySetException(exception);
             throw;
         }
@@ -196,7 +203,7 @@ public sealed class WaveformService : IWaveformService
             catch (Exception exception)
             {
                 stopwatch.Stop();
-                _failed[path] = 0;
+                RecordFailure(path);
                 _logger.Warn($"Waveform analysis failed path={path} ms={stopwatch.ElapsedMilliseconds} error={exception.Message}");
                 return null;
             }
@@ -247,6 +254,49 @@ public sealed class WaveformService : IWaveformService
         finally
         {
             Thread.CurrentThread.Priority = previousPriority;
+        }
+    }
+
+    private bool IsTemporarilyFailed(string normalizedPath)
+    {
+        if (!_failed.TryGetValue(normalizedPath, out var entry))
+        {
+            return false;
+        }
+
+        var nowTicks = DateTime.UtcNow.Ticks;
+        if (nowTicks >= entry.RetryAfterTicks)
+        {
+            _failed.TryRemove(new KeyValuePair<string, FailedEntry>(normalizedPath, entry));
+            return false;
+        }
+
+        var currentWriteTicks = TryGetWriteUtcTicks(normalizedPath);
+        if (currentWriteTicks != 0 && entry.SourceWriteTicks != 0 && currentWriteTicks != entry.SourceWriteTicks)
+        {
+            _failed.TryRemove(new KeyValuePair<string, FailedEntry>(normalizedPath, entry));
+            return false;
+        }
+
+        return true;
+    }
+
+    private void RecordFailure(string normalizedPath)
+    {
+        var retryAfter = DateTime.UtcNow.Ticks + FailedRetryCooldown.Ticks;
+        _failed[normalizedPath] = new FailedEntry(retryAfter, TryGetWriteUtcTicks(normalizedPath));
+    }
+
+    private static long TryGetWriteUtcTicks(string path)
+    {
+        try
+        {
+            var physical = MediaPath.IsCuePath(path) ? MediaPath.GetContainerPath(path) : path;
+            return File.Exists(physical) ? File.GetLastWriteTimeUtc(physical).Ticks : 0L;
+        }
+        catch
+        {
+            return 0L;
         }
     }
 

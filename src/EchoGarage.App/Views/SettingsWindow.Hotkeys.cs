@@ -39,6 +39,19 @@ public partial class SettingsWindow
         new("打开高级搜索", "Ctrl+F")
     ];
 
+    internal static string GetHotkeyActionLabel(HotkeyAction action)
+    {
+        foreach (var (knownAction, label) in HotkeyActions)
+        {
+            if (knownAction == action)
+            {
+                return label;
+            }
+        }
+
+        return action.ToString();
+    }
+
     private readonly List<HotkeyEditRow> _hotkeyRows = [];
     private readonly List<PresetHotkeyRow> _presetHotkeyRows = [];
     private bool _loadingHotkeys;

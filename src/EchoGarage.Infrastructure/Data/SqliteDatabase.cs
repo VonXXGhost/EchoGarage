@@ -96,6 +96,8 @@ public sealed class SqliteDatabase
         {
             await MigrateToVersion8Async(connection, cancellationToken);
         }
+
+        await connection.ExecuteAsync(new CommandDefinition("PRAGMA optimize;", cancellationToken: cancellationToken));
     }
 
     private async Task InitializeVersion1Async(SqliteConnection connection, CancellationToken cancellationToken)
@@ -322,16 +324,25 @@ public sealed class SqliteDatabase
         _logger.Info("SQLite schema migrated to version 8 (IX_tracks_Library_Folder).");
     }
 
-    public async Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken = default)
+    public Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken = default) =>
+        OpenConnectionAsync(registerSmartFunctions: true, cancellationToken);
+
+    internal async Task<SqliteConnection> OpenConnectionAsync(
+        bool registerSmartFunctions,
+        CancellationToken cancellationToken = default)
     {
         var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        // 连接池里每次 Open 都是一次新的 SQLite 连接，用户函数属于连接级状态，
-        // 必须在 Open 之后重新注册（否则智能列表的 dirname/regexp 会报 no such function）。
-        RegisterQueryFunctions(connection);
-        await connection.ExecuteAsync(new CommandDefinition(
-            "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;",
-            cancellationToken: cancellationToken));
+        if (registerSmartFunctions)
+        {
+            // 连接池里每次 Open 都是一次新的 SqliteConnection 包装，用户函数属于连接级状态，
+            // 仅在智能播放列表等需要 dirname/regexp/Unicode LIKE 的连接上注册。
+            RegisterQueryFunctions(connection);
+        }
+
+        await using var pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=67108864;";
+        await pragma.ExecuteNonQueryAsync(cancellationToken);
         return connection;
     }
 
@@ -342,12 +353,91 @@ public sealed class SqliteDatabase
     /// <item><c>regexp(pattern, input)</c>：SQLite 的 <c>X REGEXP Y</c> 语法会转成
     /// <c>regexp(Y, X)</c>，即模式在右操作数；忽略大小写、250ms 超时，非法模式与超时
     /// 都返回 false，绝不向 SQLite 抛异常中断整条查询。</item>
+    /// <item><c>like(pattern, input[, escape])</c>：Unicode 大小写不敏感匹配，修复 SQLite
+    /// 默认 ASCII-only LIKE 无法折叠非拉丁/带音调字母（如 É/é）的问题。</item>
     /// </list>
     /// </summary>
     private void RegisterQueryFunctions(SqliteConnection connection)
     {
         connection.CreateFunction<string?, string?>("dirname", GetDirectoryName, isDeterministic: true);
         connection.CreateFunction<string?, string?, bool>("regexp", IsRegexMatch, isDeterministic: true);
+        connection.CreateFunction<string?, string?, bool?>("like",
+            static (pattern, input) => MatchUnicodeLike(pattern, input, escape: null), isDeterministic: true);
+        connection.CreateFunction<string?, string?, string?, bool?>("like",
+            static (pattern, input, escape) => MatchUnicodeLike(pattern, input, escape), isDeterministic: true);
+    }
+
+    internal static bool? MatchUnicodeLike(string? pattern, string? input, string? escape)
+    {
+        if (pattern is null || input is null)
+        {
+            return null;
+        }
+
+        char? escapeChar = null;
+        if (escape is not null)
+        {
+            if (escape.Length != 1)
+            {
+                return false;
+            }
+
+            escapeChar = escape[0];
+        }
+
+        var pi = 0;
+        var ii = 0;
+        var starPattern = -1;
+        var starInput = 0;
+
+        while (ii < input.Length)
+        {
+            if (pi < pattern.Length)
+            {
+                var pc = pattern[pi];
+                if (escapeChar.HasValue && pc == escapeChar.Value)
+                {
+                    if (pi + 1 < pattern.Length)
+                    {
+                        if (char.ToUpperInvariant(pattern[pi + 1]) == char.ToUpperInvariant(input[ii]))
+                        {
+                            pi += 2;
+                            ii++;
+                            continue;
+                        }
+                    }
+                }
+                else if (pc == '%')
+                {
+                    starPattern = pi++;
+                    starInput = ii;
+                    continue;
+                }
+                else if (pc == '_' || char.ToUpperInvariant(pc) == char.ToUpperInvariant(input[ii]))
+                {
+                    pi++;
+                    ii++;
+                    continue;
+                }
+            }
+
+            if (starPattern >= 0)
+            {
+                pi = starPattern + 1;
+                ii = ++starInput;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (pi < pattern.Length && pattern[pi] == '%')
+        {
+            pi++;
+        }
+
+        return pi == pattern.Length;
     }
 
     private string GetDirectoryName(string? path)

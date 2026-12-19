@@ -137,60 +137,73 @@ public sealed class FileOperationService : IFileOperationService
         var target = FileOperationPlanner.ResolveTargetPath(destinationDirectory, sourceFile, File.Exists);
         if (_isSameVolume(sourceFile, target))
         {
-            File.Move(sourceFile, target);
+            try
+            {
+                File.Move(sourceFile, target);
+            }
+            catch (IOException ex) when ((ex.HResult & 0xFFFF) == 17)
+            {
+                // ERROR_NOT_SAME_DEVICE：同盘符下的挂载点/联接点可能跨物理卷，回退到复制+删除。
+                MoveAcrossVolumes(sourceFile, target);
+            }
         }
         else
         {
-            // 跨卷移动：File.Move 只允许同卷重命名，退化为复制 + 删除源文件。
-            var sourceAttributes = File.GetAttributes(sourceFile);
-            var wasReadOnly = (sourceAttributes & FileAttributes.ReadOnly) != 0;
-            var clearedSourceReadOnly = false;
-            File.Copy(sourceFile, target, overwrite: false);
-            try
-            {
-                if (wasReadOnly)
-                {
-                    File.SetAttributes(sourceFile, sourceAttributes & ~FileAttributes.ReadOnly);
-                    clearedSourceReadOnly = true;
-                }
-
-                File.Delete(sourceFile);
-            }
-            catch
-            {
-                if (clearedSourceReadOnly)
-                {
-                    try
-                    {
-                        if (File.Exists(sourceFile))
-                        {
-                            File.SetAttributes(sourceFile, sourceAttributes);
-                        }
-                    }
-                    catch (Exception restoreEx)
-                    {
-                        _logger.Warn($"跨卷移动回滚恢复源文件只读属性失败 source={sourceFile} error={restoreEx.Message}");
-                    }
-                }
-
-                try
-                {
-                    if (File.Exists(target))
-                    {
-                        ClearReadOnlyIfSet(target);
-                        File.Delete(target);
-                    }
-                }
-                catch (Exception rollbackEx)
-                {
-                    _logger.Warn($"跨卷移动回滚删除目标文件失败 target={target} error={rollbackEx.Message}");
-                }
-
-                throw;
-            }
+            MoveAcrossVolumes(sourceFile, target);
         }
 
         return FileOperationItem.Success(sourceFile, target);
+    }
+
+    private void MoveAcrossVolumes(string sourceFile, string target)
+    {
+        // 跨卷移动：File.Move 只允许同卷重命名，退化为复制 + 删除源文件。
+        var sourceAttributes = File.GetAttributes(sourceFile);
+        var wasReadOnly = (sourceAttributes & FileAttributes.ReadOnly) != 0;
+        var clearedSourceReadOnly = false;
+        File.Copy(sourceFile, target, overwrite: false);
+        try
+        {
+            if (wasReadOnly)
+            {
+                File.SetAttributes(sourceFile, sourceAttributes & ~FileAttributes.ReadOnly);
+                clearedSourceReadOnly = true;
+            }
+
+            File.Delete(sourceFile);
+        }
+        catch
+        {
+            if (clearedSourceReadOnly)
+            {
+                try
+                {
+                    if (File.Exists(sourceFile))
+                    {
+                        File.SetAttributes(sourceFile, sourceAttributes);
+                    }
+                }
+                catch (Exception restoreEx)
+                {
+                    _logger.Warn($"跨卷移动回滚恢复源文件只读属性失败 source={sourceFile} error={restoreEx.Message}");
+                }
+            }
+
+            try
+            {
+                if (File.Exists(target))
+                {
+                    ClearReadOnlyIfSet(target);
+                    File.Delete(target);
+                }
+            }
+            catch (Exception rollbackEx)
+            {
+                _logger.Warn($"跨卷移动回滚删除目标文件失败 target={target} error={rollbackEx.Message}");
+            }
+
+            throw;
+        }
     }
 
     private static void ClearReadOnlyIfSet(string path)
@@ -205,6 +218,9 @@ public sealed class FileOperationService : IFileOperationService
     private FileOperationResult DeleteToRecycleBin(IReadOnlyList<string> sourceFiles, CancellationToken cancellationToken)
     {
         var items = new List<FileOperationItem>(sourceFiles.Count);
+        var existingIndices = new List<int>(sourceFiles.Count);
+        var existingPaths = new List<string>(sourceFiles.Count);
+
         foreach (var sourceFile in sourceFiles)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -213,22 +229,46 @@ public sealed class FileOperationService : IFileOperationService
                 continue;
             }
 
-            try
+            if (!File.Exists(sourceFile))
             {
-                if (!File.Exists(sourceFile))
-                {
-                    items.Add(FileOperationItem.Failure(sourceFile, "文件不存在"));
-                    continue;
-                }
-
-                items.Add(_recycleBin.TryDelete(sourceFile)
-                    ? FileOperationItem.Success(sourceFile, sourceFile)
-                    : FileOperationItem.Failure(sourceFile, "无法移到回收站（文件可能被其他程序占用）"));
+                items.Add(FileOperationItem.Failure(sourceFile, "文件不存在"));
+                continue;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+
+            existingIndices.Add(items.Count);
+            existingPaths.Add(sourceFile);
+            items.Add(null!);
+        }
+
+        if (existingPaths.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (existingPaths.Count == 1)
             {
-                _logger.Warn($"删除到回收站失败 path={sourceFile} error={ex.Message}");
-                items.Add(FileOperationItem.Failure(sourceFile, ex.Message));
+                var path = existingPaths[0];
+                try
+                {
+                    items[existingIndices[0]] = _recycleBin.TryDelete(path)
+                        ? FileOperationItem.Success(path, path)
+                        : FileOperationItem.Failure(path, "无法移到回收站（文件可能被其他程序占用）");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.Warn($"删除到回收站失败 path={path} error={ex.Message}");
+                    items[existingIndices[0]] = FileOperationItem.Failure(path, ex.Message);
+                }
+            }
+            else
+            {
+                var results = _recycleBin.TryDeleteBatch(existingPaths);
+                for (var i = 0; i < existingPaths.Count; i++)
+                {
+                    var path = existingPaths[i];
+                    var ok = i < results.Length && results[i];
+                    items[existingIndices[i]] = ok
+                        ? FileOperationItem.Success(path, path)
+                        : FileOperationItem.Failure(path, "无法移到回收站（文件可能被其他程序占用）");
+                }
             }
         }
 

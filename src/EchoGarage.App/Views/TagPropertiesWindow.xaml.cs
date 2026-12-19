@@ -1217,7 +1217,7 @@ public partial class TagPropertiesWindow : ThemedWindow
     }
 
     private static bool IsSupportedDroppedCoverExtension(string path) =>
-        Path.GetExtension(path).ToLowerInvariant() is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".webp";
+        Path.GetExtension(path).ToLowerInvariant() is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".webp" or ".gif" or ".tif" or ".tiff";
 
     private async Task LoadCoverFromFileAsync(string path)
     {

@@ -16,6 +16,7 @@ public sealed partial class MainViewModel
     private readonly HashSet<string> _pendingRescanFolders = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pendingDeletedDirChecks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _suppressedWatchPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _activeSuppressedWatchPaths = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _scanCts;
     private bool _isProcessingWatchedChanges;
     private bool _libraryScanPending;
@@ -285,6 +286,63 @@ public sealed partial class MainViewModel
         await ScanLibraryAsync();
     }
 
+    private IDisposable BeginSuppressWatchPaths(IEnumerable<string> paths, TimeSpan? trailingDuration = null)
+    {
+        var list = paths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        lock (_pendingWatchPaths)
+        {
+            foreach (var p in list)
+            {
+                _activeSuppressedWatchPaths[p] = _activeSuppressedWatchPaths.TryGetValue(p, out var count)
+                    ? count + 1
+                    : 1;
+            }
+        }
+
+        return new WatchSuppressionScope(this, list, trailingDuration ?? TimeSpan.FromSeconds(3));
+    }
+
+    private void EndSuppressWatchPaths(IReadOnlyList<string> paths, TimeSpan trailingDuration)
+    {
+        var expiry = DateTime.UtcNow + trailingDuration;
+        lock (_pendingWatchPaths)
+        {
+            PruneSuppressedWatchPaths();
+            foreach (var p in paths)
+            {
+                if (_activeSuppressedWatchPaths.TryGetValue(p, out var count))
+                {
+                    if (count <= 1)
+                    {
+                        _activeSuppressedWatchPaths.Remove(p);
+                    }
+                    else
+                    {
+                        _activeSuppressedWatchPaths[p] = count - 1;
+                    }
+                }
+
+                _suppressedWatchPaths[p] = expiry;
+            }
+        }
+    }
+
+    private sealed class WatchSuppressionScope(MainViewModel owner, IReadOnlyList<string> paths, TimeSpan trailingDuration) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                owner.EndSuppressWatchPaths(paths, trailingDuration);
+            }
+        }
+    }
+
     private void SuppressWatchPath(string path, TimeSpan? duration = null)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -345,7 +403,8 @@ public sealed partial class MainViewModel
                     break;
                 default:
                     PruneSuppressedWatchPaths();
-                    if (_suppressedWatchPaths.TryGetValue(e.Path, out var until) && until > DateTime.UtcNow)
+                    if (_activeSuppressedWatchPaths.ContainsKey(e.Path) ||
+                        (_suppressedWatchPaths.TryGetValue(e.Path, out var until) && until > DateTime.UtcNow))
                     {
                         return;
                     }
@@ -513,16 +572,31 @@ public sealed partial class MainViewModel
 
                 // CUE 变化会影响整张专辑：一个 .cue 文件对应多行，单文件重新索引不够，
                 // 直接重扫所在文件夹（增量扫描会跳过未变化的文件）并让缓存重新解析。
+                var cueTrackNumbersToInvalidate = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+
+                void CollectCueTracksForInvalidation(string cuePath)
+                {
+                    if (!cueTrackNumbersToInvalidate.TryGetValue(cuePath, out var numbers))
+                    {
+                        numbers = [];
+                        cueTrackNumbersToInvalidate[cuePath] = numbers;
+                    }
+
+                    var sheet = _host.CueSheets.TryLoad(cuePath, out _);
+                    if (sheet is not null)
+                    {
+                        foreach (var t in sheet.Tracks)
+                        {
+                            numbers.Add(t.Number);
+                        }
+                    }
+                }
+
                 foreach (var cuePath in paths.Where(PathUtil.IsCueSheet).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     affectedCueSheets.Add(cuePath);
+                    CollectCueTracksForInvalidation(cuePath);
                     _host.CueSheets.Invalidate(cuePath);
-                    // 分轨波形的缓存戳来自背后的音频文件，CUE 改动本身不会改变音频时间戳，
-                    // 因此这里按轨迹编号主动失效，避免继续显示旧的起止区间。
-                    for (var trackNumber = 1; trackNumber <= 99; trackNumber++)
-                    {
-                        _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
-                    }
 
                     var cueFolder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(cuePath, f.Path));
                     if (cueFolder is not null)
@@ -546,11 +620,8 @@ public sealed partial class MainViewModel
                     foreach (var cuePath in referencedBy)
                     {
                         affectedCueSheets.Add(cuePath);
+                        CollectCueTracksForInvalidation(cuePath);
                         _host.CueSheets.Invalidate(cuePath);
-                        for (var trackNumber = 1; trackNumber <= 99; trackNumber++)
-                        {
-                            _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
-                        }
 
                         var cueFolder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(cuePath, f.Path));
                         if (cueFolder is not null)
@@ -560,7 +631,7 @@ public sealed partial class MainViewModel
                     }
                 }
 
-                // 失效受影响 CUE 专辑的封面缓存（例如关联 FLAC 内嵌封面或目录封面随外部修改变化）。
+                // 失效受影响 CUE 专辑的封面缓存与实际存在的分轨波形缓存（替代原先每张 CUE 盲扫 1..99）。
                 if (affectedCueSheets.Count > 0)
                 {
                     var cueCoverKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -573,12 +644,29 @@ public sealed partial class MainViewModel
                         var dirTracks = await _host.LibraryRepository.GetTracksInDirectoryAsync(dir!);
                         foreach (var track in dirTracks)
                         {
-                            if (MediaPath.IsCuePath(track.Path) &&
-                                affectedCueSheets.Contains(MediaPath.GetContainerPath(track.Path)) &&
-                                !string.IsNullOrWhiteSpace(track.CoverKey))
+                            if (MediaPath.TryParseCuePath(track.Path, out var trackCuePath, out var trackNumber) &&
+                                affectedCueSheets.Contains(trackCuePath))
                             {
-                                cueCoverKeys.Add(track.CoverKey);
+                                if (!cueTrackNumbersToInvalidate.TryGetValue(trackCuePath, out var numbers))
+                                {
+                                    numbers = [];
+                                    cueTrackNumbersToInvalidate[trackCuePath] = numbers;
+                                }
+
+                                numbers.Add(trackNumber);
+                                if (!string.IsNullOrWhiteSpace(track.CoverKey))
+                                {
+                                    cueCoverKeys.Add(track.CoverKey);
+                                }
                             }
+                        }
+                    }
+
+                    foreach (var (cuePath, numbers) in cueTrackNumbersToInvalidate)
+                    {
+                        foreach (var trackNumber in numbers)
+                        {
+                            _host.Waveforms.Invalidate(MediaPath.ComposeCuePath(cuePath, trackNumber));
                         }
                     }
 
@@ -612,7 +700,7 @@ public sealed partial class MainViewModel
                         continue;
                     }
 
-                    if (cueReferencedAudioPaths.Contains(path) || _host.CueSheets.IsAudioReferencedByCue(path))
+                    if (cueReferencedAudioPaths.Contains(path))
                     {
                         // 属于某张 CUE 专辑的音频：上面已经通过重扫处理，不能按独立文件索引。
                         continue;
@@ -852,6 +940,11 @@ public sealed partial class MainViewModel
             return;
         }
 
+        if (!await _librarySyncGate.WaitAsync(0))
+        {
+            return;
+        }
+
         _refreshingTracks = true;
         _lastTrackRefreshUtc = now;
         try
@@ -991,6 +1084,7 @@ public sealed partial class MainViewModel
         finally
         {
             _refreshingTracks = false;
+            _librarySyncGate.Release();
         }
     }
 
@@ -1457,12 +1551,27 @@ public sealed partial class MainViewModel
                 var okTracks = new List<Track>(rows.Count);
                 var okTags = new List<AudioTagData>(rows.Count);
                 var failed = new List<string>();
+                byte[]? sharedCoverBytes = null;
                 for (var i = 0; i < rows.Count; i++)
                 {
                     var track = tracks[i];
                     try
                     {
-                        okTags.Add(_host.TagService.Read(track.Path));
+                        var readTag = _host.TagService.Read(track.Path);
+                        // 批量编辑同专辑多曲时共享字节完全相同的封面数组引用，避免 50 首 × 3 MB 堆尖峰。
+                        if (readTag.CoverBytes is { Length: > 0 } coverBytes)
+                        {
+                            if (sharedCoverBytes is not null && coverBytes.AsSpan().SequenceEqual(sharedCoverBytes))
+                            {
+                                readTag = readTag with { CoverBytes = sharedCoverBytes };
+                            }
+                            else
+                            {
+                                sharedCoverBytes = coverBytes;
+                            }
+                        }
+
+                        okTags.Add(readTag);
                         okRows.Add(rows[i]);
                         okTracks.Add(track);
                     }
@@ -1805,27 +1914,29 @@ public sealed partial class MainViewModel
                 var isInLibrary = beforeTrack.IsInLibrary;
                 var folderId = beforeTrack.FolderId;
 
-                SuppressWatchPath(path);
-                var updated = await Task.Run(async () =>
+                Track? updated;
+                using (BeginSuppressWatchPaths([path]))
                 {
-                    try
+                    updated = await Task.Run(async () =>
                     {
                         _host.TagService.Write(path, model);
-                    }
-                    finally
-                    {
-                        // Refresh suppression AFTER the write finishes so slow disks / NAS do not
-                        // trigger a redundant watcher re-index right after we already indexed it.
-                        SuppressWatchPath(path);
-                    }
 
-                    if (model.BpmChanged)
-                    {
-                        await _host.BpmCache.ClearManualAsync(path);
-                    }
+                        if (model.BpmChanged)
+                        {
+                            await _host.BpmCache.ClearManualAsync(path);
+                        }
 
-                    return await _host.Scanner.IndexFileAsync(path, isInLibrary, folderId);
-                });
+                        var indexed = await _host.Scanner.IndexFileAsync(path, isInLibrary, folderId);
+                        if (!model.BpmChanged && indexed is not null)
+                        {
+                            // 编辑标题/封面等非 BPM 字段时刷新 BPM 缓存的文件戳，防止用户未写文件的本地 ManualBpm 失效。
+                            await _host.BpmCache.UpdateFileStampAsync(
+                                indexed.Path, indexed.FileSize, indexed.ModifiedAtUtc, indexed.DurationMs);
+                        }
+
+                        return indexed;
+                    });
+                }
 
                 if (updated is not null)
                 {
@@ -2079,58 +2190,57 @@ public sealed partial class MainViewModel
         SetStatus($"正在把 {paths.Count} 个文件移到回收站…");
         try
         {
-            foreach (var p in paths)
-            {
-                SuppressWatchPath(p);
-            }
+            // 若待删文件正是当前播放曲目，先释放播放器句柄，避免回收站因文件被占用而失败。
+            StopPlaybackIfAffected(paths);
 
             FileOperationResult result;
-            try
+            using (BeginSuppressWatchPaths(paths))
             {
                 result = await _host.Files.DeleteToRecycleBinAsync(paths);
-            }
-            finally
-            {
-                foreach (var p in paths)
-                {
-                    SuppressWatchPath(p);
-                }
             }
 
             var deleted = result.Items.Where(i => i.Succeeded).Select(i => i.SourcePath).ToList();
             var playlistRemoved = 0;
             if (deleted.Count > 0)
             {
-                await Task.Run(async () =>
+                await _librarySyncGate.WaitAsync();
+                try
                 {
-                    await _host.LibraryRepository.MarkTracksMissingAsync(deleted);
-                    try
+                    await Task.Run(async () =>
                     {
-                        // ADR-021（A1 修订）：删除到回收站是用户确认过的删除，播放列表里的条目也一并移除，
-                        // 避免列表里留下永远无法播放的缺失行。
-                        playlistRemoved = await _host.PlaylistRepository.RemovePlaylistItemsByPathAsync(deleted);
-                    }
-                    catch (Exception ex)
-                    {
-                        // 播放列表清理失败不阻断“已删除文件”状态：文件已经进回收站、曲目行已标记缺失，
-                        // 这里只降级为 WARN，界面刷新与部分失败提示保持原行为。
-                        _host.Logger.Warn($"Removing deleted files from playlists failed: {ex.Message}");
-                    }
+                        await _host.LibraryRepository.MarkTracksMissingAsync(deleted);
+                        try
+                        {
+                            // ADR-021（A1 修订）：删除到回收站是用户确认过的删除，播放列表里的条目也一并移除，
+                            // 避免列表里留下永远无法播放的缺失行。
+                            playlistRemoved = await _host.PlaylistRepository.RemovePlaylistItemsByPathAsync(deleted);
+                        }
+                        catch (Exception ex)
+                        {
+                            // 播放列表清理失败不阻断“已删除文件”状态：文件已经进回收站、曲目行已标记缺失，
+                            // 这里只降级为 WARN，界面刷新与部分失败提示保持原行为。
+                            _host.Logger.Warn($"Removing deleted files from playlists failed: {ex.Message}");
+                        }
 
-                    foreach (var path in deleted)
-                    {
-                        _host.Waveforms.Invalidate(path);
-                    }
+                        foreach (var path in deleted)
+                        {
+                            _host.Waveforms.Invalidate(path);
+                        }
 
-                    try
-                    {
-                        await _host.BpmCache.DeletePathsAsync(deleted);
-                    }
-                    catch (Exception ex)
-                    {
-                        _host.Logger.Warn($"Removing BPM cache for deleted files failed: {ex.Message}");
-                    }
-                });
+                        try
+                        {
+                            await _host.BpmCache.DeletePathsAsync(deleted);
+                        }
+                        catch (Exception ex)
+                        {
+                            _host.Logger.Warn($"Removing BPM cache for deleted files failed: {ex.Message}");
+                        }
+                    });
+                }
+                finally
+                {
+                    _librarySyncGate.Release();
+                }
 
                 if (playlistRemoved > 0)
                 {
@@ -2139,7 +2249,6 @@ public sealed partial class MainViewModel
                 }
 
                 RemovePathsFromQueue(deleted);
-                StopPlaybackIfAffected(deleted);
                 await ReloadSourcesAsync();
                 await RefreshCurrentSourceAsync(preserveSelection: true);
             }
@@ -2221,37 +2330,31 @@ public sealed partial class MainViewModel
         SetStatus($"正在{verb} {paths.Count} 个文件…");
         try
         {
+            if (move)
+            {
+                StopPlaybackIfAffected(paths);
+            }
+
+            var initialSuppressPaths = new List<string>(paths.Count * 2);
             foreach (var p in paths)
             {
-                SuppressWatchPath(p);
-                var expectedTarget = System.IO.Path.Combine(destination, System.IO.Path.GetFileName(p));
-                SuppressWatchPath(expectedTarget);
+                initialSuppressPaths.Add(p);
+                initialSuppressPaths.Add(System.IO.Path.Combine(destination, System.IO.Path.GetFileName(p)));
             }
 
             FileOperationResult? result = null;
-            try
+            using (BeginSuppressWatchPaths(initialSuppressPaths))
             {
                 result = move
                     ? await _host.Files.MoveAsync(paths, destination)
                     : await _host.Files.CopyAsync(paths, destination);
-            }
-            finally
-            {
-                foreach (var p in paths)
-                {
-                    SuppressWatchPath(p);
-                    SuppressWatchPath(System.IO.Path.Combine(destination, System.IO.Path.GetFileName(p)));
-                }
 
-                if (result is not null)
+                foreach (var item in result.Items)
                 {
-                    foreach (var item in result.Items)
+                    SuppressWatchPath(item.SourcePath);
+                    if (!string.IsNullOrWhiteSpace(item.TargetPath))
                     {
-                        SuppressWatchPath(item.SourcePath);
-                        if (!string.IsNullOrWhiteSpace(item.TargetPath))
-                        {
-                            SuppressWatchPath(item.TargetPath);
-                        }
+                        SuppressWatchPath(item.TargetPath);
                     }
                 }
             }
@@ -2291,29 +2394,50 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var changedPaths = await Task.Run(async () =>
+        List<string> changedPaths;
+        await _librarySyncGate.WaitAsync();
+        try
         {
-            var folders = await _host.LibraryRepository.GetFoldersAsync();
-            var movedSources = new List<string>(succeeded.Count);
-            foreach (var item in succeeded)
+            changedPaths = await Task.Run(async () =>
             {
-                var target = item.TargetPath!;
-                movedSources.Add(item.SourcePath);
-                var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(target, f.Path));
-                if (move)
+                var folders = await _host.LibraryRepository.GetFoldersAsync();
+                var movedSources = new List<string>(succeeded.Count);
+                var copyByFolder = new Dictionary<long, List<string>>();
+                foreach (var item in succeeded)
                 {
-                    await _host.LibraryRepository.UpdateTrackPathAsync(item.SourcePath, target, folder?.Id);
-                    _host.Waveforms.Invalidate(item.SourcePath);
-                }
-                else if (folder is not null)
-                {
-                    // 复制到媒体库文件夹内的文件应当立即被索引；复制到库外则只留文件。
-                    await _host.Scanner.IndexFileAsync(target, inLibrary: true, folder.Id);
-                }
-            }
+                    var target = item.TargetPath!;
+                    movedSources.Add(item.SourcePath);
+                    var folder = folders.FirstOrDefault(f => PathUtil.IsUnderFolder(target, f.Path));
+                    if (move)
+                    {
+                        await _host.LibraryRepository.UpdateTrackPathAsync(item.SourcePath, target, folder?.Id);
+                        _host.Waveforms.Invalidate(item.SourcePath);
+                    }
+                    else if (folder is not null)
+                    {
+                        // 复制到媒体库文件夹内的文件聚合后批量索引，减少逐文件写库事务开销。
+                        if (!copyByFolder.TryGetValue(folder.Id, out var list))
+                        {
+                            list = [];
+                            copyByFolder[folder.Id] = list;
+                        }
 
-            return movedSources;
-        });
+                        list.Add(target);
+                    }
+                }
+
+                foreach (var (folderId, copyTargets) in copyByFolder)
+                {
+                    await _host.Scanner.IndexFilesAsync(copyTargets, inLibrary: true, folderId);
+                }
+
+                return movedSources;
+            });
+        }
+        finally
+        {
+            _librarySyncGate.Release();
+        }
 
         if (move)
         {

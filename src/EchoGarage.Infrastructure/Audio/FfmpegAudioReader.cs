@@ -36,6 +36,7 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
     private GCHandle _streamHandle;
     private IntPtr _nativeHandle;
     private long _currentFrame;
+    private long _totalFrames;
     private bool _disposed;
 
     public FfmpegAudioReader(string path)
@@ -83,8 +84,8 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
             SourceBitsPerSample = info.BitsPerSample;
             IsLossless = info.IsLossless != 0;
             ContainerChannelMask = info.ChannelMask is > 0 and <= int.MaxValue ? (int)info.ChannelMask : null;
-            TotalFrames = info.TotalFrames;
-            TotalTime = info.DurationUs > 0
+            _totalFrames = info.TotalFrames;
+            _initialDuration = info.DurationUs > 0
                 ? TimeSpan.FromMicroseconds(info.DurationUs)
                 : TimeSpan.Zero;
             CodecName = info.GetCodecName();
@@ -104,6 +105,8 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
         CleanupNative(disposeManagedStream: false);
     }
 
+    private readonly TimeSpan _initialDuration;
+
     public string DecoderName { get; }
 
     public string CodecName { get; }
@@ -116,11 +119,24 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
 
     public int? ContainerChannelMask { get; }
 
-    public long TotalFrames { get; }
+    public long TotalFrames => Volatile.Read(ref _totalFrames);
 
     public WaveFormat WaveFormat { get; }
 
-    public TimeSpan TotalTime { get; }
+    public TimeSpan TotalTime
+    {
+        get
+        {
+            var frames = Volatile.Read(ref _totalFrames);
+            if (frames > 0 && WaveFormat.SampleRate > 0)
+            {
+                var fromFrames = TimeSpan.FromSeconds((double)frames / WaveFormat.SampleRate);
+                return fromFrames > _initialDuration ? fromFrames : _initialDuration;
+            }
+
+            return _initialDuration;
+        }
+    }
 
     public TimeSpan CurrentTime
     {
@@ -137,7 +153,7 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 var clamped = value < TimeSpan.Zero ? TimeSpan.Zero : value;
-                if (TotalTime > TimeSpan.Zero && clamped > TotalTime)
+                if (IsLossless && TotalTime > TimeSpan.Zero && clamped > TotalTime)
                 {
                     clamped = TotalTime;
                 }
@@ -145,9 +161,10 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
                 var targetFrame = (long)Math.Round(
                     clamped.TotalSeconds * WaveFormat.SampleRate,
                     MidpointRounding.AwayFromZero);
-                if (TotalFrames > 0 && targetFrame > TotalFrames)
+                var knownTotalFrames = Volatile.Read(ref _totalFrames);
+                if (IsLossless && knownTotalFrames > 0 && targetFrame > knownTotalFrames)
                 {
-                    targetFrame = TotalFrames;
+                    targetFrame = knownTotalFrames;
                 }
 
                 var errBuf = stackalloc byte[ErrorBufferSize];
@@ -161,7 +178,12 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
                             : $"FFmpeg 寻址失败：{detail}");
                 }
 
-                Volatile.Write(ref _currentFrame, FfmpegNative.eg_decoder_tell_frame(_nativeHandle));
+                var current = FfmpegNative.eg_decoder_tell_frame(_nativeHandle);
+                Volatile.Write(ref _currentFrame, current);
+                if (current > Volatile.Read(ref _totalFrames))
+                {
+                    Volatile.Write(ref _totalFrames, current);
+                }
             }
         }
     }
@@ -203,7 +225,13 @@ internal sealed unsafe class FfmpegAudioReader : ISampleAudioReader
                         : $"FFmpeg 解码失败：{detail}");
             }
 
-            Volatile.Write(ref _currentFrame, FfmpegNative.eg_decoder_tell_frame(_nativeHandle));
+            var current = FfmpegNative.eg_decoder_tell_frame(_nativeHandle);
+            Volatile.Write(ref _currentFrame, current);
+            if (current > Volatile.Read(ref _totalFrames))
+            {
+                Volatile.Write(ref _totalFrames, current);
+            }
+
             return read;
         }
     }

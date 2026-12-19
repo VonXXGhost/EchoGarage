@@ -27,7 +27,6 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     private readonly float[] _ring = new float[RingCapacity];
     private readonly SpectrumBallistics _ballistics = new();
 
-    private float[] _fftInput = [];
     private double[] _levelsA = [];
     private double[] _levelsB = [];
     private double[] _peaksA = [];
@@ -70,18 +69,26 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     {
         _logger = logger;
         _timestampProvider = timestampProvider ?? throw new ArgumentNullException(nameof(timestampProvider));
-        var processor = EnsureProcessor();
-        _logger.Debug(
-            $"Spectrum analyzer ready: fft={processor.FftSize}, bands={processor.BandCount}, rate={processor.SampleRate}Hz.");
+        EnsureBuffersLocked(_options.BandCount);
+        _ballistics.Configure(_options);
     }
 
     /// <summary>运行统计（帧数 / 平均与最大分析耗时）。</summary>
-    public SpectrumStats Stats => new(
-        Interlocked.Read(ref _frames),
-        Volatile.Read(ref _totalMs),
-        Volatile.Read(ref _maxMs),
-        _sampleRate,
-        _levelsA.Length);
+    public SpectrumStats Stats
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return new SpectrumStats(
+                    Interlocked.Read(ref _frames),
+                    _totalMs,
+                    _maxMs,
+                    _sampleRate,
+                    _levelsA.Length);
+            }
+        }
+    }
 
     /// <summary>输出链建立时由播放器调用（不在音频回调线程上）。</summary>
     public void Configure(int sampleRate, int channels)
@@ -89,10 +96,12 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         var rate = sampleRate > 0 ? sampleRate : 48000;
         lock (_gate)
         {
-            if (_sampleRate != rate)
+            if (_sampleRate != rate || _processor is null)
             {
                 Volatile.Write(ref _sampleRate, rate);
-                _processor = null; // 采样率变了，频段 → bin 的映射要重算
+                // 在播放器后台线程预建处理器，避免切换采样率后首帧在 180Hz 渲染线程上触发冷分配尖峰。
+                _processor = new SpectrumProcessor(_options, rate);
+                EnsureBuffersLocked(_options.BandCount);
             }
 
             Volatile.Write(ref _channels, Math.Max(1, channels));
@@ -207,7 +216,8 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
         lock (_gate)
         {
             _options = options;
-            _processor = null;
+            var rate = _sampleRate > 0 ? _sampleRate : 48000;
+            _processor = new SpectrumProcessor(options, rate);
             EnsureBuffersLocked(options.BandCount);
             _ballistics.Configure(options);
         }
@@ -225,6 +235,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
     public SpectrumFrame NextFrame(double dtSeconds)
     {
         var dt = double.IsFinite(dtSeconds) ? Math.Clamp(dtSeconds, 0.001, 0.5) : 1.0 / 60.0;
+        var processor = EnsureProcessor();
         var started = Stopwatch.GetTimestamp();
 
         var resetVersion = Volatile.Read(ref _resetVersion);
@@ -235,7 +246,6 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
             _staleSeconds = 0;
         }
 
-        var processor = EnsureProcessor();
         ReadWriteSnapshot(out var written, out var batchFrames, out var writeTimestamp, out var appliedResetVersion);
         var channels = Volatile.Read(ref _channels);
         double[] measured;
@@ -300,7 +310,7 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
                 }
 
                 var start = _displayCursor - processor.FftSize;
-                var input = _fftInput;
+                var input = processor.InputScratch;
                 for (var i = 0; i < input.Length; i++)
                 {
                     input[i] = _ring[(int)((start + i) & RingMask)];
@@ -313,25 +323,31 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
 
         double[] levels;
         double[] peaks;
+        var isSilent = false;
+        var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         lock (_gate)
         {
             var useB = _useBufferB;
             _useBufferB = !useB;
             levels = useB ? _levelsB : _levelsA;
             peaks = useB ? _peaksB : _peaksA;
-            _ballistics.Update(measured, dt, levels, peaks);
+            // 若 UI 线程在帧计算中途通过 Apply() 改了分段数/参数，丢弃过期尺寸的 measured，避免残留半截假峰值。
+            var effectiveMeasured = ReferenceEquals(measured, _silentBands) ||
+                                    !ReferenceEquals(processor.Options, _options) ||
+                                    measured.Length != levels.Length
+                ? _silentBands
+                : measured;
+            isSilent = ReferenceEquals(effectiveMeasured, _silentBands);
+            _ballistics.Update(effectiveMeasured, dt, levels, peaks);
+            _totalMs += elapsed;
+            if (elapsed > _maxMs)
+            {
+                _maxMs = elapsed;
+            }
         }
 
-        var frame = new SpectrumFrame(levels, peaks, ++_frameId, measured == _silentBands);
-
-        var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        var frame = new SpectrumFrame(levels, peaks, ++_frameId, isSilent);
         Interlocked.Increment(ref _frames);
-        Volatile.Write(ref _totalMs, Volatile.Read(ref _totalMs) + elapsed);
-        if (elapsed > Volatile.Read(ref _maxMs))
-        {
-            Volatile.Write(ref _maxMs, elapsed);
-        }
-
         return frame;
     }
 
@@ -402,7 +418,6 @@ public sealed class SpectrumAnalyzer : IAudioSampleSink, ISpectrumSource, IDispo
 
             processor = new SpectrumProcessor(options, rate);
             _processor = processor;
-            _fftInput = new float[processor.FftSize];
             EnsureBuffersLocked(options.BandCount);
             _ballistics.Configure(options);
             return processor;

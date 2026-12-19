@@ -2,6 +2,7 @@ using Dapper;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
+using Microsoft.Data.Sqlite;
 
 namespace EchoGarage.Infrastructure.Data;
 
@@ -109,15 +110,29 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
 
     public async Task<IReadOnlyList<Track>> GetLibraryTracksAsync(long? folderId = null, CancellationToken cancellationToken = default)
     {
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        var sql = $"""
-            SELECT {TrackColumns} FROM tracks
-            WHERE IsInLibrary = 1 AND IsMissing = 0
-            {(folderId.HasValue ? "AND FolderId = @folderId" : string.Empty)}
-            ORDER BY AlbumArtist COLLATE NOCASE, Album COLLATE NOCASE, DiscNumber, TrackNumber, Title COLLATE NOCASE;
-            """;
-        var rows = await connection.QueryAsync<Track>(sql, new { folderId });
-        return rows.ToList();
+        await using var connection = await _database.OpenConnectionAsync(registerSmartFunctions: false, cancellationToken);
+        await using var command = connection.CreateCommand();
+        if (folderId.HasValue)
+        {
+            command.CommandText = $"""
+                SELECT {TrackColumns} FROM tracks
+                WHERE IsInLibrary = 1 AND IsMissing = 0 AND FolderId = @folderId
+                ORDER BY AlbumArtist COLLATE NOCASE, Album COLLATE NOCASE, DiscNumber, TrackNumber, Title COLLATE NOCASE;
+                """;
+            command.Parameters.AddWithValue("@folderId", folderId.Value);
+        }
+        else
+        {
+            // 全库查询绝大多数行均满足 IsInLibrary=1 AND IsMissing=0，用一元 '+' 提示 SQLite
+            // 顺序扫描主键表，避免经由 IX_tracks_Library 做万次随机 rowid 回表。
+            command.CommandText = $"""
+                SELECT {TrackColumns} FROM tracks
+                WHERE +IsInLibrary = 1 AND +IsMissing = 0
+                ORDER BY AlbumArtist COLLATE NOCASE, Album COLLATE NOCASE, DiscNumber, TrackNumber, Title COLLATE NOCASE;
+                """;
+        }
+
+        return await SqliteTrackReader.ReadLibraryTracksAsync(command, cancellationToken, initialCapacity: 1024);
     }
 
     public async Task<int> GetLibraryTrackCountAsync(CancellationToken cancellationToken = default)
@@ -156,13 +171,18 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
 
     public async Task<IReadOnlyList<TrackState>> GetTrackStatesAsync(long? folderId = null, CancellationToken cancellationToken = default)
     {
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        var sql = """
+        await using var connection = await _database.OpenConnectionAsync(registerSmartFunctions: false, cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
             SELECT Path, ModifiedAtUtc, FileSize, IsMissing, DurationMs FROM tracks
             WHERE FolderId IS NOT NULL
-            """ + (folderId.HasValue ? " AND FolderId = @folderId" : string.Empty) + ";";
-        var rows = await connection.QueryAsync<TrackState>(sql, new { folderId });
-        return rows.ToList();
+            """ + (folderId.HasValue ? " AND FolderId = @folderId;" : ";");
+        if (folderId.HasValue)
+        {
+            command.Parameters.AddWithValue("@folderId", folderId.Value);
+        }
+
+        return await SqliteTrackReader.ReadTrackStatesAsync(command, cancellationToken, initialCapacity: 1024);
     }
 
     public async Task<Track?> GetTrackByPathAsync(string path, CancellationToken cancellationToken = default)
@@ -292,37 +312,116 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
     {
         var oldNormalized = PathUtil.Normalize(oldPath);
         var newNormalized = PathUtil.Normalize(newPath);
-        if (string.Equals(oldNormalized, newNormalized, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(oldNormalized, newNormalized, StringComparison.Ordinal))
         {
             return;
         }
 
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
+        await using var connection = await _database.OpenConnectionAsync(registerSmartFunctions: false, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        // 新路径可能已经有旧的缓存行（例如移动前恰好被扫描过），先删除以免撞上 Path 唯一约束。
-        await connection.ExecuteAsync(new CommandDefinition(
-            "DELETE FROM tracks WHERE Path = @newNormalized AND Path <> @oldNormalized;",
-            new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
-        await connection.ExecuteAsync(new CommandDefinition("""
-            UPDATE tracks
-            SET Path = @newNormalized, FolderId = @folderId, IsInLibrary = @isInLibrary, IsMissing = 0
-            WHERE Path = @oldNormalized;
-            """,
-            new { newNormalized, oldNormalized, folderId, isInLibrary = folderId.HasValue ? 1 : 0 },
-            transaction, cancellationToken: cancellationToken));
-        await connection.ExecuteAsync(new CommandDefinition(
-            "UPDATE playlist_items SET TrackPath = @newNormalized WHERE TrackPath = @oldNormalized;",
-            new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
+
+        var sourceMeta = await connection.QuerySingleOrDefaultAsync<(string Album, string AlbumArtist, string? CoverKey)?>(
+            new CommandDefinition(
+                "SELECT Album, AlbumArtist, CoverKey FROM tracks WHERE Path = @oldNormalized LIMIT 1;",
+                new { oldNormalized }, transaction, cancellationToken: cancellationToken));
+
+        var sameSqliteNoCaseKey = SqliteNoCaseEquals(oldNormalized, newNormalized);
+        if (!sameSqliteNoCaseKey)
+        {
+            // 仅当源路径确实存在于 tracks 时才清理新路径冲突行，避免未入库文件覆盖已入库路径时误删目标行。
+            await connection.ExecuteAsync(new CommandDefinition("""
+                DELETE FROM tracks
+                WHERE Path = @newNormalized AND Path <> @oldNormalized
+                  AND EXISTS (SELECT 1 FROM tracks WHERE Path = @oldNormalized);
+                """,
+                new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
+        }
+
+        string? updatedCoverKey = null;
+        if (sourceMeta is { } meta && string.IsNullOrWhiteSpace(meta.Album))
+        {
+            // 无专辑名的曲目使用 file_<hash(path)> 作为封面键；路径变化后需同步更新 tracks 与播放列表快照。
+            updatedCoverKey = CoverKeyFactory.ForTrack(newNormalized, string.Empty, meta.AlbumArtist);
+        }
+
+        if (updatedCoverKey is not null)
+        {
+            await connection.ExecuteAsync(new CommandDefinition("""
+                UPDATE tracks
+                SET Path = @newNormalized, FolderId = @folderId, IsInLibrary = @isInLibrary, IsMissing = 0, CoverKey = @updatedCoverKey
+                WHERE Path = @oldNormalized;
+                """,
+                new { newNormalized, oldNormalized, folderId, isInLibrary = folderId.HasValue ? 1 : 0, updatedCoverKey },
+                transaction, cancellationToken: cancellationToken));
+            await connection.ExecuteAsync(new CommandDefinition(
+                "UPDATE playlist_items SET TrackPath = @newNormalized, CoverKeySnapshot = @updatedCoverKey WHERE TrackPath = @oldNormalized;",
+                new { newNormalized, oldNormalized, updatedCoverKey }, transaction, cancellationToken: cancellationToken));
+        }
+        else
+        {
+            await connection.ExecuteAsync(new CommandDefinition("""
+                UPDATE tracks
+                SET Path = @newNormalized, FolderId = @folderId, IsInLibrary = @isInLibrary, IsMissing = 0
+                WHERE Path = @oldNormalized;
+                """,
+                new { newNormalized, oldNormalized, folderId, isInLibrary = folderId.HasValue ? 1 : 0 },
+                transaction, cancellationToken: cancellationToken));
+            await connection.ExecuteAsync(new CommandDefinition(
+                "UPDATE playlist_items SET TrackPath = @newNormalized WHERE TrackPath = @oldNormalized;",
+                new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
+        }
+
         // ADR-034：同步迁移 BPM 缓存路径；仅当源路径存在缓存时才替换目标路径旧行，避免空源冲掉目标。
-        await connection.ExecuteAsync(new CommandDefinition("""
-            DELETE FROM track_bpm_cache
-            WHERE Path = @newNormalized AND Path <> @oldNormalized
-              AND EXISTS (SELECT 1 FROM track_bpm_cache WHERE Path = @oldNormalized);
-            UPDATE track_bpm_cache SET Path = @newNormalized WHERE Path = @oldNormalized;
-            """,
+        if (!sameSqliteNoCaseKey)
+        {
+            await connection.ExecuteAsync(new CommandDefinition("""
+                DELETE FROM track_bpm_cache
+                WHERE Path = @newNormalized AND Path <> @oldNormalized
+                  AND EXISTS (SELECT 1 FROM track_bpm_cache WHERE Path = @oldNormalized);
+                """,
+                new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
+        }
+
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE track_bpm_cache SET Path = @newNormalized WHERE Path = @oldNormalized;",
             new { newNormalized, oldNormalized }, transaction, cancellationToken: cancellationToken));
         await transaction.CommitAsync(cancellationToken);
         _logger.Debug($"Track path updated {oldNormalized} -> {newNormalized} (folderId={(folderId?.ToString() ?? "null")})");
+    }
+
+    private static bool SqliteNoCaseEquals(string a, string b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < a.Length; i++)
+        {
+            var ca = a[i];
+            var cb = b[i];
+            if (ca == cb)
+            {
+                continue;
+            }
+
+            if (ca is >= 'A' and <= 'Z')
+            {
+                ca = (char)(ca + 32);
+            }
+
+            if (cb is >= 'A' and <= 'Z')
+            {
+                cb = (char)(cb + 32);
+            }
+
+            if (ca != cb)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public async Task MarkTracksMissingUnderFolderAsync(string folderPath, CancellationToken cancellationToken = default)
@@ -363,44 +462,69 @@ public sealed class SqliteLibraryRepository : ILibraryRepository
         return rows.ToDictionary(r => r.FolderId, r => r.Count);
     }
 
-    /// <summary>
-    /// 标签编辑补全候选的列映射。列名是内部常量，不来自用户输入，因此可以安全地拼进 SQL。
-    /// </summary>
-    private static readonly (string FieldKey, string Column)[] SuggestionColumns =
-    [
-        (TagFieldKeys.Artist, "Artist"),
-        (TagFieldKeys.AlbumArtist, "AlbumArtist"),
-        (TagFieldKeys.Composer, "Composer"),
-        (TagFieldKeys.Genre, "Genre")
-    ];
-
     public async Task<TagSuggestionValues> GetTagSuggestionValuesAsync(
         int limitPerField = TagSuggestionValues.DefaultLimit,
         CancellationToken cancellationToken = default)
     {
-        // 限制上限防止调用方误传巨大值；每字段的 DISTINCT 值可能很多，但只取频率最高的前 N 个。
+        // 限制上限防止调用方误传巨大值；单次全表顺序扫描聚合四个字段，替代原先 4 轮全表扫描 + 4 次临时 B-tree 排序。
         limitPerField = Math.Clamp(limitPerField, 1, 10000);
 
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
-        var byField = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (fieldKey, column) in SuggestionColumns)
+        var artists = new Dictionary<string, int>(StringComparer.Ordinal);
+        var albumArtists = new Dictionary<string, int>(StringComparer.Ordinal);
+        var composers = new Dictionary<string, int>(StringComparer.Ordinal);
+        var genres = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        await using var connection = await _database.OpenConnectionAsync(registerSmartFunctions: false, cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT Artist, AlbumArtist, Composer, Genre
+            FROM tracks
+            WHERE +IsInLibrary = 1 AND +IsMissing = 0;
+            """;
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
         {
-            // TRIM 让前后空格不同的缓存值合并；GROUP BY + COUNT(*) 让常用值排在前面，
-            // 配合 LIMIT 把读取量限制在常数级，且不需要为这几个字段新增索引（避免拖慢扫描写入）。
-            var rows = await connection.QueryAsync<string>(new CommandDefinition($"""
-                SELECT TRIM({column}) AS Value
-                FROM tracks
-                WHERE IsInLibrary = 1 AND IsMissing = 0
-                  AND {column} IS NOT NULL AND TRIM({column}) <> ''
-                GROUP BY TRIM({column})
-                ORDER BY COUNT(*) DESC, TRIM({column}) COLLATE NOCASE
-                LIMIT @limit;
-                """, new { limit = limitPerField }, cancellationToken: cancellationToken));
-            byField[fieldKey] = rows.ToList();
+            IncrementTrimmed(artists, reader, 0);
+            IncrementTrimmed(albumArtists, reader, 1);
+            IncrementTrimmed(composers, reader, 2);
+            IncrementTrimmed(genres, reader, 3);
         }
+
+        var byField = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [TagFieldKeys.Artist] = TopValues(artists, limitPerField),
+            [TagFieldKeys.AlbumArtist] = TopValues(albumArtists, limitPerField),
+            [TagFieldKeys.Composer] = TopValues(composers, limitPerField),
+            [TagFieldKeys.Genre] = TopValues(genres, limitPerField),
+        };
 
         return new TagSuggestionValues(byField);
     }
+
+    private static void IncrementTrimmed(Dictionary<string, int> counts, SqliteDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal))
+        {
+            return;
+        }
+
+        var trimmed = reader.GetString(ordinal).Trim();
+        if (trimmed.Length == 0)
+        {
+            return;
+        }
+
+        counts[trimmed] = counts.TryGetValue(trimmed, out var count) ? count + 1 : 1;
+    }
+
+    private static IReadOnlyList<string> TopValues(Dictionary<string, int> counts, int limit) =>
+        counts
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .Select(kv => kv.Key)
+            .ToList();
 
     public async Task<int> PurgeMissingTracksAsync(CancellationToken cancellationToken = default)
     {

@@ -39,6 +39,7 @@ internal sealed class MediaKeyHookEventArgs : EventArgs
 internal static class MediaKeyHookService
 {
     private const int WhKeyboardLl = 13;
+    private const int WmQuit = 0x0012;
     private const int WmKeyDown = 0x0100;
     private const int WmKeyUp = 0x0101;
     private const int WmSysKeyDown = 0x0104;
@@ -55,12 +56,13 @@ internal static class MediaKeyHookService
     private static readonly HashSet<int> SuppressedKeyUps = [];
 
     private static IntPtr _hookHandle;
-    private static int _installThreadId;
+    private static uint _hookThreadId;
+    private static Thread? _hookThread;
     private static int _refCount;
-    private static Action<string>? _captureHandler;
+    private static Action<string, HotkeyModifiers>? _captureHandler;
     private static EventHandler<MediaKeyHookEventArgs>? _mediaKeyDown;
 
-    /// <summary>Raised (on the UI thread) when a media key is pressed and no capture is active.</summary>
+    /// <summary>Raised on the dedicated hook thread when a media key is pressed and no capture is active.</summary>
     public static event EventHandler<MediaKeyHookEventArgs> MediaKeyDown
     {
         add => _mediaKeyDown += value;
@@ -68,7 +70,7 @@ internal static class MediaKeyHookService
     }
 
     /// <summary>True while the low-level hook is installed.</summary>
-    public static bool IsInstalled => _hookHandle != IntPtr.Zero;
+    public static bool IsInstalled => Volatile.Read(ref _hookHandle) != IntPtr.Zero;
 
     internal static int RefCount
     {
@@ -85,7 +87,7 @@ internal static class MediaKeyHookService
     /// Routes media keys to <paramref name="handler"/> (suppressing them for every other
     /// application) and installs the hook if needed. Pair with <see cref="EndCapture"/>.
     /// </summary>
-    public static void BeginCapture(Action<string> handler)
+    public static void BeginCapture(Action<string, HotkeyModifiers> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         lock (Gate)
@@ -100,7 +102,7 @@ internal static class MediaKeyHookService
     }
 
     /// <summary>Stops routing media keys to <paramref name="handler"/> and releases its hook reference.</summary>
-    public static void EndCapture(Action<string> handler)
+    public static void EndCapture(Action<string, HotkeyModifiers> handler)
     {
         lock (Gate)
         {
@@ -157,41 +159,78 @@ internal static class MediaKeyHookService
 
     private static void Install()
     {
-        if (_hookHandle != IntPtr.Zero)
+        if (_hookThread is { IsAlive: true } && Volatile.Read(ref _hookHandle) != IntPtr.Zero)
         {
             return;
         }
 
-        _installThreadId = GetCurrentThreadId();
-        _hookHandle = SetWindowsHookEx(WhKeyboardLl, HookProc, GetModuleHandle(null), 0);
-        if (_hookHandle == IntPtr.Zero)
+        // 将 WH_KEYBOARD_LL 安装到独立轻量 Win32 消息循环线程上：即使主 UI 线程正在做列表切换、
+        // 弹窗或布局计算，系统级键盘钩子回调也能在微秒级返回，彻底避免全局按键卡顿或被系统摘钩。
+        using var ready = new ManualResetEventSlim(false);
+        var thread = new Thread(() => RunHookThread(ready))
+        {
+            IsBackground = true,
+            Name = "EchoGarage.MediaKeyHook"
+        };
+        _hookThread = thread;
+        thread.Start();
+        ready.Wait(TimeSpan.FromSeconds(2));
+    }
+
+    private static void RunHookThread(ManualResetEventSlim ready)
+    {
+        var threadId = GetCurrentThreadId();
+        // Force creation of the thread message queue before signaling ready so PostThreadMessage(WM_QUIT) always succeeds.
+        _ = PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
+
+        var handle = SetWindowsHookEx(WhKeyboardLl, HookProc, GetModuleHandle(null), 0);
+        Volatile.Write(ref _hookThreadId, threadId);
+        Volatile.Write(ref _hookHandle, handle);
+        ready.Set();
+
+        if (handle == IntPtr.Zero)
         {
             Debug.WriteLine($"Media key hook installation failed (error {Marshal.GetLastWin32Error()}).");
+            Volatile.Write(ref _hookThreadId, 0);
+            return;
+        }
+
+        try
+        {
+            while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                TranslateMessage(ref msg);
+                DispatchMessage(ref msg);
+            }
+        }
+        finally
+        {
+            var current = Interlocked.Exchange(ref _hookHandle, IntPtr.Zero);
+            if (current != IntPtr.Zero && !UnhookWindowsHookEx(current))
+            {
+                Debug.WriteLine($"Media key hook removal failed (error {Marshal.GetLastWin32Error()}).");
+            }
+
+            SuppressedKeyUps.Clear();
+            Volatile.Write(ref _hookThreadId, 0);
         }
     }
 
     private static void Uninstall()
     {
-        if (_hookHandle == IntPtr.Zero)
+        var thread = _hookThread;
+        var threadId = Volatile.Read(ref _hookThreadId);
+        _hookThread = null;
+
+        if (threadId != 0)
         {
-            return;
+            _ = PostThreadMessage(threadId, WmQuit, IntPtr.Zero, IntPtr.Zero);
         }
 
-        if (GetCurrentThreadId() != _installThreadId)
+        if (thread is { IsAlive: true } && !ReferenceEquals(Thread.CurrentThread, thread))
         {
-            // UnhookWindowsHookEx must run on the installing thread; leaking one process-wide
-            // hook is preferable to an undefined shutdown crash.
-            Debug.WriteLine("Media key hook was released from a different thread; hook left installed.");
-            return;
+            thread.Join(TimeSpan.FromMilliseconds(500));
         }
-
-        if (!UnhookWindowsHookEx(_hookHandle))
-        {
-            Debug.WriteLine($"Media key hook removal failed (error {Marshal.GetLastWin32Error()}).");
-        }
-
-        _hookHandle = IntPtr.Zero;
-        SuppressedKeyUps.Clear();
     }
 
     private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -206,15 +245,16 @@ internal static class MediaKeyHookService
                 if ((message is WmKeyDown or WmSysKeyDown) && HotkeyGesture.IsMediaVirtualKey(virtualKey))
                 {
                     var keyName = HotkeyGesture.KeyNameFromVirtualKey(virtualKey)!;
+                    var modifiers = ReadModifiers();
                     var capture = Volatile.Read(ref _captureHandler);
                     if (capture is not null)
                     {
                         SuppressedKeyUps.Add(virtualKey);
-                        capture(keyName);
+                        capture(keyName, modifiers);
                         return new IntPtr(1);
                     }
 
-                    var args = new MediaKeyHookEventArgs(virtualKey, keyName, ReadModifiers());
+                    var args = new MediaKeyHookEventArgs(virtualKey, keyName, modifiers);
                     _mediaKeyDown?.Invoke(null, args);
                     if (args.Handled)
                     {
@@ -286,7 +326,37 @@ internal static class MediaKeyHookService
     private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
     [DllImport("kernel32.dll")]
-    private static extern int GetCurrentThreadId();
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public int ptX;
+        public int ptY;
+    }
 }
 
 /// <summary>Small helpers for deciding whether one of our windows currently owns the foreground.</summary>

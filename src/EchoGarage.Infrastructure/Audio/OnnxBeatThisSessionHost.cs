@@ -25,7 +25,8 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
 
     private readonly IAppLogger _logger;
     private readonly object _gate = new();
-    private InferenceSession? _session;
+    private readonly SemaphoreSlim _initGate = new(1, 1);
+    private SessionSlot? _sessionSlot;
     private string? _loadedModelPath;
     private bool _loadedWithGpu;
     private string _executionProvider = "CPU";
@@ -33,6 +34,13 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
     private int _activeRuns;
     private bool _unloadRequested;
     private bool _disposed;
+
+    private sealed class SessionSlot(InferenceSession session)
+    {
+        public InferenceSession Session { get; } = session;
+        public int ActiveUsers;
+        public bool RetireRequested;
+    }
 
     public OnnxBeatThisSessionHost(IAppLogger logger)
     {
@@ -84,7 +92,7 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
         {
             lock (_gate)
             {
-                return _session is not null;
+                return _sessionSlot is not null;
             }
         }
     }
@@ -92,7 +100,8 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
     /// <summary>
     /// 对单个固定 1500×128（float32）梅尔谱块执行推理，返回 1500 帧 <c>beat_logits</c>。
     /// 推理与会话创建均在 <c>_gate</c> 外执行，使 <see cref="Unload"/> / <see cref="Dispose"/> 绝不阻塞调用线程；
-    /// 若推理期间收到卸载/释放请求，将在最后一个活动推理退出时自动回收会话。
+    /// 若推理期间收到卸载/释放请求，将在最后一个活动推理退出时自动回收会话；每个会话实例按独立引用计数回收，
+    /// 并发替换或 GPU→CPU 回退绝不会提前释放其他线程正在执行的原生 <c>OrtSession</c>。
     /// </summary>
     public (float[] BeatLogits, string ExecutionProvider) RunChunk(
         string modelPath,
@@ -105,7 +114,7 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
             throw new ArgumentException($"梅尔块大小必须为 {ChunkFrames * MelSpectrogramMath.NumMels}。", nameof(melBuffer1500x128));
         }
 
-        InferenceSession? session;
+        SessionSlot? slot;
         string executionProvider;
         bool usingGpu;
 
@@ -113,19 +122,25 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             CancelIdleTimerLocked();
-            _unloadRequested = false;
+            // 仅在没有并发活跃推理时清除历史卸载标记；若已有活跃推理且用户刚点过卸载，不能吞掉该请求。
+            if (_activeRuns == 0)
+            {
+                _unloadRequested = false;
+            }
+
             _activeRuns++;
-            if (_session is not null &&
+            if (_sessionSlot is not null &&
                 string.Equals(_loadedModelPath, modelPath, StringComparison.OrdinalIgnoreCase) &&
                 _loadedWithGpu == preferGpu)
             {
-                session = _session;
+                slot = _sessionSlot;
+                slot.ActiveUsers++;
                 executionProvider = _executionProvider;
                 usingGpu = _loadedWithGpu;
             }
             else
             {
-                session = null;
+                slot = null;
                 executionProvider = _executionProvider;
                 usingGpu = preferGpu;
             }
@@ -138,47 +153,95 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
                 return testOverride(modelPath, preferGpu, melBuffer1500x128);
             }
 
-            if (session is null)
+            if (slot is null)
             {
-                (session, usingGpu, executionProvider) = CreateSession(modelPath, preferGpu);
-                InferenceSession? replaced = null;
-                bool disposeImmediately = false;
-                lock (_gate)
+                _initGate.Wait();
+                try
                 {
-                    if (_disposed || _unloadRequested)
+                    lock (_gate)
                     {
-                        disposeImmediately = true;
+                        ObjectDisposedException.ThrowIf(_disposed, this);
+                        if (_unloadRequested)
+                        {
+                            throw new OperationCanceledException("BPM ONNX 会话在初始化期间被卸载。");
+                        }
+
+                        if (_sessionSlot is not null &&
+                            string.Equals(_loadedModelPath, modelPath, StringComparison.OrdinalIgnoreCase) &&
+                            _loadedWithGpu == preferGpu)
+                        {
+                            slot = _sessionSlot;
+                            slot.ActiveUsers++;
+                            executionProvider = _executionProvider;
+                            usingGpu = _loadedWithGpu;
+                        }
                     }
-                    else
+
+                    if (slot is null)
                     {
-                        replaced = _session;
-                        _session = session;
-                        _loadedModelPath = modelPath;
-                        _loadedWithGpu = usingGpu;
-                        _executionProvider = executionProvider;
+                        var (created, loadedGpu, ep) = CreateSession(modelPath, preferGpu);
+                        var createdSlot = new SessionSlot(created);
+                        InferenceSession? replacedToDispose = null;
+                        bool disposeCreatedImmediately = false;
+                        lock (_gate)
+                        {
+                            if (_disposed || _unloadRequested)
+                            {
+                                disposeCreatedImmediately = true;
+                            }
+                            else
+                            {
+                                replacedToDispose = RetireSlotLocked(_sessionSlot);
+                                _sessionSlot = createdSlot;
+                                _loadedModelPath = modelPath;
+                                _loadedWithGpu = loadedGpu;
+                                _executionProvider = ep;
+                                createdSlot.ActiveUsers++;
+                                slot = createdSlot;
+                                usingGpu = loadedGpu;
+                                executionProvider = ep;
+                            }
+                        }
+
+                        DisposeSessionQuietly(replacedToDispose);
+                        if (disposeCreatedImmediately)
+                        {
+                            DisposeSessionQuietly(created);
+                            ObjectDisposedException.ThrowIf(_disposed, this);
+                            throw new OperationCanceledException("BPM ONNX 会话在初始化期间被卸载。");
+                        }
                     }
                 }
-
-                DisposeSessionQuietly(replaced);
-                if (disposeImmediately)
+                finally
                 {
-                    DisposeSessionQuietly(session);
-                    ObjectDisposedException.ThrowIf(_disposed, this);
-                    throw new OperationCanceledException("BPM ONNX 会话在初始化期间被卸载。");
+                    _initGate.Release();
                 }
             }
 
             try
             {
-                var logits = Execute(session, melBuffer1500x128);
+                var logits = Execute(slot!.Session, melBuffer1500x128);
                 return (logits, executionProvider);
             }
             catch (Exception ex) when (usingGpu)
             {
-                // 显卡驱动 TDR / 设备重置或算子在特定旧驱动下不支持：回退 CPU 重试一次。
+                // 显卡驱动 TDR / 设备重置或算子在特定旧驱动下不支持：先检查是否已卸载/释放，再回退 CPU 重试一次。
+                ReleaseSlot(slot);
+                slot = null;
+
+                lock (_gate)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    if (_unloadRequested)
+                    {
+                        throw new OperationCanceledException("BPM ONNX 会话在回退重试期间被卸载。");
+                    }
+                }
+
                 _logger.Warn($"DirectML BPM inference failed ({ex.Message}); retrying on CPU EP.");
                 var (cpuSession, _, cpuEp) = CreateSession(modelPath, preferGpu: false);
-                InferenceSession? oldGpuSession = null;
+                var cpuSlot = new SessionSlot(cpuSession);
+                InferenceSession? oldGpuToDispose = null;
                 bool disposeCpuImmediately = false;
                 lock (_gate)
                 {
@@ -188,15 +251,18 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
                     }
                     else
                     {
-                        oldGpuSession = _session;
-                        _session = cpuSession;
+                        oldGpuToDispose = RetireSlotLocked(_sessionSlot);
+                        _sessionSlot = cpuSlot;
                         _loadedModelPath = modelPath;
                         _loadedWithGpu = false;
                         _executionProvider = cpuEp;
+                        cpuSlot.ActiveUsers++;
+                        slot = cpuSlot;
+                        executionProvider = cpuEp;
                     }
                 }
 
-                DisposeSessionQuietly(oldGpuSession);
+                DisposeSessionQuietly(oldGpuToDispose);
                 if (disposeCpuImmediately)
                 {
                     DisposeSessionQuietly(cpuSession);
@@ -204,28 +270,44 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
                     throw new OperationCanceledException("BPM ONNX 会话在回退重试期间被卸载。");
                 }
 
-                var logits = Execute(cpuSession, melBuffer1500x128);
+                var logits = Execute(cpuSlot.Session, melBuffer1500x128);
                 return (logits, cpuEp);
             }
         }
         finally
         {
-            InferenceSession? sessionToDispose = null;
+            InferenceSession? slotToDispose = null;
+            InferenceSession? deferredHostToDispose = null;
             bool deferredCleanupRan = false;
             bool loggedUnload = false;
             lock (_gate)
             {
+                if (slot is not null)
+                {
+                    slot.ActiveUsers--;
+                    if (slot.ActiveUsers <= 0 && slot.RetireRequested)
+                    {
+                        slotToDispose = slot.Session;
+                    }
+                }
+
                 _activeRuns--;
                 if (_activeRuns == 0 && (_disposed || _unloadRequested))
                 {
                     deferredCleanupRan = true;
-                    sessionToDispose = DetachSessionLocked();
-                    loggedUnload = !_disposed && _unloadRequested && sessionToDispose is not null;
+                    var detached = DetachSessionLocked();
+                    if (!ReferenceEquals(detached, slotToDispose))
+                    {
+                        deferredHostToDispose = detached;
+                    }
+
+                    loggedUnload = !_disposed && _unloadRequested && (slotToDispose is not null || deferredHostToDispose is not null);
                     _unloadRequested = false;
                 }
             }
 
-            DisposeSessionQuietly(sessionToDispose);
+            DisposeSessionQuietly(slotToDispose);
+            DisposeSessionQuietly(deferredHostToDispose);
             if (deferredCleanupRan)
             {
                 OnDeferredUnloadForTesting?.Invoke();
@@ -238,13 +320,44 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
         }
     }
 
+    private void ReleaseSlot(SessionSlot? slot)
+    {
+        if (slot is null)
+        {
+            return;
+        }
+
+        InferenceSession? toDispose = null;
+        lock (_gate)
+        {
+            slot.ActiveUsers--;
+            if (slot.ActiveUsers <= 0 && slot.RetireRequested)
+            {
+                toDispose = slot.Session;
+            }
+        }
+
+        DisposeSessionQuietly(toDispose);
+    }
+
+    private static InferenceSession? RetireSlotLocked(SessionSlot? slot)
+    {
+        if (slot is null)
+        {
+            return null;
+        }
+
+        slot.RetireRequested = true;
+        return slot.ActiveUsers <= 0 ? slot.Session : null;
+    }
+
     /// <summary>一次完整曲目分析结束后调度空闲释放（0 秒表示立刻 Dispose 释放显存/内存）。</summary>
     public void NotifyAnalysisFinished(int idleUnloadSeconds)
     {
         InferenceSession? toDispose = null;
         lock (_gate)
         {
-            if (_disposed || _session is null)
+            if (_disposed || _sessionSlot is null)
             {
                 return;
             }
@@ -424,11 +537,11 @@ internal sealed class OnnxBeatThisSessionHost : IDisposable
 
     private InferenceSession? DetachSessionLocked()
     {
-        var session = _session;
-        _session = null;
+        var slot = _sessionSlot;
+        _sessionSlot = null;
         _loadedModelPath = null;
         _loadedWithGpu = false;
-        return session;
+        return RetireSlotLocked(slot);
     }
 
     private static void DisposeSessionQuietly(InferenceSession? session)

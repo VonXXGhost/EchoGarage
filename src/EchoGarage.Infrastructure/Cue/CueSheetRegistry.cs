@@ -31,6 +31,8 @@ public sealed class CueSheetRegistry
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ProbeCacheEntry> _probes =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, MissingWarnStamp> _missingAudioWarned =
+        new(StringComparer.OrdinalIgnoreCase);
 
     static CueSheetRegistry()
     {
@@ -120,6 +122,7 @@ public sealed class CueSheetRegistry
 
         var result = new List<ResolvedCueTrack>(sheet.Tracks.Count);
         var audioStates = new Dictionary<string, (bool Exists, string ActualPath, TimeSpan Duration)>(StringComparer.OrdinalIgnoreCase);
+        var warnedMissingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var track in sheet.Tracks)
         {
             if (!audioStates.TryGetValue(track.FilePath, out var audioState))
@@ -137,7 +140,11 @@ public sealed class CueSheetRegistry
 
             if (!audioState.Exists)
             {
-                _logger.Warn($"CUE track audio missing: {track.FilePath} (cue {sheet.Path}, track {track.Number:00})");
+                if (warnedMissingFiles.Add(track.FilePath))
+                {
+                    LogMissingAudioOnce(sheet.Path, track.FilePath, track.Number);
+                }
+
                 continue;
             }
 
@@ -183,7 +190,7 @@ public sealed class CueSheetRegistry
         var (exists, actualPath, usedFallback) = ResolveAudioPath(target.FilePath);
         if (!exists)
         {
-            _logger.Warn($"CUE track audio missing: {target.FilePath} (cue {sheet.Path}, track {target.Number:00})");
+            LogMissingAudioOnce(sheet.Path, target.FilePath, target.Number);
             return false;
         }
 
@@ -278,12 +285,28 @@ public sealed class CueSheetRegistry
 
     public bool Exists(string storagePath)
     {
-        if (!MediaPath.TryParseCuePath(storagePath, out var cuePath, out _))
+        if (!MediaPath.TryParseCuePath(storagePath, out var cuePath, out var trackNumber))
         {
             return File.Exists(storagePath);
         }
 
-        return TryResolve(storagePath, out _);
+        var sheet = TryLoad(cuePath, out _);
+        if (sheet is null)
+        {
+            return false;
+        }
+
+        foreach (var track in sheet.Tracks)
+        {
+            if (track.Number == trackNumber)
+            {
+                // 只校验 CUE 条目存在及底层音频物理文件存在，不触发 TagLib/FFmpeg 时长探测，
+                // 避免文件被短暂占用（播放/写标签）导致播放列表清理误删有效分轨。
+                return ResolveAudioPath(track.FilePath).Exists;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -317,7 +340,7 @@ public sealed class CueSheetRegistry
         foreach (var entry in _sheets)
         {
             var sheet = entry.Value.Sheet;
-            if (sheet is not null && SheetReferencesAudio(sheet, normalized))
+            if (sheet is not null && !sheet.IsSplitTrackSheet && SheetReferencesAudio(sheet, normalized))
             {
                 candidateCues.Add(entry.Key);
             }
@@ -359,7 +382,7 @@ public sealed class CueSheetRegistry
             // audio file must still be recognised as CUE-referenced so the rows can be
             // marked missing instead of being re-indexed as a standalone track.
             var sheet = TryLoad(cuePath, out _);
-            if (sheet is not null && SheetReferencesAudio(sheet, normalized))
+            if (sheet is not null && !sheet.IsSplitTrackSheet && SheetReferencesAudio(sheet, normalized))
             {
                 matches.Add(sheet.Path);
             }
@@ -431,6 +454,7 @@ public sealed class CueSheetRegistry
     {
         _sheets.Clear();
         _probes.Clear();
+        _missingAudioWarned.Clear();
     }
 
     /// <summary>
@@ -456,39 +480,53 @@ public sealed class CueSheetRegistry
 
             AudioProbe? probe = null;
             var cacheable = true;
-            try
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                using var file = TagLib.File.Create(normalized, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
-                var duration = file.Properties.Duration;
-                var bitrate = file.Properties.AudioBitrate;
-                var sampleRate = file.Properties.AudioSampleRate;
-                var channels = file.Properties.AudioChannels;
-                if (duration > TimeSpan.Zero && sampleRate > 0 && channels > 0)
+                cacheable = true;
+                try
                 {
-                    if (bitrate <= 0 && info.Length > 0)
+                    using var file = TagLib.File.Create(normalized, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
+                    var duration = file.Properties.Duration;
+                    var bitrate = file.Properties.AudioBitrate;
+                    var sampleRate = file.Properties.AudioSampleRate;
+                    var channels = file.Properties.AudioChannels;
+                    if (duration > TimeSpan.Zero && sampleRate > 0 && channels > 0)
                     {
-                        bitrate = Math.Max(1, (int)Math.Round(info.Length * 8.0 / duration.TotalMilliseconds));
+                        if (bitrate <= 0 && info.Length > 0)
+                        {
+                            bitrate = Math.Max(1, (int)Math.Round(info.Length * 8.0 / duration.TotalMilliseconds));
+                        }
+
+                        probe = new AudioProbe(duration, bitrate, sampleRate, channels);
                     }
 
-                    probe = new AudioProbe(duration, bitrate, sampleRate, channels);
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    cacheable = false;
+                    if (attempt == 0)
+                    {
+                        Thread.Sleep(25);
+                        continue;
+                    }
+
+                    _logger.Debug($"CUE audio probe I/O failed for {normalized}: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    _logger.Debug($"CUE audio probe via TagLib failed for {normalized}: {ex.Message}");
+                    break;
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                cacheable = false;
-                _logger.Debug($"CUE audio probe I/O failed for {normalized}: {ex.Message}");
-            }
-            catch (Exception ex)
-            {
-                _logger.Debug($"CUE audio probe via TagLib failed for {normalized}: {ex.Message}");
-            }
 
-            if (probe is null && cacheable && FfmpegAudioReader.TryProbe(normalized, out var ffProbe))
+            if (probe is null && FfmpegAudioReader.TryProbe(normalized, out var ffProbe))
             {
                 var bitrate = ffProbe.Duration > TimeSpan.Zero && info.Length > 0
                     ? Math.Max(1, (int)Math.Round(info.Length * 8.0 / ffProbe.Duration.TotalMilliseconds))
                     : 0;
                 probe = new AudioProbe(ffProbe.Duration, bitrate, ffProbe.SampleRate, ffProbe.Channels);
+                cacheable = true;
             }
 
             if (cacheable)
@@ -681,7 +719,40 @@ public sealed class CueSheetRegistry
         return score;
     }
 
+    private void LogMissingAudioOnce(string cuePath, string declaredFilePath, int trackNumber)
+    {
+        var key = $"{cuePath}\u0000{declaredFilePath}";
+        var cueTicks = _sheets.TryGetValue(cuePath, out var cached)
+            ? cached.Stamp.ModifiedAtUtc.Ticks
+            : 0L;
+        var dirTicks = 0L;
+        try
+        {
+            var dir = Path.GetDirectoryName(declaredFilePath);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                dirTicks = Directory.GetLastWriteTimeUtc(dir).Ticks;
+            }
+        }
+        catch
+        {
+            // Ignore directory stat errors.
+        }
+
+        var stamp = new MissingWarnStamp(cueTicks, dirTicks);
+        if (_missingAudioWarned.TryGetValue(key, out var previous) && previous == stamp)
+        {
+            _logger.Debug($"CUE track audio still missing: {declaredFilePath} (cue {cuePath}, track {trackNumber:00})");
+            return;
+        }
+
+        _missingAudioWarned[key] = stamp;
+        _logger.Warn($"CUE track audio missing: {declaredFilePath} (cue {cuePath}, track {trackNumber:00})");
+    }
+
     private readonly record struct FileStamp(DateTime ModifiedAtUtc, long Length);
+
+    private readonly record struct MissingWarnStamp(long CueTicks, long DirTicks);
 
     private sealed record SheetCacheEntry(FileStamp Stamp, CueSheet? Sheet, string? Error);
 

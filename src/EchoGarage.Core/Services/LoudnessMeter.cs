@@ -241,15 +241,20 @@ public sealed class LoudnessMeter
             (1.0 - k / preQ + k * k) / a0);
 
         // 第二级 RLB 高通（-38 Hz 附近的高通，抵消 DC 与低频）。
+        // 按 48 kHz BS.1770 参考分母 d_48k 做分子归一化：48 kHz 下精确为 (1, -2, 1) 与官方表逐位一致，
+        // 8–16 kHz 低采样率下消除双线性变换高频通带增益漂移（< 0.01 LU）。
         const double rlbFrequency = 38.13547087602444;
         const double rlbQ = 0.5003270373238773;
 
         var rlbK = Math.Tan(Math.PI * rlbFrequency / sampleRate);
         var d = 1.0 + rlbK / rlbQ + rlbK * rlbK;
+        var rlbK48 = Math.Tan(Math.PI * rlbFrequency / 48000.0);
+        var d48 = 1.0 + rlbK48 / rlbQ + rlbK48 * rlbK48;
+        var bScale = d48 / d;
         var rlbFilter = new BiquadCoefficients(
-            1.0,
-            -2.0,
-            1.0,
+            bScale,
+            -2.0 * bScale,
+            bScale,
             2.0 * (rlbK * rlbK - 1.0) / d,
             (1.0 - rlbK / rlbQ + rlbK * rlbK) / d);
 

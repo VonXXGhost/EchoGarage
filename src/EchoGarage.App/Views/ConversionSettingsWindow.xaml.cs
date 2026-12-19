@@ -100,6 +100,7 @@ public partial class ConversionSettingsWindow : ThemedWindow
 
     private readonly IDialogService _dialogs;
     private readonly List<ConversionPreset> _presets;
+    private readonly IReadOnlyList<HotkeyBinding> _playbackHotkeys;
     private readonly Dictionary<ConversionPreset, Dictionary<ConversionFormat, int>> _qualityByFormat = [];
     private ConversionPreset? _loadedPreset;
     private ConversionFormat _loadedFormat;
@@ -108,10 +109,12 @@ public partial class ConversionSettingsWindow : ThemedWindow
 
     public ConversionSettingsWindow(
         IReadOnlyList<ConversionPreset> presets,
-        IDialogService dialogs)
+        IDialogService dialogs,
+        IReadOnlyList<HotkeyBinding>? playbackHotkeys = null)
     {
         InitializeComponent();
         _dialogs = dialogs;
+        _playbackHotkeys = playbackHotkeys ?? [];
         _presets = presets.Select(preset => preset.Clone()).ToList();
         if (_presets.Count == 0)
         {
@@ -548,6 +551,15 @@ public partial class ConversionSettingsWindow : ThemedWindow
             return;
         }
 
+        var playbackConflict = FindPlaybackHotkeyConflict(canonical);
+        if (playbackConflict is not null)
+        {
+            button.Gesture = e.PreviousGesture;
+            preset.Hotkey = e.PreviousGesture;
+            SetStatus($"快捷键“{HotkeyGesture.FormatDisplay(canonical)}”已被播放器快捷键“{SettingsWindow.GetHotkeyActionLabel(playbackConflict.Action)}”使用。", error: true);
+            return;
+        }
+
         SetStatus($"快捷键已设置为 {HotkeyGesture.FormatDisplay(canonical)}。", error: false);
     }
 
@@ -592,12 +604,24 @@ public partial class ConversionSettingsWindow : ThemedWindow
                 return false;
             }
 
+            var playbackConflict = FindPlaybackHotkeyConflict(canonical);
+            if (playbackConflict is not null)
+            {
+                SetStatus($"预设“{DisplayName(preset)}”的快捷键“{HotkeyGesture.FormatDisplay(canonical)}”与播放器快捷键“{SettingsWindow.GetHotkeyActionLabel(playbackConflict.Action)}”冲突。", error: true);
+                return false;
+            }
+
             gestures[canonical] = DisplayName(preset);
             preset.Hotkey = canonical;
         }
 
         return true;
     }
+
+    private HotkeyBinding? FindPlaybackHotkeyConflict(string canonicalGesture) =>
+        _playbackHotkeys.FirstOrDefault(binding =>
+            !string.IsNullOrWhiteSpace(binding.Gesture) &&
+            string.Equals(CanonicalHotkey(binding.Gesture), canonicalGesture, StringComparison.OrdinalIgnoreCase));
 
     private static string CanonicalHotkey(string? text)
     {
@@ -623,7 +647,7 @@ public partial class ConversionSettingsWindow : ThemedWindow
         }
 
         var selectedIndex = PresetList.SelectedIndex;
-        var presets = ConversionPresetFactory.NormalizeAll(_presets, null, null);
+        var presets = ConversionPresetFactory.NormalizeAll(_presets, _playbackHotkeys, null);
         _presets.Clear();
         _presets.AddRange(presets);
         _qualityByFormat.Clear();

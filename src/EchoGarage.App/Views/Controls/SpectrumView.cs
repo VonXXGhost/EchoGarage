@@ -235,7 +235,7 @@ public sealed class SpectrumView : FrameworkElement
             ReadCurrentDpi(),
             Options,
             SpectrumRenderStyle.FromBrushes(BarBottomBrush, BarTopBrush, PeakBrush, GraticuleBrush, LabelBrush),
-            _session?.CurrentFrame);
+            _session?.CaptureSnapshotFrame());
     }
 
     private static void OnVisualConfigChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

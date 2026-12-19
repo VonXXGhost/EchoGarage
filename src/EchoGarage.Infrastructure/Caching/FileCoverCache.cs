@@ -57,8 +57,12 @@ public sealed class FileCoverCache : ICoverCache
         return ResolveInDirectory(Volatile.Read(ref _coversDirectory), coverKey);
     }
 
-    private static string? ResolveInDirectory(string coversDirectory, string coverKey)
+    private static string? ResolveInDirectory(string coversDirectory, string coverKey) =>
+        ResolveInDirectory(coversDirectory, coverKey, out _);
+
+    private static string? ResolveInDirectory(string coversDirectory, string coverKey, out DateTime lastWriteTimeUtc)
     {
+        lastWriteTimeUtc = default;
         foreach (var extension in SupportedCoverExtensions)
         {
             var candidate = System.IO.Path.Combine(coversDirectory, coverKey + extension);
@@ -69,6 +73,7 @@ public sealed class FileCoverCache : ICoverCache
                 var info = new FileInfo(candidate);
                 if (info.Exists && info.Length > 0)
                 {
+                    lastWriteTimeUtc = info.LastWriteTimeUtc;
                     return candidate;
                 }
             }
@@ -88,27 +93,32 @@ public sealed class FileCoverCache : ICoverCache
             return null;
         }
 
-        var stamp = $"{request.ModifiedAtUtc.Ticks}:{request.FileSize}";
-        var dirStamp = GetDirectoryStamp(request.TrackPath);
-        var negativeEntry = $"{stamp}|dir:{dirStamp}";
         var isAlbumKey = request.CoverKey.StartsWith("album_", StringComparison.Ordinal);
-
         var fastDirectory = Volatile.Read(ref _coversDirectory);
-        var fastStampPath = System.IO.Path.Combine(fastDirectory, request.CoverKey + ".stamp");
-        var fastMarker = System.IO.Path.Combine(fastDirectory, request.CoverKey + ".none");
+        var existing = ResolveInDirectory(fastDirectory, request.CoverKey, out var existingWriteUtc);
 
-        var existing = ResolveInDirectory(fastDirectory, request.CoverKey);
-        var cachedStamp = await ReadTextIfExistsAsync(fastStampPath, cancellationToken).ConfigureAwait(false);
+        // 专辑封面热命中快速路径：无需 stat 源目录时间戳、也无需读 .stamp，单次 stat 即返回。
+        if (isAlbumKey && existing is not null)
+        {
+            TouchIfStale(existing, existingWriteUtc);
+            return existing;
+        }
+
+        var stamp = $"{request.ModifiedAtUtc.Ticks}:{request.FileSize}";
+        var fastStampPath = System.IO.Path.Combine(fastDirectory, request.CoverKey + ".stamp");
         if (existing is not null)
         {
-            // Album covers are shared by every track of the album, so an individual track's
-            // modification stamp must not invalidate artwork extracted from a sibling file.
-            if (isAlbumKey || cachedStamp == stamp)
+            var cachedStamp = await ReadTextIfExistsAsync(fastStampPath, cancellationToken).ConfigureAwait(false);
+            if (cachedStamp == stamp)
             {
-                TouchIfStale(existing);
+                TouchIfStale(existing, existingWriteUtc);
                 return existing;
             }
         }
+
+        var dirStamp = GetDirectoryStamp(request.TrackPath);
+        var negativeEntry = $"{stamp}|dir:{dirStamp}";
+        var fastMarker = System.IO.Path.Combine(fastDirectory, request.CoverKey + ".none");
 
         if (existing is null)
         {
@@ -127,16 +137,22 @@ public sealed class FileCoverCache : ICoverCache
             var stampPath = System.IO.Path.Combine(coversDirectory, request.CoverKey + ".stamp");
             var marker = System.IO.Path.Combine(coversDirectory, request.CoverKey + ".none");
 
-            existing = ResolveInDirectory(coversDirectory, request.CoverKey);
-            cachedStamp = await ReadTextIfExistsAsync(stampPath, cancellationToken).ConfigureAwait(false);
-            if (existing is not null && (isAlbumKey || cachedStamp == stamp))
+            existing = ResolveInDirectory(coversDirectory, request.CoverKey, out existingWriteUtc);
+            if (isAlbumKey && existing is not null)
             {
-                TouchIfStale(existing);
+                TouchIfStale(existing, existingWriteUtc);
                 return existing;
             }
 
-            if (!isAlbumKey && existing is not null && cachedStamp != stamp)
+            if (existing is not null)
             {
+                var cachedStamp = await ReadTextIfExistsAsync(stampPath, cancellationToken).ConfigureAwait(false);
+                if (cachedStamp == stamp)
+                {
+                    TouchIfStale(existing, existingWriteUtc);
+                    return existing;
+                }
+
                 // A per-file cover is stale: the source file changed since it was extracted.
                 DeleteCachedEntry(coversDirectory, request.CoverKey);
             }
@@ -148,19 +164,27 @@ public sealed class FileCoverCache : ICoverCache
             }
 
             var (bytes, mime) = ExtractFromFile(request.TrackPath);
-            if (bytes is null)
+            string? path = null;
+            if (bytes is { Length: > 0 } && ExtensionFor(mime, bytes) is not null)
+            {
+                path = await WriteAsync(coversDirectory, request.CoverKey, bytes, mime, cancellationToken).ConfigureAwait(false);
+            }
+
+            // 内嵌封面缺失或格式不受支持（如损坏/TIFF/PDF 占位图片）时，仍回退查找目录封面，避免误写 .none。
+            if (path is null)
             {
                 var folderCover = FindFolderCover(request.TrackPath);
                 if (folderCover is not null)
                 {
-                    bytes = await File.ReadAllBytesAsync(folderCover, cancellationToken).ConfigureAwait(false);
-                    mime = MimeFromExtension(folderCover);
+                    var folderBytes = await File.ReadAllBytesAsync(folderCover, cancellationToken).ConfigureAwait(false);
+                    var folderMime = MimeFromExtension(folderCover);
+                    if (folderBytes.Length > 0)
+                    {
+                        path = await WriteAsync(coversDirectory, request.CoverKey, folderBytes, folderMime, cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
 
-            var path = bytes is null
-                ? null
-                : await WriteAsync(coversDirectory, request.CoverKey, bytes, mime, cancellationToken).ConfigureAwait(false);
             if (path is null)
             {
                 var updatedMarker = isAlbumKey
@@ -224,12 +248,13 @@ public sealed class FileCoverCache : ICoverCache
         _maintenanceGate.Release();
     }
 
-    private void TouchIfStale(string path)
+    private void TouchIfStale(string path, DateTime knownLastWriteTimeUtc)
     {
         try
         {
             var now = DateTime.UtcNow;
-            if (File.GetLastWriteTimeUtc(path) < now - LruTouchInterval)
+            var writeUtc = knownLastWriteTimeUtc != default ? knownLastWriteTimeUtc : File.GetLastWriteTimeUtc(path);
+            if (writeUtc < now - LruTouchInterval)
             {
                 File.SetLastWriteTimeUtc(path, now);
             }
@@ -438,10 +463,37 @@ public sealed class FileCoverCache : ICoverCache
 
         var limitBytes = (long)LimitMb * 1024 * 1024;
         var files = new List<FileInfo>();
+        var liveCoverKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var stampPaths = new List<string>();
+        var staleTempCutoff = DateTime.UtcNow.AddHours(-1);
         long total = 0;
         foreach (var path in Directory.EnumerateFiles(coversDirectory))
         {
+            var fileName = System.IO.Path.GetFileName(path);
+            if (fileName.Contains(".tmp", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(path) < staleTempCutoff)
+                    {
+                        TryDelete(path);
+                    }
+                }
+                catch
+                {
+                    // Ignore transient cleanup failure.
+                }
+
+                continue;
+            }
+
             var extension = System.IO.Path.GetExtension(path);
+            if (string.Equals(extension, ".stamp", StringComparison.OrdinalIgnoreCase))
+            {
+                stampPaths.Add(path);
+                continue;
+            }
+
             if (!SupportedCoverExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
@@ -451,11 +503,22 @@ public sealed class FileCoverCache : ICoverCache
             {
                 var info = new FileInfo(path);
                 files.Add(info);
+                liveCoverKeys.Add(System.IO.Path.GetFileNameWithoutExtension(path));
                 total += info.Length;
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 _logger.Debug($"封面缓存统计失败 path={path} error={exception.Message}");
+            }
+        }
+
+        // 顺手清理孤立 .stamp 文件（对应封面图已被删除或手动移除）。
+        foreach (var stampPath in stampPaths)
+        {
+            var key = System.IO.Path.GetFileNameWithoutExtension(stampPath);
+            if (!liveCoverKeys.Contains(key))
+            {
+                TryDelete(stampPath);
             }
         }
 
@@ -577,8 +640,9 @@ public sealed class FileCoverCache : ICoverCache
             var pictures = file.Tag.Pictures;
             if (pictures is { Length: > 0 })
             {
-                var picture = pictures.FirstOrDefault(p => p.Type == TagLib.PictureType.FrontCover) ?? pictures[0];
-                if (picture.Data.Count > 0)
+                var picture = pictures.FirstOrDefault(p => p.Type == TagLib.PictureType.FrontCover && p.Data.Count > 0)
+                              ?? pictures.FirstOrDefault(p => p.Data.Count > 0);
+                if (picture is not null)
                 {
                     return (picture.Data.Data, picture.MimeType ?? GuessMime(picture.Data.Data));
                 }
@@ -672,36 +736,45 @@ public sealed class FileCoverCache : ICoverCache
 
     private static string? ExtensionFor(string? mime, byte[] bytes)
     {
-        switch (mime?.ToLowerInvariant())
-        {
-            case "image/jpeg" or "image/jpg":
-                return ".jpg";
-            case "image/png":
-                return ".png";
-            case "image/webp":
-                return ".webp";
-            case "image/bmp":
-                return ".bmp";
-            case "image/gif":
-                return ".gif";
-        }
-
-        if (bytes.Length > 3 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+        // 优先依据真实文件头魔数判断格式，避免错误声明的 MIME（例如 PNG 标成 image/jpeg，或纯 RIFF 非 WEBP 数据）污染缓存扩展名。
+        if (bytes.Length >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
         {
             return ".png";
         }
 
-        if (bytes.Length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+        if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
         {
             return ".jpg";
         }
 
-        if (bytes.Length > 11 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F')
+        if (bytes.Length >= 12 &&
+            bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' &&
+            bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P')
         {
             return ".webp";
         }
 
-        return null;
+        if (bytes.Length >= 6 &&
+            bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8' &&
+            (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a')
+        {
+            return ".gif";
+        }
+
+        if (bytes.Length >= 2 && bytes[0] == 'B' && bytes[1] == 'M')
+        {
+            return ".bmp";
+        }
+
+        return mime?.Trim().ToLowerInvariant() switch
+        {
+            "image/jpeg" or "image/jpg" => ".jpg",
+            "image/png" => ".png",
+            "image/webp" => ".webp",
+            "image/bmp" => ".bmp",
+            "image/gif" => ".gif",
+            _ => null
+        };
     }
 
     private static string? MimeFromExtension(string path) => System.IO.Path.GetExtension(path).ToLowerInvariant() switch

@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     private readonly ConversionCoordinator _conversion;
     private readonly LoudnessCoordinator _loudness;
     private readonly Dictionary<DataGridColumn, string> _columnKeys = [];
+    private readonly Dictionary<TrackRowViewModel, CancellationTokenSource> _flatRowCoverLoads = [];
     private static readonly Func<ListBox, IEnumerable, bool>? SetListBoxSelectedItemsDelegate = CreateSetListBoxSelectedItemsDelegate();
     private static readonly Action<MultiSelector>? BeginMultiSelectorUpdateDelegate = CreateMultiSelectorAction("BeginUpdateSelectedItems");
     private static readonly Action<MultiSelector>? EndMultiSelectorUpdateDelegate = CreateMultiSelectorAction("EndUpdateSelectedItems");
@@ -172,6 +173,7 @@ public partial class MainWindow : Window
         ThemeManager.ThemeApplied -= OnThemeApplied;
         TrackGrid.ColumnReordered -= OnTrackGridColumnReordered;
         Closed -= OnClosed;
+        CancelAllFlatRowCoverLoads();
         ClearNowPlayingCoverLruTracking();
         _hotkeys.Dispose();
         _vm.PropertyChanged -= OnViewModelPropertyChanged;
@@ -219,6 +221,21 @@ public partial class MainWindow : Window
             if (!_vm.IsGroupedViewActive && _trackGridColumnsDirty)
             {
                 ApplyLayout();
+            }
+        }
+        else if (e.PropertyName is nameof(MainViewModel.SelectedRow))
+        {
+            if (_vm.IsNowPlayingPageActive && !_suppressSelectionSync)
+            {
+                _suppressSelectionSync = true;
+                try
+                {
+                    NowPlayingPageList.SelectedItem = _vm.SelectedRow;
+                }
+                finally
+                {
+                    _suppressSelectionSync = false;
+                }
             }
         }
         else if (e.PropertyName is nameof(MainViewModel.HasCurrentTrack))
@@ -415,11 +432,13 @@ public partial class MainWindow : Window
     private static readonly IReadOnlyDictionary<string, string?> SortPropertyMap = TrackSortMap.ByKey;
 
     private string? _appliedLayoutSignature;
+    private string? _appliedStructuralSignature;
 
     private void ApplyLayout()
     {
         var layout = _vm.CurrentLayout;
         var signature = BuildLayoutSignature(layout);
+        var structuralSignature = BuildStructuralLayoutSignature(layout);
         if (_vm.IsGroupedViewActive)
         {
             // 分组视图激活时 TrackGrid 不可见：标记列定义脏并延迟到切回扁平视图时再重建，
@@ -447,8 +466,22 @@ public partial class MainWindow : Window
             return;
         }
 
+        // 列集合顺序未变、仅列宽或排序变化时，原地更新列宽与排序箭头，避免拆装 ItemsSource 清空多选与重建全部单元格。
+        if (TrackGrid.Columns.Count > 0 &&
+            string.Equals(structuralSignature, _appliedStructuralSignature, StringComparison.Ordinal))
+        {
+            ApplyColumnWidthsInPlace(layout);
+            _appliedLayoutSignature = signature;
+            _trackGridColumnsDirty = false;
+            UpdateSortGlyphs();
+            UpdateGroupedHeaderInset();
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateGroupedHeaderInset));
+            ScrollToCurrentRow();
+            return;
+        }
+
         _host.Logger.Debug($"Applying layout: groupCoverSize={_vm.GroupCoverSize:F1} signature={signature}");
-        RebuildColumns(layout, signature);
+        RebuildColumns(layout, signature, structuralSignature);
         _trackGridColumnsDirty = false;
         UpdateGroupedHeaderInset();
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(UpdateGroupedHeaderInset));
@@ -460,68 +493,119 @@ public partial class MainWindow : Window
             .Where(c => c.Visible)
             .Select(c => $"{c.Key}:{(int)Math.Round(c.Width)}"));
 
-    private void RebuildColumns(PlaylistViewLayout layout, string signature)
-    {
-        // Changing DataGrid.Columns while rows own cells can crash DataGridCellsPanel
-        // ("index out of range" during arrange). Detach the items first, rebuild, reattach.
-        var selectedRow = _vm.SelectedRow;
-        TrackGrid.ItemsSource = null;
-        _columnKeys.Clear();
-        TrackGrid.Columns.Clear();
+    private static string BuildStructuralLayoutSignature(PlaylistViewLayout layout) =>
+        "s|" + string.Join("|", layout.Columns
+            .Where(c => c.Visible)
+            .Select(c => c.Key));
 
+    private void ApplyColumnWidthsInPlace(PlaylistViewLayout layout)
+    {
+        var widthByKey = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (var column in layout.Columns.Where(c => c.Visible))
         {
             var descriptor = ColumnCatalog.Find(column.Key);
-            if (descriptor is null)
+            if (descriptor is not null)
             {
-                continue;
+                widthByKey[column.Key] = Math.Max(descriptor.MinWidth, column.Width);
             }
-
-            var cellTemplate = TryFindResource("Cell." + ToPascalCase(column.Key)) as DataTemplate;
-            if (cellTemplate is null)
-            {
-                continue;
-            }
-
-            SortPropertyMap.TryGetValue(column.Key, out var sortProperty);
-            var width = Math.Max(descriptor.MinWidth, column.Width);
-
-            var gridColumn = new DataGridTemplateColumn
-            {
-                Header = descriptor.Header,
-                CellTemplate = cellTemplate,
-                Width = new DataGridLength(width, DataGridLengthUnitType.Pixel),
-                MinWidth = descriptor.MinWidth,
-                MaxWidth = 1400,
-                SortMemberPath = sortProperty,
-                CanUserSort = descriptor.Sortable && sortProperty is not null,
-                IsReadOnly = true
-            };
-
-            if (sortProperty is not null &&
-                string.Equals(layout.SortColumn, sortProperty, StringComparison.Ordinal))
-            {
-                gridColumn.SortDirection = layout.SortDescending
-                    ? ListSortDirection.Descending
-                    : ListSortDirection.Ascending;
-            }
-
-            _columnKeys[gridColumn] = descriptor.Key;
-            TrackGrid.Columns.Add(gridColumn);
         }
 
-        BindingOperations.SetBinding(TrackGrid, ItemsControl.ItemsSourceProperty,
-            new Binding(nameof(MainViewModel.TracksView)) { Source = _vm });
-        // Rebinding ItemsSource makes the DataGrid clear the view's SortDescriptions; restore
-        // the saved sort before rows are rendered.
-        _vm.ReapplySort();
-        if (selectedRow is not null)
+        foreach (var (gridColumn, key) in _columnKeys)
         {
-            TrackGrid.SelectedItem = selectedRow;
+            if (widthByKey.TryGetValue(key, out var width) &&
+                Math.Abs(gridColumn.Width.Value - width) >= 0.5)
+            {
+                gridColumn.Width = new DataGridLength(width, DataGridLengthUnitType.Pixel);
+            }
         }
+    }
 
-        _appliedLayoutSignature = signature;
-        UpdateSortGlyphs();
+    private void RebuildColumns(PlaylistViewLayout layout, string signature, string structuralSignature)
+    {
+        // Changing DataGrid.Columns while rows own cells can crash DataGridCellsPanel
+        // ("index out of range" during arrange). Detach under _suppressSelectionSync so
+        // clearing ItemsSource does not wipe _vm.SelectedRows, then restore full multi-selection.
+        var selectedRow = _vm.SelectedRow;
+        var selectedRowsSnapshot = _vm.SelectedRows.Count > 0 ? _vm.SelectedRows.ToList() : null;
+        CancelAllFlatRowCoverLoads();
+        _suppressSelectionSync = true;
+        try
+        {
+            TrackGrid.ItemsSource = null;
+            _columnKeys.Clear();
+            TrackGrid.Columns.Clear();
+
+            foreach (var column in layout.Columns.Where(c => c.Visible))
+            {
+                var descriptor = ColumnCatalog.Find(column.Key);
+                if (descriptor is null)
+                {
+                    continue;
+                }
+
+                var cellTemplate = TryFindResource("Cell." + ToPascalCase(column.Key)) as DataTemplate;
+                if (cellTemplate is null)
+                {
+                    continue;
+                }
+
+                SortPropertyMap.TryGetValue(column.Key, out var sortProperty);
+                var width = Math.Max(descriptor.MinWidth, column.Width);
+
+                var gridColumn = new DataGridTemplateColumn
+                {
+                    Header = descriptor.Header,
+                    CellTemplate = cellTemplate,
+                    Width = new DataGridLength(width, DataGridLengthUnitType.Pixel),
+                    MinWidth = descriptor.MinWidth,
+                    MaxWidth = 1400,
+                    SortMemberPath = sortProperty,
+                    CanUserSort = descriptor.Sortable && sortProperty is not null,
+                    IsReadOnly = true
+                };
+
+                if (sortProperty is not null &&
+                    string.Equals(layout.SortColumn, sortProperty, StringComparison.Ordinal))
+                {
+                    gridColumn.SortDirection = layout.SortDescending
+                        ? ListSortDirection.Descending
+                        : ListSortDirection.Ascending;
+                }
+
+                _columnKeys[gridColumn] = descriptor.Key;
+                TrackGrid.Columns.Add(gridColumn);
+            }
+
+            BindingOperations.SetBinding(TrackGrid, ItemsControl.ItemsSourceProperty,
+                new Binding(nameof(MainViewModel.TracksView)) { Source = _vm });
+            // Rebinding ItemsSource makes the DataGrid clear the view's SortDescriptions; restore
+            // the saved sort before rows are rendered.
+            _vm.ReapplySort();
+
+            if (selectedRowsSnapshot is not null)
+            {
+                _vm.SelectedRows.Clear();
+                foreach (var row in selectedRowsSnapshot)
+                {
+                    row.IsSelected = true;
+                    _vm.SelectedRows.Add(row);
+                }
+            }
+
+            if (selectedRow is not null)
+            {
+                _vm.SelectedRow = selectedRow;
+            }
+
+            ApplySelection(TrackGrid);
+            _appliedLayoutSignature = signature;
+            _appliedStructuralSignature = structuralSignature;
+            UpdateSortGlyphs();
+        }
+        finally
+        {
+            _suppressSelectionSync = false;
+        }
     }
 
     private static string ToPascalCase(string key) =>
@@ -648,7 +732,10 @@ public partial class MainWindow : Window
     {
         if (e.Row.DataContext is TrackRowViewModel row)
         {
-            _ = _vm.LoadRowCoverAsync(row);
+            CancelFlatRowCoverLoad(row);
+            var cts = new CancellationTokenSource();
+            _flatRowCoverLoads[row] = cts;
+            _ = LoadFlatRowCoverTrackedAsync(row, cts);
         }
     }
 
@@ -656,8 +743,58 @@ public partial class MainWindow : Window
     {
         if (e.Row.DataContext is TrackRowViewModel row)
         {
+            CancelFlatRowCoverLoad(row);
             row.CoverImage = null;
         }
+    }
+
+    private async Task LoadFlatRowCoverTrackedAsync(TrackRowViewModel row, CancellationTokenSource cts)
+    {
+        try
+        {
+            await _vm.LoadRowCoverAsync(row, force: false, cancellationToken: cts.Token);
+        }
+        finally
+        {
+            if (_flatRowCoverLoads.TryGetValue(row, out var current) && ReferenceEquals(current, cts))
+            {
+                _flatRowCoverLoads.Remove(row);
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void CancelFlatRowCoverLoad(TrackRowViewModel row)
+    {
+        if (_flatRowCoverLoads.Remove(row, out var cts))
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already finished.
+            }
+        }
+    }
+
+    private void CancelAllFlatRowCoverLoads()
+    {
+        foreach (var cts in _flatRowCoverLoads.Values)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already finished.
+            }
+        }
+
+        _flatRowCoverLoads.Clear();
     }
 
     private void OnTrackSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -2999,18 +3136,23 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_conversion.IsRunning || _loudness.IsActive)
+        {
+            if (!_dialogs.Confirm(
+                    "当前有正在进行的音频转换或响度分析任务，退出将会取消这些任务。确定关闭 EchoGarage 吗？",
+                    "退出确认"))
+            {
+                return;
+            }
+
+            _conversion.CancelAndClose();
+            _loudness.CancelAndClose();
+        }
+
         _closing = true;
         try
         {
             var captured = CaptureLayoutFromGrid();
-            if (captured is not null)
-            {
-                _vm.PersistCurrentLayout(captured);
-            }
-            else
-            {
-                _vm.PersistCurrentLayout();
-            }
 
             var settings = _host.Settings.Current;
             settings.WindowMaximized = WindowState == WindowState.Maximized;
@@ -3035,7 +3177,7 @@ public partial class MainWindow : Window
 
             settings.AlbumPanelWidth = _albumPanelWidth;
 
-            await _vm.ShutdownAsync();
+            await _vm.ShutdownAsync(captured);
         }
         catch (Exception ex)
         {

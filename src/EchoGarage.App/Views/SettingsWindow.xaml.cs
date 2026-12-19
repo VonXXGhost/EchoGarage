@@ -506,6 +506,8 @@ public partial class SettingsWindow : ThemedWindow
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        SaveNeroAacPath();
+        SaveLoudnessTarget();
         _playbackStatsTimer.Stop();
         _saveDebounceTimer.Stop();
         if (_pendingDebouncedSave)

@@ -323,7 +323,8 @@ public sealed partial class MainViewModel
         var version = Interlocked.Increment(ref _deviceRefreshVersion);
         try
         {
-            var devices = await Task.Run(() => _host.Player.GetOutputDevices());
+            // 若后台设备监视器已产出快照则直接复用，避免启动阶段与监视器并发触发两次 2 秒 COM 枚举。
+            var devices = _host.DeviceMonitor.CurrentSnapshot ?? await Task.Run(() => _host.Player.GetOutputDevices());
             if (_isDisposed || version != Volatile.Read(ref _deviceRefreshVersion))
             {
                 return;

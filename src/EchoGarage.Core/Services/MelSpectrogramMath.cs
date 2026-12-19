@@ -122,15 +122,107 @@ public static class MelSpectrogramMath
         return (output, frameCount);
     }
 
+    /// <summary>
+    /// 从流式滑动窗口中计算 <c>[startFrame, startFrame + frameCount)</c> 的 Log-Mel 帧并写入 <paramref name="output"/>，
+    /// 与整曲 <see cref="Compute"/> 在起点与末尾均产生一致的 <c>reflect</c> 边界填充，但内存峰值恒定 &lt; 4 MB。
+    /// </summary>
+    public static void ComputeWindowSlice(
+        ReadOnlySpan<float> windowSamples,
+        long windowGlobalStart,
+        long totalStreamSamples,
+        bool isEndOfStream,
+        int startFrame,
+        int frameCount,
+        Span<float> output,
+        double[] re,
+        double[] im,
+        double[] mag,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(startFrame);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameCount);
+        if (frameCount == 0 || windowSamples.Length == 0)
+        {
+            return;
+        }
+
+        if (output.Length < frameCount * NumMels)
+        {
+            throw new ArgumentException("输出 Mel 缓冲区长度不足。", nameof(output));
+        }
+
+        var window = PeriodicHannWindow;
+        var windowLen = windowSamples.Length;
+        for (var f = 0; f < frameCount; f++)
+        {
+            if ((f & 63) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var globalFrame = startFrame + f;
+            var globalCenterStart = (long)globalFrame * HopLength - HalfFft;
+            var localStart = globalCenterStart - windowGlobalStart;
+
+            if (localStart >= 0 && localStart + FftSize <= windowLen &&
+                (!isEndOfStream || globalCenterStart + FftSize <= totalStreamSamples))
+            {
+                var slice = windowSamples.Slice((int)localStart, FftSize);
+                for (var i = 0; i < FftSize; i++)
+                {
+                    re[i] = slice[i] * window[i];
+                    im[i] = 0.0;
+                }
+            }
+            else
+            {
+                var reflectLength = isEndOfStream
+                    ? totalStreamSamples
+                    : Math.Max(totalStreamSamples, windowGlobalStart + windowLen);
+                for (var i = 0; i < FftSize; i++)
+                {
+                    var globalIdx = ReflectIndexLong(globalCenterStart + i, reflectLength);
+                    var localIdx = (int)Math.Clamp(globalIdx - windowGlobalStart, 0, windowLen - 1);
+                    re[i] = windowSamples[localIdx] * window[i];
+                    im[i] = 0.0;
+                }
+            }
+
+            FftInPlace(re, im);
+
+            for (var k = 0; k < NumFreqBins; k++)
+            {
+                mag[k] = Math.Sqrt(re[k] * re[k] + im[k] * im[k]) / StftNormDivisor;
+            }
+
+            var rowOffset = f * NumMels;
+            for (var m = 0; m < NumMels; m++)
+            {
+                var band = MelBands[m];
+                var weights = band.Weights;
+                var start = band.StartBin;
+                double sum = 0.0;
+                for (var j = 0; j < weights.Length; j++)
+                {
+                    sum += mag[start + j] * weights[j];
+                }
+
+                output[rowOffset + m] = MathF.Log(1.0f + LogScale * (float)sum);
+            }
+        }
+    }
+
     /// <summary>与 PyTorch / NumPy <c>mode='reflect'</c> 一致的边界反射索引（不含端点重复）。</summary>
-    internal static int ReflectIndex(int index, int length)
+    internal static int ReflectIndex(int index, int length) => (int)ReflectIndexLong(index, length);
+
+    internal static long ReflectIndexLong(long index, long length)
     {
         if (length <= 1)
         {
             return 0;
         }
 
-        var period = 2 * (length - 1);
+        var period = 2L * (length - 1);
         var m = index % period;
         if (m < 0)
         {

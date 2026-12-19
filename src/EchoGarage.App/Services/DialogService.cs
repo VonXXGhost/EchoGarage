@@ -23,7 +23,7 @@ public sealed class DialogService : IDialogService
 
     public ConversionSettingsResult? EditConversionSettings(IReadOnlyList<ConversionPreset> presets)
     {
-        var window = new ConversionSettingsWindow(presets, this) { Owner = _owner };
+        var window = new ConversionSettingsWindow(presets, this, _host.Settings.Current.Hotkeys) { Owner = _owner };
         return window.ShowDialog() == true ? window.Result : null;
     }
 

@@ -18,6 +18,7 @@ public sealed class SpectrumProcessor
     private readonly double[] _bandInterpWeight;
     private readonly double[] _bandGainDb;
     private readonly float[] _window;
+    private readonly float[] _inputScratch;
     private readonly Complex[] _fft;
     private readonly double[] _bandDb;
     private readonly double _amplitudeScale;
@@ -45,6 +46,7 @@ public sealed class SpectrumProcessor
         _amplitudeScale = 2.0 / coherentGain;
 
         _fft = new Complex[FftSize];
+        _inputScratch = new float[FftSize];
         _bandDb = new double[options.BandCount];
         _bandStartBins = new int[options.BandCount];
         _bandEndBins = new int[options.BandCount];
@@ -103,6 +105,9 @@ public sealed class SpectrumProcessor
 
     /// <summary>频段数。</summary>
     public int BandCount => _bandDb.Length;
+
+    /// <summary>该处理器实例专属的时域 FFT 输入缓冲（与 <see cref="FftSize"/> 严格绑定）。</summary>
+    internal float[] InputScratch => _inputScratch;
 
     /// <summary>上一帧是否整段低于静音阈值（-100 dBFS）。</summary>
     public bool LastFrameSilent { get; private set; }

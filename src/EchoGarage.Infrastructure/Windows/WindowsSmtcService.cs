@@ -44,6 +44,9 @@ public sealed class WindowsSmtcService : ISystemMediaControls
     private ButtonPressedHandler? _buttonHandler;
     private bool _warnedFailure;
     private volatile bool _disposed;
+    private (AudioPlaybackState State, bool CanPlay, bool CanPause, bool CanNext, bool CanPrevious)? _lastPlaybackState;
+    private (string? Title, string? Artist, string? Album, string? ThumbnailPath)? _lastMetadata;
+    private long _metadataVersion;
 
     public WindowsSmtcService(IAppLogger? logger = null)
     {
@@ -75,26 +78,23 @@ public sealed class WindowsSmtcService : ISystemMediaControls
             {
                 interop = GetActivationFactory(RuntimeClassSmtc, IidSmtcInterop);
                 var smtcIid = IidSmtc;
-                var getForWindow = GetVtableDelegate<GetForWindowDelegate>(interop, 6);
-                ThrowIfFailed(getForWindow(interop, windowHandle, ref smtcIid, out smtc), "GetForWindow");
+                ThrowIfFailed(InvokeGetForWindow(interop, windowHandle, ref smtcIid, out smtc), "GetForWindow");
                 if (smtc == IntPtr.Zero)
                 {
                     return;
                 }
 
-                var putIsEnabled = GetVtableDelegate<PutBoolDelegate>(smtc, 11);
-                ThrowIfFailed(putIsEnabled(smtc, true), "put_IsEnabled");
-
-                var putIsStopEnabled = GetVtableDelegate<PutBoolDelegate>(smtc, 15);
-                ThrowIfFailed(putIsStopEnabled(smtc, true), "put_IsStopEnabled");
+                ThrowIfFailed(InvokePutBool(smtc, 11, true), "put_IsEnabled");
+                ThrowIfFailed(InvokePutBool(smtc, 15, true), "put_IsStopEnabled");
 
                 handler = new ButtonPressedHandler(OnButtonPressed);
-                var addButtonPressed = GetVtableDelegate<AddButtonPressedDelegate>(smtc, 32);
-                ThrowIfFailed(addButtonPressed(smtc, handler.ComObjectPtr, out var token), "add_ButtonPressed");
+                ThrowIfFailed(InvokeAddButtonPressed(smtc, handler.ComObjectPtr, out var token), "add_ButtonPressed");
 
                 _smtc = smtc;
                 _buttonToken = token;
                 _buttonHandler = handler;
+                _lastPlaybackState = null;
+                _lastMetadata = null;
                 smtc = IntPtr.Zero;
                 handler = null;
             }
@@ -125,6 +125,12 @@ public sealed class WindowsSmtcService : ISystemMediaControls
                 return;
             }
 
+            var nextState = (state, canPlay, canPause, canNext, canPrevious);
+            if (_lastPlaybackState == nextState)
+            {
+                return;
+            }
+
             try
             {
                 var status = state switch
@@ -136,12 +142,13 @@ public sealed class WindowsSmtcService : ISystemMediaControls
                     _ => MediaPlaybackStatusClosed
                 };
 
-                ThrowIfFailed(GetVtableDelegate<PutIntDelegate>(_smtc, 7)(_smtc, status), "put_PlaybackStatus");
-                ThrowIfFailed(GetVtableDelegate<PutBoolDelegate>(_smtc, 13)(_smtc, canPlay), "put_IsPlayEnabled");
-                ThrowIfFailed(GetVtableDelegate<PutBoolDelegate>(_smtc, 15)(_smtc, state != AudioPlaybackState.Stopped), "put_IsStopEnabled");
-                ThrowIfFailed(GetVtableDelegate<PutBoolDelegate>(_smtc, 17)(_smtc, canPause), "put_IsPauseEnabled");
-                ThrowIfFailed(GetVtableDelegate<PutBoolDelegate>(_smtc, 25)(_smtc, canPrevious), "put_IsPreviousEnabled");
-                ThrowIfFailed(GetVtableDelegate<PutBoolDelegate>(_smtc, 27)(_smtc, canNext), "put_IsNextEnabled");
+                ThrowIfFailed(InvokePutInt(_smtc, 7, status), "put_PlaybackStatus");
+                ThrowIfFailed(InvokePutBool(_smtc, 13, canPlay), "put_IsPlayEnabled");
+                ThrowIfFailed(InvokePutBool(_smtc, 15, state != AudioPlaybackState.Stopped), "put_IsStopEnabled");
+                ThrowIfFailed(InvokePutBool(_smtc, 17, canPause), "put_IsPauseEnabled");
+                ThrowIfFailed(InvokePutBool(_smtc, 25, canPrevious), "put_IsPreviousEnabled");
+                ThrowIfFailed(InvokePutBool(_smtc, 27, canNext), "put_IsNextEnabled");
+                _lastPlaybackState = nextState;
             }
             catch (Exception ex)
             {
@@ -157,9 +164,58 @@ public sealed class WindowsSmtcService : ISystemMediaControls
             return;
         }
 
+        long version;
         lock (_gate)
         {
             if (_disposed || _smtc == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var nextMeta = (Title: title, Artist: artist, Album: album, ThumbnailPath: thumbnailFilePath);
+            if (_lastMetadata is { } prev &&
+                string.Equals(prev.Title, nextMeta.Title, StringComparison.Ordinal) &&
+                string.Equals(prev.Artist, nextMeta.Artist, StringComparison.Ordinal) &&
+                string.Equals(prev.Album, nextMeta.Album, StringComparison.Ordinal) &&
+                string.Equals(prev.ThumbnailPath, nextMeta.ThumbnailPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            _lastMetadata = nextMeta;
+            version = Interlocked.Increment(ref _metadataVersion);
+        }
+
+        // 把缩略图磁盘读取与 WinRT SMTC 更新移出调用线程（通常是 UI 线程），并按版本号丢弃已被新曲覆盖的旧推送。
+        _ = Task.Run(() => ApplyMetadataBackground(version, title, artist, album, thumbnailFilePath));
+    }
+
+    private void ApplyMetadataBackground(long version, string? title, string? artist, string? album, string? thumbnailFilePath)
+    {
+        if (_disposed || version != Volatile.Read(ref _metadataVersion))
+        {
+            return;
+        }
+
+        byte[]? thumbnailBytes = null;
+        if (!string.IsNullOrWhiteSpace(thumbnailFilePath))
+        {
+            try
+            {
+                if (File.Exists(thumbnailFilePath))
+                {
+                    thumbnailBytes = TryReadThumbnailBytes(thumbnailFilePath);
+                }
+            }
+            catch
+            {
+                // Ignore transient thumbnail read failures.
+            }
+        }
+
+        lock (_gate)
+        {
+            if (_disposed || _smtc == IntPtr.Zero || version != Volatile.Read(ref _metadataVersion))
             {
                 return;
             }
@@ -170,14 +226,14 @@ public sealed class WindowsSmtcService : ISystemMediaControls
             IntPtr streamRef = IntPtr.Zero;
             try
             {
-                ThrowIfFailed(GetVtableDelegate<GetPtrDelegate>(_smtc, 8)(_smtc, out updater), "get_DisplayUpdater");
+                ThrowIfFailed(InvokeGetPtr(_smtc, 8, out updater), "get_DisplayUpdater");
                 if (updater == IntPtr.Zero)
                 {
                     return;
                 }
 
-                ThrowIfFailed(GetVtableDelegate<PutIntDelegate>(updater, 7)(updater, MediaPlaybackTypeMusic), "put_Type");
-                ThrowIfFailed(GetVtableDelegate<GetPtrDelegate>(updater, 12)(updater, out musicProps), "get_MusicProperties");
+                ThrowIfFailed(InvokePutInt(updater, 7, MediaPlaybackTypeMusic), "put_Type");
+                ThrowIfFailed(InvokeGetPtr(updater, 12, out musicProps), "get_MusicProperties");
                 if (musicProps != IntPtr.Zero)
                 {
                     SetHStringProperty(musicProps, 7, title, "put_Title");
@@ -190,9 +246,11 @@ public sealed class WindowsSmtcService : ISystemMediaControls
                     }
                 }
 
-                streamRef = TryCreateThumbnailStreamReference(thumbnailFilePath);
-                ThrowIfFailed(GetVtableDelegate<PutPtrDelegate>(updater, 11)(updater, streamRef), "put_Thumbnail");
-                ThrowIfFailed(GetVtableDelegate<CallVoidDelegate>(updater, 17)(updater), "Update");
+                streamRef = thumbnailBytes is { Length: > 0 }
+                    ? TryCreateThumbnailStreamReferenceFromBytes(thumbnailBytes)
+                    : IntPtr.Zero;
+                ThrowIfFailed(InvokePutPtr(updater, 11, streamRef), "put_Thumbnail");
+                ThrowIfFailed(InvokeCallVoid(updater, 17), "Update");
             }
             catch (Exception ex)
             {
@@ -217,6 +275,8 @@ public sealed class WindowsSmtcService : ISystemMediaControls
 
         lock (_gate)
         {
+            Interlocked.Increment(ref _metadataVersion);
+            _lastMetadata = null;
             if (_disposed || _smtc == IntPtr.Zero)
             {
                 return;
@@ -225,14 +285,14 @@ public sealed class WindowsSmtcService : ISystemMediaControls
             IntPtr updater = IntPtr.Zero;
             try
             {
-                ThrowIfFailed(GetVtableDelegate<GetPtrDelegate>(_smtc, 8)(_smtc, out updater), "get_DisplayUpdater");
+                ThrowIfFailed(InvokeGetPtr(_smtc, 8, out updater), "get_DisplayUpdater");
                 if (updater == IntPtr.Zero)
                 {
                     return;
                 }
 
-                ThrowIfFailed(GetVtableDelegate<CallVoidDelegate>(updater, 16)(updater), "ClearAll");
-                ThrowIfFailed(GetVtableDelegate<CallVoidDelegate>(updater, 17)(updater), "Update");
+                ThrowIfFailed(InvokeCallVoid(updater, 16), "ClearAll");
+                ThrowIfFailed(InvokeCallVoid(updater, 17), "Update");
             }
             catch (Exception ex)
             {
@@ -279,7 +339,7 @@ public sealed class WindowsSmtcService : ISystemMediaControls
             {
                 try
                 {
-                    _ = GetVtableDelegate<RemoveButtonPressedDelegate>(smtc, 33)(smtc, token);
+                    _ = InvokeRemoveButtonPressed(smtc, token);
                 }
                 catch
                 {
@@ -289,7 +349,7 @@ public sealed class WindowsSmtcService : ISystemMediaControls
 
             try
             {
-                _ = GetVtableDelegate<PutBoolDelegate>(smtc, 11)(smtc, false);
+                _ = InvokePutBool(smtc, 11, false);
             }
             catch
             {
@@ -325,24 +385,33 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         }
     }
 
-    internal static unsafe IntPtr TryCreateThumbnailStreamReference(string? thumbnailFilePath)
+    internal static IntPtr TryCreateThumbnailStreamReference(string? thumbnailFilePath)
     {
         if (string.IsNullOrWhiteSpace(thumbnailFilePath) || !File.Exists(thumbnailFilePath))
         {
             return IntPtr.Zero;
         }
 
+        try
+        {
+            var bytes = TryReadThumbnailBytes(thumbnailFilePath);
+            return bytes is { Length: > 0 }
+                ? TryCreateThumbnailStreamReferenceFromBytes(bytes)
+                : IntPtr.Zero;
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
+    private static unsafe IntPtr TryCreateThumbnailStreamReferenceFromBytes(byte[] bytes)
+    {
         IntPtr memStream = IntPtr.Zero;
         IntPtr randomAccessStream = IntPtr.Zero;
         IntPtr streamStatics = IntPtr.Zero;
         try
         {
-            var bytes = TryReadThumbnailBytes(thumbnailFilePath);
-            if (bytes is null || bytes.Length == 0)
-            {
-                return IntPtr.Zero;
-            }
-
             fixed (byte* pBytes = bytes)
             {
                 memStream = SHCreateMemStream(pBytes, (uint)bytes.Length);
@@ -365,7 +434,7 @@ public sealed class WindowsSmtcService : ISystemMediaControls
             streamStatics = GetActivationFactory(RuntimeClassStreamRef, IidStreamRefStatics);
             // IRandomAccessStreamReferenceStatics: IInspectable(0..5), CreateFromFile(6), CreateFromUri(7), CreateFromStream(8).
             ThrowIfFailed(
-                GetVtableDelegate<CreateFromStreamDelegate>(streamStatics, 8)(streamStatics, randomAccessStream, out var streamRef),
+                InvokeCreateFromStream(streamStatics, randomAccessStream, out var streamRef),
                 "CreateFromStream");
             return streamRef;
         }
@@ -421,7 +490,7 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         var hstring = CreateHString(value);
         try
         {
-            ThrowIfFailed(GetVtableDelegate<PutPtrDelegate>(target, slot)(target, hstring), operation);
+            ThrowIfFailed(InvokePutPtr(target, slot, hstring), operation);
         }
         finally
         {
@@ -463,11 +532,82 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         }
     }
 
-    private static TDelegate GetVtableDelegate<TDelegate>(IntPtr comPtr, int slot) where TDelegate : Delegate
+    private static unsafe int InvokeGetForWindow(IntPtr thisPtr, IntPtr appWindow, ref Guid riid, out IntPtr controls)
     {
-        var vtable = Marshal.ReadIntPtr(comPtr);
-        var functionPtr = Marshal.ReadIntPtr(vtable, slot * IntPtr.Size);
-        return Marshal.GetDelegateForFunctionPointer<TDelegate>(functionPtr);
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)vtable[6];
+        IntPtr result = IntPtr.Zero;
+        fixed (Guid* pIid = &riid)
+        {
+            var hr = fn(thisPtr, appWindow, pIid, &result);
+            controls = result;
+            return hr;
+        }
+    }
+
+    private static unsafe int InvokePutBool(IntPtr thisPtr, int slot, bool value)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, byte, int>)vtable[slot];
+        return fn(thisPtr, value ? (byte)1 : (byte)0);
+    }
+
+    private static unsafe int InvokePutInt(IntPtr thisPtr, int slot, int value)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)vtable[slot];
+        return fn(thisPtr, value);
+    }
+
+    private static unsafe int InvokePutPtr(IntPtr thisPtr, int slot, IntPtr value)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtable[slot];
+        return fn(thisPtr, value);
+    }
+
+    private static unsafe int InvokeGetPtr(IntPtr thisPtr, int slot, out IntPtr value)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)vtable[slot];
+        IntPtr result = IntPtr.Zero;
+        var hr = fn(thisPtr, &result);
+        value = result;
+        return hr;
+    }
+
+    private static unsafe int InvokeCallVoid(IntPtr thisPtr, int slot)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtable[slot];
+        return fn(thisPtr);
+    }
+
+    private static unsafe int InvokeAddButtonPressed(IntPtr thisPtr, IntPtr handler, out long token)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, long*, int>)vtable[32];
+        long result = 0;
+        var hr = fn(thisPtr, handler, &result);
+        token = result;
+        return hr;
+    }
+
+    private static unsafe int InvokeRemoveButtonPressed(IntPtr thisPtr, long token)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, long, int>)vtable[33];
+        return fn(thisPtr, token);
+    }
+
+    private static unsafe int InvokeCreateFromStream(IntPtr thisPtr, IntPtr streamPtr, out IntPtr instance)
+    {
+        var vtable = *(nint**)thisPtr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)vtable[8];
+        IntPtr result = IntPtr.Zero;
+        var hr = fn(thisPtr, streamPtr, &result);
+        instance = result;
+        return hr;
     }
 
     private static void ReleaseCom(ref IntPtr comPtr)
@@ -523,33 +663,6 @@ public sealed class WindowsSmtcService : ISystemMediaControls
         int options,
         ref Guid riid,
         out IntPtr ppv);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int GetForWindowDelegate(IntPtr thisPtr, IntPtr appWindow, ref Guid riid, out IntPtr controls);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int PutBoolDelegate(IntPtr thisPtr, [MarshalAs(UnmanagedType.I1)] bool value);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int PutIntDelegate(IntPtr thisPtr, int value);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int PutPtrDelegate(IntPtr thisPtr, IntPtr value);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int GetPtrDelegate(IntPtr thisPtr, out IntPtr value);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CallVoidDelegate(IntPtr thisPtr);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int AddButtonPressedDelegate(IntPtr thisPtr, IntPtr handler, out long token);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int RemoveButtonPressedDelegate(IntPtr thisPtr, long token);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateFromStreamDelegate(IntPtr thisPtr, IntPtr streamPtr, out IntPtr instance);
 
     /// <summary>
     /// 纯托管构造的 <c>ITypedEventHandler&lt;SystemMediaTransportControls, SystemMediaTransportControlsButtonPressedEventArgs&gt;</c>

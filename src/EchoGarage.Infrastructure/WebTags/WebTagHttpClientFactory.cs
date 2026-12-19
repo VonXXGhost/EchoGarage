@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using EchoGarage.Core.Models;
 
@@ -6,9 +7,10 @@ namespace EchoGarage.Infrastructure.WebTags;
 /// <summary>
 /// 按 ADR-022 创建访问 Web 标签源的 <see cref="HttpClient"/>：
 /// 统一解压、超时、浏览器 User-Agent、语言与代理策略；页面抓取与封面下载共用。
-/// 每次请求创建并释放一个 HttpClient（Web 标签是低频操作，优先保证设置即时生效）。
+/// 按代理配置缓存并复用 <see cref="SocketsHttpHandler"/> 连接池（5 分钟连接生命周期），
+/// 既避免重复 TCP/TLS 握手与 socket 耗尽，又能让修改代理设置即时生效。
 /// </summary>
-public sealed class WebTagHttpClientFactory
+public sealed class WebTagHttpClientFactory : IDisposable
 {
     /// <summary>建立 TCP/TLS 连接的超时（秒）。</summary>
     public const int ConnectTimeoutSeconds = 15;
@@ -29,6 +31,7 @@ public sealed class WebTagHttpClientFactory
     private const string AcceptHeader = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
     private readonly Func<HttpMessageHandler>? _handlerFactory;
+    private readonly ConcurrentDictionary<string, SocketsHttpHandler> _pooledHandlers = new(StringComparer.OrdinalIgnoreCase);
 
     public WebTagHttpClientFactory()
     {
@@ -50,6 +53,8 @@ public sealed class WebTagHttpClientFactory
         {
             AutomaticDecompression = DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(ConnectTimeoutSeconds),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
             UseCookies = false
         };
 
@@ -86,8 +91,21 @@ public sealed class WebTagHttpClientFactory
     /// <summary>创建一次请求使用的 <see cref="HttpClient"/>；调用方负责 Dispose。</summary>
     public HttpClient Create(NetworkSettings? settings)
     {
-        var handler = _handlerFactory?.Invoke() ?? CreateHandler(settings);
-        var client = new HttpClient(handler, disposeHandler: true)
+        HttpMessageHandler handler;
+        bool disposeHandler;
+        if (_handlerFactory is not null)
+        {
+            handler = _handlerFactory();
+            disposeHandler = true;
+        }
+        else
+        {
+            var key = BuildPoolKey(settings);
+            handler = _pooledHandlers.GetOrAdd(key, _ => CreateHandler(settings));
+            disposeHandler = false;
+        }
+
+        var client = new HttpClient(handler, disposeHandler)
         {
             Timeout = TimeSpan.FromSeconds(RequestTimeoutSeconds)
         };
@@ -96,5 +114,42 @@ public sealed class WebTagHttpClientFactory
         client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", AcceptLanguage);
         client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", AcceptHeader);
         return client;
+    }
+
+    public void Dispose()
+    {
+        foreach (var entry in _pooledHandlers)
+        {
+            if (_pooledHandlers.TryRemove(entry.Key, out var handler))
+            {
+                try
+                {
+                    handler.Dispose();
+                }
+                catch
+                {
+                    // Ignore shutdown dispose errors.
+                }
+            }
+        }
+    }
+
+    private static string BuildPoolKey(NetworkSettings? settings)
+    {
+        var mode = settings?.ProxyMode ?? WebProxyMode.System;
+        if (mode != WebProxyMode.Custom)
+        {
+            return mode.ToString();
+        }
+
+        var customProxyUrl = settings?.CustomProxyUrl ?? string.Empty;
+        if (!NetworkSettings.TryNormalizeProxyUrl(customProxyUrl, out var normalizedProxyUrl))
+        {
+            throw new ArgumentException(
+                $"自定义代理地址无效：\"{customProxyUrl}\"。请输入形如 http://127.0.0.1:7890 的 HTTP/HTTPS 代理。",
+                nameof(settings));
+        }
+
+        return $"Custom|{normalizedProxyUrl}";
     }
 }

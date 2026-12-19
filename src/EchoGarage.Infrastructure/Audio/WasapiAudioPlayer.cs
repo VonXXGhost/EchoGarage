@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using EchoGarage.Core.Abstractions;
 using EchoGarage.Core.Models;
 using EchoGarage.Core.Services;
@@ -31,6 +32,13 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     private readonly IAudioSampleSink? _sampleSink;
     private readonly CueSheetRegistry? _cueSheets;
     private readonly IPlaybackDurationSink? _durationSink;
+
+    // 缓存端点名称、共享模式端点默认格式及独占模式胜出格式，避免在 output.Play() 锁死独占端点后
+    // 再访问 COM IPropertyStore（USB Audio 2.0 / DSD DAC 在独占流开启后查 PropertyStore 会阻塞 ~2 s），
+    // 并避免每首同采样率曲目反复探测已知不支持的独占格式。
+    private readonly ConcurrentDictionary<string, string> _friendlyNameCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string?> _endpointFormatCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<ExclusiveFormatCacheKey, CachedExclusiveFormat> _exclusiveFormatCache = new();
 
     private WasapiOut? _output;
     private ISampleAudioReader? _reader;
@@ -204,12 +212,32 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     {
         try
         {
-            return WasapiOutputDeviceEnumerator.GetActiveRenderDevices();
+            var devices = WasapiOutputDeviceEnumerator.GetActiveRenderDevices();
+            CacheDeviceNames(devices);
+            return devices;
         }
         catch (Exception ex)
         {
             _logger.Error("Enumerating audio devices failed", ex);
             return [];
+        }
+    }
+
+    public void InvalidateDeviceCache()
+    {
+        _friendlyNameCache.Clear();
+        _endpointFormatCache.Clear();
+        _exclusiveFormatCache.Clear();
+    }
+
+    public void CacheDeviceNames(IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        foreach (var device in devices)
+        {
+            if (!string.IsNullOrWhiteSpace(device.Id) && !string.IsNullOrWhiteSpace(device.FriendlyName))
+            {
+                _friendlyNameCache[device.Id] = device.FriendlyName;
+            }
         }
     }
 
@@ -550,10 +578,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     {
                         _logger.Error($"Failed to load {path}", ex);
                         var (decodeStopped, stuckProvider) = TeardownOutput();
-                        if (!decodeStopped)
-                        {
-                            DisposeReader(decodeThreadExited: false, stuckProvider);
-                        }
+                        DisposeReader(decodeStopped, stuckProvider);
 
                         if (_loadGeneration == loadGen)
                         {
@@ -1027,8 +1052,9 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
         if (_mode == OutputMode.Exclusive)
         {
+            var failedName = GetOrCacheFriendlyName(device, device.ID);
             _logger.Warn(
-                $"Exclusive WASAPI output failed on {device.FriendlyName} ({lastError?.Message}); temporarily falling back to shared mode.");
+                $"Exclusive WASAPI output failed on {failedName} ({lastError?.Message}); temporarily falling back to shared mode.");
             DisposeDevice();
             device = GetOrCreateDevice();
             if (TryStartOutputForMode(reader, device, OutputMode.Shared, position, keepReaderPosition: false, ref readerAdvanced, out lastError))
@@ -1050,8 +1076,17 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         ref bool readerAdvanced,
         out Exception? lastError)
     {
-        var formats = BuildTargetFormats(device, reader.WaveFormat, mode);
-        var latencies = mode == OutputMode.Exclusive
+        var deviceId = device.ID;
+        // 必须在 output.Init() / output.Play() 之前读取并缓存设备名称与（共享模式下的）端点默认格式：
+        // USB DAC 进入 WASAPI 独占流后再访问 COM IPropertyStore 会同步阻塞 1.7–2.1 秒。
+        var friendlyName = GetOrCacheFriendlyName(device, deviceId);
+        var endpointFormat = mode == OutputMode.Shared
+            ? GetOrCacheEndpointFormat(device, deviceId)
+            : null;
+        var sourceFormat = reader.WaveFormat;
+        var exclusiveCacheKey = new ExclusiveFormatCacheKey(deviceId, sourceFormat.SampleRate, sourceFormat.Channels);
+        var formats = BuildTargetFormats(device, sourceFormat, mode, exclusiveCacheKey, out var cachedFormat);
+        var defaultLatencies = mode == OutputMode.Exclusive
             ? ExclusiveLatencyMilliseconds
             : SharedLatencyMilliseconds;
         lastError = null;
@@ -1059,8 +1094,11 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         // 整个独占格式探测循环复用同一个 IAudioClient COM 实例并及时释放，避免泄漏 COM 引用。
         using var probeClient = mode == OutputMode.Exclusive ? device.AudioClient : null;
 
-        foreach (var (format, description) in formats)
+        foreach (var candidate in formats)
         {
+            var format = candidate.Format;
+            var description = candidate.Description;
+            var probeLabel = candidate.ProbeLabel;
             // 独占模式必须先自己确认精确格式可用：WasapiOut.Init 在格式不被支持时会静默
             // 选用「最接近的格式」并做 DMO 重采样，那样输出位深就不再是我们请求的格式了。
             if (mode == OutputMode.Exclusive)
@@ -1069,17 +1107,31 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                 {
                     if (!probeClient!.IsFormatSupported(AudioClientShareMode.Exclusive, format))
                     {
-                        _logger.Debug($"Output format {description} unsupported in exclusive mode; trying next.");
+                        if (candidate.FromCache)
+                        {
+                            _exclusiveFormatCache.TryRemove(exclusiveCacheKey, out _);
+                        }
+
+                        _logger.Debug($"Output format {probeLabel} unsupported in exclusive mode; trying next.");
                         continue;
                     }
                 }
                 catch (Exception ex)
                 {
+                    if (candidate.FromCache)
+                    {
+                        _exclusiveFormatCache.TryRemove(exclusiveCacheKey, out _);
+                    }
+
                     lastError = ex;
-                    _logger.Debug($"Exclusive format check failed for {description}: {ex.Message}");
+                    _logger.Debug($"Exclusive format check failed for {probeLabel}: {ex.Message}");
                     continue;
                 }
             }
+
+            var latencies = candidate.FromCache && cachedFormat is { LatencyMilliseconds: > 0 } cached
+                ? BuildCachedLatencyOrder(cached.LatencyMilliseconds, defaultLatencies)
+                : defaultLatencies;
 
             foreach (var latencyMilliseconds in latencies)
             {
@@ -1138,15 +1190,24 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     _lastKnownPosition = position;
                     _pendingSeekPosition = null;
                     _userStopRequested = false;
-                    _activeDeviceId = device.ID;
+                    _activeDeviceId = deviceId;
+
+                    if (mode == OutputMode.Exclusive)
+                    {
+                        _exclusiveFormatCache[exclusiveCacheKey] = new CachedExclusiveFormat(
+                            format,
+                            description,
+                            probeLabel,
+                            latencyMilliseconds);
+                    }
 
                     var isFallback = mode == OutputMode.Shared && _mode == OutputMode.Exclusive;
                     var modeLabel = mode == OutputMode.Exclusive
                         ? "WASAPI 独占"
                         : isFallback ? "共享（独占回退）" : "共享";
-                    _outputDescription = $"{device.FriendlyName} · {modeLabel} · {description}";
+                    _outputDescription = $"{friendlyName} · {modeLabel} · {description}";
                     _outputFallbackNotice = isFallback
-                        ? $"独占模式在“{device.FriendlyName}”上不可用，已临时回退到共享模式"
+                        ? $"独占模式在“{friendlyName}”上不可用，已临时回退到共享模式"
                         : null;
 
                     // WasapiOut 在 Init 之后暴露它真正向 WASAPI 注册的流格式：独占模式可能被
@@ -1169,7 +1230,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                         ? DescribeClientFormat(mixFormat)
                         : null;
                     _outputFormat = new AudioOutputFormatInfo(
-                        device.FriendlyName,
+                        friendlyName,
                         mode,
                         clientFormat.SampleRate,
                         clientFormat.Channels,
@@ -1181,8 +1242,6 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
                     // 端到端管线（「音频信息」窗口）：解码格式 → 采样链转换 → 输出流，
                     // 共享模式再补 Windows 引擎混音格式与设备端点默认格式。
-                    var sourceFormat = reader.WaveFormat;
-                    var endpointFormat = TryReadEndpointFormat(device);
                     var pipeline = new AudioPipelineInfo(
                         reader.DecoderName,
                         DescribeClientFormat(sourceFormat),
@@ -1238,7 +1297,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     _bufferedProvider = null;
                     _volumeProvider = null;
                     _logger.Debug(
-                        $"Output format {description} @ {latencyMilliseconds}ms rejected: {ex.Message}");
+                        $"Output format {probeLabel} @ {latencyMilliseconds}ms rejected: {ex.Message}");
                     if (!decodeStopped)
                     {
                         DisposeReader(decodeThreadExited: false, bufferedProvider);
@@ -1246,17 +1305,24 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     }
                 }
             }
+
+            if (candidate.FromCache)
+            {
+                _exclusiveFormatCache.TryRemove(exclusiveCacheKey, out _);
+            }
         }
 
         return false;
     }
 
-    private IEnumerable<(WaveFormat Format, string Description)> BuildTargetFormats(
+    private IReadOnlyList<FormatCandidate> BuildTargetFormats(
         MMDevice device,
         WaveFormat sourceFormat,
-        OutputMode mode)
+        OutputMode mode,
+        ExclusiveFormatCacheKey cacheKey,
+        out CachedExclusiveFormat? cachedHit)
     {
-        var channels = Math.Clamp(sourceFormat.Channels, 1, 2);
+        cachedHit = null;
         if (mode == OutputMode.Shared)
         {
             WaveFormat mix;
@@ -1266,8 +1332,15 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
             }
 
             _deviceMixFormat = mix;
-            yield return (mix, $"混音格式 {mix.SampleRate / 1000.0:0.#}kHz/{mix.Channels}ch");
-            yield break;
+            var label = $"混音格式 {mix.SampleRate / 1000.0:0.#}kHz/{mix.Channels}ch";
+            return [new FormatCandidate(mix, label, label, FromCache: false)];
+        }
+
+        var list = new List<FormatCandidate>(32);
+        if (_exclusiveFormatCache.TryGetValue(cacheKey, out var cached))
+        {
+            cachedHit = cached;
+            list.Add(new FormatCandidate(cached.Format, cached.Description, cached.ProbeLabel, FromCache: true));
         }
 
         // Exclusive mode: bypass the Windows mixing engine and negotiate the stream format
@@ -1289,17 +1362,98 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
             foreach (var rate in BuildExclusiveRates(sourceFormat.SampleRate))
             {
                 var rateText = $"{rate / 1000.0:0.#}kHz";
-                yield return (WaveFormat.CreateIeeeFloatWaveFormat(rate, channelCount), $"{rateText} float");
-                yield return (new WaveFormatExtensible(rate, 32, channelCount), $"{rateText} float");
-                yield return (ExtensibleWaveFormatFactory.CreatePcm(rate, channelCount, 32, 32), $"{rateText} 32bit");
-                yield return (ExtensibleWaveFormatFactory.CreatePcm(rate, channelCount, 32, 24), $"{rateText} 24bit-in-32");
-                yield return (new WaveFormat(rate, 24, channelCount), $"{rateText} 24bit");
-                yield return (new WaveFormatExtensible(rate, 24, channelCount), $"{rateText} 24bit");
-                yield return (new WaveFormat(rate, 16, channelCount), $"{rateText} 16bit");
-                yield return (new WaveFormatExtensible(rate, 16, channelCount), $"{rateText} 16bit");
+                AddCandidate(list, cachedHit, WaveFormat.CreateIeeeFloatWaveFormat(rate, channelCount), $"{rateText} float", $"{rateText} float");
+                AddCandidate(list, cachedHit, new WaveFormatExtensible(rate, 32, channelCount), $"{rateText} float", $"{rateText} float (extensible)");
+                AddCandidate(list, cachedHit, ExtensibleWaveFormatFactory.CreatePcm(rate, channelCount, 32, 32), $"{rateText} 32bit", $"{rateText} 32bit");
+                AddCandidate(list, cachedHit, ExtensibleWaveFormatFactory.CreatePcm(rate, channelCount, 32, 24), $"{rateText} 24bit-in-32", $"{rateText} 24bit-in-32");
+                AddCandidate(list, cachedHit, new WaveFormat(rate, 24, channelCount), $"{rateText} 24bit", $"{rateText} 24bit");
+                AddCandidate(list, cachedHit, new WaveFormatExtensible(rate, 24, channelCount), $"{rateText} 24bit", $"{rateText} 24bit (extensible)");
+                AddCandidate(list, cachedHit, new WaveFormat(rate, 16, channelCount), $"{rateText} 16bit", $"{rateText} 16bit");
+                AddCandidate(list, cachedHit, new WaveFormatExtensible(rate, 16, channelCount), $"{rateText} 16bit", $"{rateText} 16bit (extensible)");
             }
         }
+
+        return list;
     }
+
+    private static void AddCandidate(
+        List<FormatCandidate> list,
+        CachedExclusiveFormat? cached,
+        WaveFormat format,
+        string description,
+        string probeLabel)
+    {
+        if (cached is not null &&
+            string.Equals(cached.ProbeLabel, probeLabel, StringComparison.Ordinal) &&
+            cached.Format.Channels == format.Channels &&
+            cached.Format.SampleRate == format.SampleRate)
+        {
+            return;
+        }
+
+        list.Add(new FormatCandidate(format, description, probeLabel, FromCache: false));
+    }
+
+    private static int[] BuildCachedLatencyOrder(int preferredLatency, int[] defaults)
+    {
+        if (defaults.Length > 0 && defaults[0] == preferredLatency)
+        {
+            return defaults;
+        }
+
+        var ordered = new List<int>(defaults.Length + 1) { preferredLatency };
+        foreach (var latency in defaults)
+        {
+            if (latency != preferredLatency)
+            {
+                ordered.Add(latency);
+            }
+        }
+
+        return ordered.ToArray();
+    }
+
+    private string GetOrCacheFriendlyName(MMDevice device, string deviceId)
+    {
+        if (_friendlyNameCache.TryGetValue(deviceId, out var cached))
+        {
+            return cached;
+        }
+
+        var name = device.FriendlyName;
+        if (!string.IsNullOrWhiteSpace(name))
+        {
+            _friendlyNameCache[deviceId] = name;
+        }
+
+        return name;
+    }
+
+    private string? GetOrCacheEndpointFormat(MMDevice device, string deviceId)
+    {
+        if (_endpointFormatCache.TryGetValue(deviceId, out var cached))
+        {
+            return cached;
+        }
+
+        var format = TryReadEndpointFormat(device);
+        _endpointFormatCache[deviceId] = format;
+        return format;
+    }
+
+    private readonly record struct ExclusiveFormatCacheKey(string DeviceId, int SampleRate, int Channels);
+
+    private sealed record CachedExclusiveFormat(
+        WaveFormat Format,
+        string Description,
+        string ProbeLabel,
+        int LatencyMilliseconds);
+
+    private readonly record struct FormatCandidate(
+        WaveFormat Format,
+        string Description,
+        string ProbeLabel,
+        bool FromCache);
 
     /// <summary>
     /// Exclusive-mode candidate sample rates, best first: the source rate, then half/double it,
@@ -1553,6 +1707,29 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
             _state = AudioPlaybackState.Stopped;
             raiseEnded = e.Exception is null;
+            if (raiseEnded)
+            {
+                // 自然播完后必须释放 WasapiOut / IAudioClient 与已退出的解码缓冲器：
+                // 否则独占模式会继续锁住声卡直到切歌/退出，且直接调用 Play() 会命中已退出的缓冲器而失败。
+                _lastKnownPosition = TimeSpan.Zero;
+                var (decodeStopped, stuckProvider) = TeardownOutput();
+                _userStopRequested = false;
+                if (!decodeStopped)
+                {
+                    DisposeReader(decodeThreadExited: false, stuckProvider);
+                }
+                else if (_reader is not null)
+                {
+                    try
+                    {
+                        _reader.CurrentTime = TimeSpan.Zero;
+                    }
+                    catch
+                    {
+                        // Ignore seek errors on natural end.
+                    }
+                }
+            }
         }
 
         if (shouldCheckDeviceLoss && !WasapiOutputDeviceEnumerator.IsDeviceActive(activeDeviceIdToCheck))

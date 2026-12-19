@@ -18,7 +18,7 @@ public sealed class AppPaths
 
         if (!string.IsNullOrWhiteSpace(customRoot))
         {
-            RootDirectory = System.IO.Path.GetFullPath(Environment.ExpandEnvironmentVariables(customRoot.Trim()));
+            RootDirectory = System.IO.Path.GetFullPath(Environment.ExpandEnvironmentVariables(customRoot.Trim().Trim('"')));
             IsCustomRoot = true;
         }
         else
@@ -81,7 +81,7 @@ public sealed class AppPaths
 
         try
         {
-            var expanded = Environment.ExpandEnvironmentVariables(configured.Trim());
+            var expanded = Environment.ExpandEnvironmentVariables(configured.Trim().Trim('"'));
             var full = System.IO.Path.IsPathRooted(expanded)
                 ? System.IO.Path.GetFullPath(expanded)
                 : System.IO.Path.GetFullPath(System.IO.Path.Combine(DataDirectory, expanded));

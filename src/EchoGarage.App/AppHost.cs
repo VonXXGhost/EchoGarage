@@ -33,6 +33,7 @@ public sealed class AppHost : IAsyncDisposable
     private bool _shutdown;
     private FileWaveformCache? _waveformCacheImpl;
     private FileCoverCache? _coverCacheImpl;
+    private readonly WebTagHttpClientFactory _webTagHttpFactory;
 
     public AppHost(AppPaths? paths = null, bool suppressPlaybackStats = false)
     {
@@ -66,16 +67,17 @@ public sealed class AppHost : IAsyncDisposable
         Settings.Changed += OnSettingsChanged;
         // 输出设备热插拔监视（WASAPI 端点通知 + 兜底轮询），供界面自动刷新设备列表。
         DeviceMonitor = new WasapiAudioDeviceMonitor(Logger);
+        DeviceMonitor.DevicesChanged += OnDeviceMonitorDevicesChanged;
         Files = new FileOperationService(Logger);
         // 文件关联注册结果需要写日志（哪些格式因注册表项只读而只做了 Capabilities 注册）。
         Associations = new FileAssociationService(logger: Logger);
         SystemMediaControls = new WindowsSmtcService(Logger);
 
-        var webTagHttp = new WebTagHttpClientFactory();
+        _webTagHttpFactory = new WebTagHttpClientFactory();
         WebTags = new WebTagService(
-            [new AppleMusicWebTagSource(webTagHttp, Settings, Logger)],
+            [new AppleMusicWebTagSource(_webTagHttpFactory, Settings, Logger)],
             Settings,
-            webTagHttp,
+            _webTagHttpFactory,
             Logger);
     }
 
@@ -463,11 +465,13 @@ public sealed class AppHost : IAsyncDisposable
 
         Player.StateChanged -= OnPlayerStateChanged;
         Settings.Changed -= OnSettingsChanged;
+        DeviceMonitor.DevicesChanged -= OnDeviceMonitorDevicesChanged;
 
         SafeDispose(nameof(SystemMediaControls), SystemMediaControls);
         SafeDispose(nameof(DeviceMonitor), DeviceMonitor);
         SafeDispose(nameof(Watcher), Watcher);
         SafeDispose(nameof(Player), Player);
+        SafeDispose(nameof(_webTagHttpFactory), _webTagHttpFactory);
         // 必须在 Player.Dispose() 停掉 WASAPI 渲染线程后再做最后一次同步刷盘，确保不漏最后一段播放。
         try
         {
@@ -502,6 +506,19 @@ public sealed class AppHost : IAsyncDisposable
     private void OnSettingsChanged(object? sender, AppSettings settings)
     {
         PlaybackStats.IsEnabled = settings.RecordPlaybackDurationStats;
+    }
+
+    private void OnDeviceMonitorDevicesChanged(object? sender, AudioDevicesChangedEventArgs e)
+    {
+        if (!e.IsInitialSnapshot)
+        {
+            Player.InvalidateDeviceCache();
+        }
+
+        if (Player is WasapiAudioPlayer wasapiPlayer)
+        {
+            wasapiPlayer.CacheDeviceNames(e.Devices);
+        }
     }
 
     private void SafeDispose(string serviceName, IDisposable? disposable)

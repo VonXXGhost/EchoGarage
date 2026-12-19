@@ -14,22 +14,32 @@ public sealed class CueSegmentReader : ISampleAudioReader
     private readonly ISampleAudioReader _inner;
     private readonly TimeSpan _start;
     private readonly TimeSpan _end;
+    private readonly bool _openEnded;
     private readonly long _totalFrames;
     private long _remainingFrames;
     private bool _disposed;
 
     public CueSegmentReader(ISampleAudioReader inner, TimeSpan start, TimeSpan duration)
+        : this(inner, start, duration, openEnded: false)
+    {
+    }
+
+    public CueSegmentReader(ISampleAudioReader inner, TimeSpan start, TimeSpan? duration, bool openEnded)
     {
         _inner = inner;
         _start = start < TimeSpan.Zero ? TimeSpan.Zero : start;
-        var end = _start + (duration < TimeSpan.Zero ? TimeSpan.Zero : duration);
+        _openEnded = openEnded;
+        var resolvedDuration = duration ?? (inner.TotalTime > _start ? inner.TotalTime - _start : TimeSpan.Zero);
+        var end = _start + (resolvedDuration < TimeSpan.Zero ? TimeSpan.Zero : resolvedDuration);
         _end = inner.TotalTime > TimeSpan.Zero && end > inner.TotalTime ? inner.TotalTime : end;
         if (_end < _start)
         {
             _end = _start;
         }
 
-        _totalFrames = ComputeFrames(_end - _start, inner.WaveFormat.SampleRate);
+        _totalFrames = _openEnded
+            ? long.MaxValue
+            : ComputeFrames(_end - _start, inner.WaveFormat.SampleRate);
         _remainingFrames = _totalFrames;
         _inner.CurrentTime = _start;
     }
@@ -38,28 +48,66 @@ public sealed class CueSegmentReader : ISampleAudioReader
 
     public NAudio.Wave.WaveFormat WaveFormat => _inner.WaveFormat;
 
-    public TimeSpan TotalTime => _end - _start;
+    public TimeSpan TotalTime
+    {
+        get
+        {
+            if (_openEnded && _inner.TotalTime > _start)
+            {
+                return _inner.TotalTime - _start;
+            }
+
+            return _end - _start;
+        }
+    }
 
     public TimeSpan CurrentTime
     {
         get
         {
             var position = _inner.CurrentTime - _start;
-            return position < TimeSpan.Zero ? TimeSpan.Zero : position > TotalTime ? TotalTime : position;
+            if (position < TimeSpan.Zero)
+            {
+                return TimeSpan.Zero;
+            }
+
+            return !_openEnded && position > TotalTime ? TotalTime : position;
         }
         set
         {
-            var target = value < TimeSpan.Zero ? TimeSpan.Zero : value > TotalTime ? TotalTime : value;
+            var target = value < TimeSpan.Zero ? TimeSpan.Zero : value;
+            if (!_openEnded && target > TotalTime)
+            {
+                target = TotalTime;
+            }
+
             _inner.CurrentTime = _start + target;
-            var targetFrames = ComputeFrames(target, WaveFormat.SampleRate);
-            _remainingFrames = Math.Max(0L, _totalFrames - targetFrames);
+            if (_openEnded)
+            {
+                _remainingFrames = long.MaxValue;
+            }
+            else
+            {
+                var targetFrames = ComputeFrames(target, WaveFormat.SampleRate);
+                _remainingFrames = Math.Max(0L, _totalFrames - targetFrames);
+            }
         }
     }
 
     public int Read(float[] buffer, int offset, int count)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_remainingFrames <= 0 || count <= 0)
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        if (_openEnded)
+        {
+            return _inner.Read(buffer, offset, count);
+        }
+
+        if (_remainingFrames <= 0)
         {
             return 0;
         }
@@ -125,7 +173,8 @@ public static class AudioReaderFactory
         var inner = new SharedAudioFileReader(resolved.AudioPath);
         try
         {
-            return new CueSegmentReader(inner, resolved.Track.Start, resolved.Duration);
+            var isLastTrackInFile = resolved.Track.End is null;
+            return new CueSegmentReader(inner, resolved.Track.Start, resolved.Duration, openEnded: isLastTrackInFile);
         }
         catch
         {

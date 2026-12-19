@@ -35,11 +35,9 @@ public sealed class SharedAudioFileReader : ISampleAudioReader
                     : new AiffFileReader(stream);
 
                 // WAVE_FORMAT_EXTENSIBLE（母带 / DAW 导出的 24-bit WAV 常见）在 NAudio 里是 Extensible 编码，
-                // SampleChannel 会以 “Unsupported source encoding” 拒绝；先归一化成标准 PCM / float。
+                // 先归一化成标准 PCM / float，并保留源文件原生声道数（单声道由输出链路显式转换并记入音频信息）。
                 reader = ExtensibleFormatNormalizer.Normalize(reader);
-                _provider = reader.WaveFormat.Channels <= 2
-                    ? new SampleChannel(reader, forceStereo: true)
-                    : reader.ToSampleProvider();
+                _provider = reader.ToSampleProvider();
                 _stream = stream;
                 _waveReader = reader;
                 DecoderName = extension == ".wav"

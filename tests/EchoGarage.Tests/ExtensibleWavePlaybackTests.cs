@@ -35,7 +35,7 @@ public sealed class ExtensibleWavePlaybackTests
     }
 
     [Fact]
-    public void ExtensiblePcm24Mono_IsPresentedAsStereo()
+    public void ExtensiblePcm24Mono_PreservesNativeMonoChannel()
     {
         using var workspace = new TempWorkspace();
         var path = workspace.Combine("pcm24-mono.wav");
@@ -43,18 +43,17 @@ public sealed class ExtensibleWavePlaybackTests
 
         using var reader = new SharedAudioFileReader(path);
 
-        // SharedAudioFileReader 强制 SampleChannel 输出立体声，单声道文件会被复制成左右声道。
-        Assert.Equal(2, reader.WaveFormat.Channels);
+        // SharedAudioFileReader 保留源文件的原生声道数（与 FfmpegAudioReader 一致），单声道输出转换由播放链路按需执行。
+        Assert.Equal(1, reader.WaveFormat.Channels);
         Assert.Equal(0.05, reader.TotalTime.TotalSeconds, 4);
 
         var buffer = new float[8];
         var read = reader.Read(buffer, 0, buffer.Length);
         Assert.Equal(buffer.Length, read);
-        for (var frame = 0; frame < read / 2; frame++)
+        for (var frame = 0; frame < read; frame++)
         {
             var expected = ExtensibleWaveFile.SampleValue(frame, 24);
-            AssertSample(expected, buffer[frame * 2], $"frame {frame} L");
-            AssertSample(expected, buffer[frame * 2 + 1], $"frame {frame} R");
+            AssertSample(expected, buffer[frame], $"frame {frame}");
         }
     }
 

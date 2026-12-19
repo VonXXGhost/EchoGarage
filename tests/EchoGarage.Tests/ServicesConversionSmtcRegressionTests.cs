@@ -424,8 +424,8 @@ public sealed class ServicesConversionSmtcRegressionTests
     public void MediaKeyHookService_OverlappingBeginCapture_BalancesRefCount()
     {
         var initialRefCount = MediaKeyHookService.RefCount;
-        Action<string> first = _ => { };
-        Action<string> second = _ => { };
+        Action<string, HotkeyModifiers> first = (_, _) => { };
+        Action<string, HotkeyModifiers> second = (_, _) => { };
 
         try
         {

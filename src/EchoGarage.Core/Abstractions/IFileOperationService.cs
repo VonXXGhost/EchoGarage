@@ -35,6 +35,18 @@ public interface IRecycleBin
 {
     /// <summary>把文件移到回收站；文件不存在或系统拒绝时返回 false（绝不永久删除）。</summary>
     bool TryDelete(string path);
+
+    /// <summary>批量把多个文件移到回收站，返回与输入等长的成功标记数组。</summary>
+    bool[] TryDeleteBatch(IReadOnlyList<string> paths)
+    {
+        var results = new bool[paths.Count];
+        for (var i = 0; i < paths.Count; i++)
+        {
+            results[i] = TryDelete(paths[i]);
+        }
+
+        return results;
+    }
 }
 
 /// <summary>

@@ -38,6 +38,32 @@ public sealed class LoudnessCoordinator
 
     public bool IsScanning => _scanRunning;
 
+    public bool IsActive => _scanRunning || _adjusting;
+
+    public void CancelAndClose()
+    {
+        try
+        {
+            _scanCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already finished.
+        }
+
+        if (_scanWindow is { IsLoaded: true } window)
+        {
+            try
+            {
+                window.Close();
+            }
+            catch
+            {
+                // Best effort during shutdown.
+            }
+        }
+    }
+
     /// <summary>「响度计算…」：对当前选中的歌曲打开（或激活）非模态扫描窗口并自动开始。</summary>
     public async Task ScanSelectedAsync()
     {
@@ -189,7 +215,13 @@ public sealed class LoudnessCoordinator
             }, async (entry, token) =>
             {
                 var (row, rowIndex) = entry;
-                _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.MarkAnalyzing(rowIndex + 1, rows.Count)));
+                _ = _owner.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (!token.IsCancellationRequested)
+                    {
+                        row.MarkAnalyzing(rowIndex + 1, rows.Count);
+                    }
+                }));
 
                 var progress = new Progress<LoudnessAnalysisProgress>(report =>
                 {
@@ -272,7 +304,7 @@ public sealed class LoudnessCoordinator
             {
                 foreach (var row in rows)
                 {
-                    if (row.IsWaiting)
+                    if (row.IsPending)
                     {
                         row.MarkCanceled();
                     }

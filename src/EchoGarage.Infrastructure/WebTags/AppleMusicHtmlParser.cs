@@ -230,7 +230,7 @@ public sealed class AppleMusicHtmlParser
 
         var albumId = ResolveReleaseId(releaseId, header);
         var albumTitle = FirstNonEmpty(GetString(header, "title"), jsonLd?.Name) ?? string.Empty;
-        var albumArtist = FirstNonEmpty(GetTitleLink(header, "subtitleLinks"), jsonLd?.ArtistName) ?? string.Empty;
+        var albumArtist = FirstNonEmpty(GetJoinedTitleLinks(header, "subtitleLinks"), jsonLd?.ArtistName) ?? string.Empty;
         var artworkUrl = NormalizeArtworkUrl(GetArtworkUrl(header));
         var year = ParseYear(jsonLd?.DatePublished) ?? ParseYear(footerDescription);
         var genre = FirstNonEmpty(jsonLd?.Genre, ParseGenreFromQuaternary(GetString(header, "quaternaryTitle")));
@@ -349,14 +349,19 @@ public sealed class AppleMusicHtmlParser
         }
 
         var text = url.Trim();
-        if (text.Contains("{w}", StringComparison.OrdinalIgnoreCase) &&
-            text.Contains("{h}", StringComparison.OrdinalIgnoreCase) &&
-            text.Contains(".{f}", StringComparison.OrdinalIgnoreCase))
+        if (text.Contains('{'))
         {
             text = text
                 .Replace("{w}", "1200", StringComparison.OrdinalIgnoreCase)
                 .Replace("{h}", "1200", StringComparison.OrdinalIgnoreCase)
-                .Replace(".{f}", ".jpg", StringComparison.OrdinalIgnoreCase);
+                .Replace(".{f}", ".jpg", StringComparison.OrdinalIgnoreCase)
+                .Replace("{f}", "jpg", StringComparison.OrdinalIgnoreCase);
+
+            // 若仍残留未知模板占位符（如 {c} / {q}），视为未展开的非法地址而不是发起无效下载。
+            if (text.IndexOfAny(['{', '}']) >= 0)
+            {
+                return null;
+            }
         }
 
         if (text.StartsWith("//", StringComparison.Ordinal))
@@ -431,7 +436,7 @@ public sealed class AppleMusicHtmlParser
 
         var title = FirstNonEmpty(GetTitleLink(item, "titleLinks"), GetString(item, "title")) ?? string.Empty;
         var artist = FirstNonEmpty(
-            GetTitleLink(item, "subtitleLinks"),
+            GetJoinedTitleLinks(item, "subtitleLinks"),
             GetString(item, "artistName"),
             ParseSearchSubtitleArtist(GetString(item, "subtitle"))) ?? string.Empty;
         var artworkUrl = NormalizeArtworkUrl(GetArtworkUrl(item));
@@ -483,8 +488,8 @@ public sealed class AppleMusicHtmlParser
     private static WebTagTrack MapTrack(JsonElement item, string albumArtist, string? albumArtworkUrl)
     {
         var title = GetString(item, "title") ?? string.Empty;
-        var artist = FirstNonEmpty(ReadText(GetPropertyOrNull(item, "artistName")), albumArtist) ?? string.Empty;
-        var composer = ReadText(GetPropertyOrNull(item, "composer"));
+        var artist = FirstNonEmpty(ReadText(GetPropertyOrNull(item, "artistName"), "; "), albumArtist) ?? string.Empty;
+        var composer = ReadText(GetPropertyOrNull(item, "composer"), "; ");
         var trackNumber = GetInt(item, "trackNumber") ?? 0;
         var discNumber = GetInt(item, "discNumber") ?? 0;
         var durationMs = GetLong(item, "duration");
@@ -693,7 +698,7 @@ public sealed class AppleMusicHtmlParser
                         }
 
                         var name = ReadText(GetPropertyOrNull(node, "name"));
-                        var artist = ReadText(GetPropertyOrNull(node, "byArtist"));
+                        var artist = ReadText(GetPropertyOrNull(node, "byArtist"), "; ");
                         var datePublished = ReadText(GetPropertyOrNull(node, "datePublished"));
                         var genre = GetFirstText(GetPropertyOrNull(node, "genre"));
                         return new JsonLdAlbumInfo(name, artist, datePublished, genre);
@@ -764,6 +769,31 @@ public sealed class AppleMusicHtmlParser
         }
 
         return TryGetStringValue(artwork, "url", out var directUrl) ? directUrl : null;
+    }
+
+    private static string? GetJoinedTitleLinks(JsonElement element, string propertyName)
+    {
+        if (!TryGetProperty(element, propertyName, out var links))
+        {
+            return null;
+        }
+
+        if (links.ValueKind == JsonValueKind.Array)
+        {
+            var parts = new List<string>();
+            foreach (var link in links.EnumerateArray())
+            {
+                var text = ReadText(link, "; ");
+                if (text is not null)
+                {
+                    parts.Add(text);
+                }
+            }
+
+            return parts.Count == 0 ? null : string.Join("; ", parts);
+        }
+
+        return ReadText(links, "; ");
     }
 
     private static string? GetTitleLink(JsonElement element, string propertyName)
@@ -960,7 +990,7 @@ public sealed class AppleMusicHtmlParser
         return true;
     }
 
-    private static string? ReadText(JsonElement? maybeElement)
+    private static string? ReadText(JsonElement? maybeElement, string arraySeparator = ", ")
     {
         if (maybeElement is not { } element)
         {
@@ -977,23 +1007,23 @@ public sealed class AppleMusicHtmlParser
                 var parts = new List<string>();
                 foreach (var child in element.EnumerateArray())
                 {
-                    var text = ReadText(child);
+                    var text = ReadText(child, arraySeparator);
                     if (text is not null)
                     {
                         parts.Add(text);
                     }
                 }
 
-                return parts.Count == 0 ? null : string.Join(", ", parts);
+                return parts.Count == 0 ? null : string.Join(arraySeparator, parts);
             }
 
             case JsonValueKind.Object:
-                if (TryGetProperty(element, "name", out var name) && ReadText(name) is { } nameText)
+                if (TryGetProperty(element, "name", out var name) && ReadText(name, arraySeparator) is { } nameText)
                 {
                     return nameText;
                 }
 
-                if (TryGetProperty(element, "title", out var title) && ReadText(title) is { } titleText)
+                if (TryGetProperty(element, "title", out var title) && ReadText(title, arraySeparator) is { } titleText)
                 {
                     return titleText;
                 }
@@ -1005,7 +1035,8 @@ public sealed class AppleMusicHtmlParser
         }
     }
 
-    private static string? ReadText(JsonElement element) => ReadText((JsonElement?)element);
+    private static string? ReadText(JsonElement element, string arraySeparator = ", ") =>
+        ReadText((JsonElement?)element, arraySeparator);
 
     private static string? GetFirstText(JsonElement? maybeElement)
     {

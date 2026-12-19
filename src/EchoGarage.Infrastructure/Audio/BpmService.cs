@@ -235,31 +235,8 @@ public sealed class BpmService : IBpmService
         var roundId3 = BpmSettings.Normalize(_settingsProvider()).RoundId3BpmToInteger;
         await Task.Run(() =>
         {
-            // includeCover: false 读取其它标准字段；RemoveCover=false 且 NewCoverBytes=null 保持原封面不动；
-            // YearChanged=false 保持文件原始日期文本不动；只修改 BPM 标签（走 ADR-020 共享句柄原子替换）。
-            var current = _tagService.Read(path, includeCover: false);
-            var model = new TagEditModel
-            {
-                Title = current.Title,
-                Artist = current.Artist,
-                Album = current.Album,
-                AlbumArtist = current.AlbumArtist,
-                Composer = current.Composer,
-                Genre = current.Genre,
-                Comment = current.Comment,
-                Year = current.Year ?? 0,
-                YearText = current.YearText,
-                YearChanged = false,
-                TrackNumber = current.TrackNumber,
-                DiscNumber = current.DiscNumber,
-                RemoveCover = false,
-                NewCoverBytes = null,
-                NewCoverMime = null,
-                Bpm = bpm,
-                BpmChanged = true,
-                RoundId3BpmToInteger = roundId3
-            };
-            _tagService.Write(path, model);
+            // 只写标准 BPM 标签，不触碰艺术家/作曲家/流派/封面/原始日期等其它字段（仍走 ADR-020 独占/原子替换）。
+            _tagService.WriteBpm(path, bpm, roundId3);
         }, cancellationToken).ConfigureAwait(false);
     }
 

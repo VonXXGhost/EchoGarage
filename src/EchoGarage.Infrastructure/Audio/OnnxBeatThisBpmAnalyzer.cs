@@ -109,88 +109,198 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
         var algorithmId = FormatAlgorithmId(actualKind);
         var stopwatch = Stopwatch.StartNew();
 
-        // 1. 共享句柄解码 → 单声道 22,050 Hz
+        // 流式 30 秒滑窗（解码 → 128-bin Log-Mel → 1500 帧重叠分块推理）：
+        // 不再一次性把整首曲目解码进巨型 LOH 数组或同时保留整曲 Mel 谱，1 小时混音轨峰值内存恒定 < 4 MB。
         progress?.Report(new BpmAnalysisProgress(0.02, "解码音频"));
-        float[] mono22k;
-        try
-        {
-            mono22k = DecodeToMono22k(filePath, progress, cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.Warn($"BPM decode failed for {filePath}: {ex.Message}");
-            throw new BpmAnalysisException(filePath, $"无法解码音频文件“{Path.GetFileName(filePath)}”：{ex.Message}", ex);
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        if (mono22k.Length < MelSpectrogramMath.SampleRate * 3)
-        {
-            stopwatch.Stop();
-            return new BpmAnalysisResult(
-                0, 0, [], false, algorithmId, AnalyzerVersion, _sessionHost.CurrentExecutionProvider,
-                stopwatch.Elapsed, IsReliable: false, Note: "音频时长短于 3 秒，无法可靠测量 BPM。");
-        }
-
-        // 2. 提取 128-bin Log-Mel 频谱图（50 fps）
-        progress?.Report(new BpmAnalysisProgress(0.28, "提取频谱特征"));
-        var (melData, frameCount) = MelSpectrogramMath.Compute(mono22k, cancellationToken);
-        // 尽早释放整曲单声道数组，降低峰值内存。
-        mono22k = [];
-        Thread.Yield();
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // 3. 固定 1500 帧（30 s）重叠分块 ONNX 推理
-        progress?.Report(new BpmAnalysisProgress(0.42, _sessionHost.IsLoaded ? "分析节拍" : "初始化推理引擎"));
-        var allBeatLogits = new float[frameCount];
-        var chunkBuffer = new float[ChunkFrames * MelSpectrogramMath.NumMels];
+        var allBeatLogits = new List<float>(ChunkFrames);
         var executionProvider = "CPU";
+        var hasInferred = false;
 
         try
         {
-            var chunkStarts = BuildChunkStarts(frameCount);
-            for (var c = 0; c < chunkStarts.Count; c++)
+            using var reader = new SharedAudioFileReader(filePath);
+            ISampleProvider monoProvider = reader.WaveFormat.Channels switch
+            {
+                1 => reader,
+                2 => new StereoToMonoSampleProvider(reader) { LeftVolume = 0.5f, RightVolume = 0.5f },
+                _ => new MultiChannelToMonoProvider(reader)
+            };
+
+            ISampleProvider resampled = monoProvider.WaveFormat.SampleRate == MelSpectrogramMath.SampleRate
+                ? monoProvider
+                : new WdlResamplingSampleProvider(monoProvider, MelSpectrogramMath.SampleRate);
+
+            var estimatedSeconds = reader.TotalTime.TotalSeconds;
+            var estimatedTotalFrames = estimatedSeconds > 0
+                ? Math.Max(ChunkFrames, (int)Math.Ceiling(estimatedSeconds * MelSpectrogramMath.SampleRate / MelSpectrogramMath.HopLength))
+                : ChunkFrames * 6;
+
+            // 单块 1500 帧所需跨度为 1499 * 441 + 1024 = 662,083 样本（~2.65 MB）；留足左侧 FftSize 反射余量。
+            const int maxChunkSampleSpan = (ChunkFrames - 1) * MelSpectrogramMath.HopLength + MelSpectrogramMath.FftSize * 2;
+            var windowBuffer = new float[maxChunkSampleSpan + ReadBlockFrames];
+            long windowGlobalStart = 0;
+            var windowLength = 0;
+            long totalSamplesRead = 0;
+            var endOfStream = false;
+
+            var chunkBuffer = new float[ChunkFrames * MelSpectrogramMath.NumMels];
+            var fftRe = new double[MelSpectrogramMath.FftSize];
+            var fftIm = new double[MelSpectrogramMath.FftSize];
+            var fftMag = new double[MelSpectrogramMath.NumFreqBins];
+
+            var chunkStartFrame = 0;
+            var chunkIndex = 0;
+
+            // 先读满至少 3 秒以确认音频长度足以可靠测速。
+            var minReliableSamples = MelSpectrogramMath.SampleRate * 3;
+            while (!endOfStream && totalSamplesRead < minReliableSamples)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var startFrame = chunkStarts[c];
-                var validFrames = Math.Min(ChunkFrames, frameCount - startFrame);
+                var space = windowBuffer.Length - windowLength;
+                var toRead = Math.Min(ReadBlockFrames, space);
+                var read = resampled.Read(windowBuffer, windowLength, toRead);
+                if (read <= 0)
+                {
+                    endOfStream = true;
+                    break;
+                }
 
-                var srcFloatOffset = startFrame * MelSpectrogramMath.NumMels;
+                windowLength += read;
+                totalSamplesRead += read;
+            }
+
+            if (totalSamplesRead < minReliableSamples)
+            {
+                stopwatch.Stop();
+                return new BpmAnalysisResult(
+                    0, 0, [], false, algorithmId, AnalyzerVersion, _sessionHost.CurrentExecutionProvider,
+                    stopwatch.Elapsed, IsReliable: false, Note: "音频时长短于 3 秒，无法可靠测量 BPM。");
+            }
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // 确保滑动窗口覆盖当前块第 (ChunkFrames - 1) 帧的右半 FFT 窗口（+ HalfFft）。
+                var neededGlobalEnd = (long)(chunkStartFrame + ChunkFrames - 1) * MelSpectrogramMath.HopLength + MelSpectrogramMath.HalfFft;
+                while (!endOfStream && windowGlobalStart + windowLength < neededGlobalEnd)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var space = windowBuffer.Length - windowLength;
+                    if (space <= 0)
+                    {
+                        break;
+                    }
+
+                    var toRead = Math.Min(ReadBlockFrames, space);
+                    var read = resampled.Read(windowBuffer, windowLength, toRead);
+                    if (read <= 0)
+                    {
+                        endOfStream = true;
+                        break;
+                    }
+
+                    windowLength += read;
+                    totalSamplesRead += read;
+                }
+
+                // 推算当前已知总帧数（EOF 后即精确总帧数）。
+                var totalKnownFrames = endOfStream
+                    ? ComputeFrameCountLong(totalSamplesRead)
+                    : Math.Max(chunkStartFrame + ChunkFrames, ComputeFrameCountLong(totalSamplesRead));
+                var validFrames = (int)Math.Clamp(totalKnownFrames - chunkStartFrame, 0, ChunkFrames);
+                if (validFrames <= 0)
+                {
+                    break;
+                }
+
+                if (chunkIndex == 0)
+                {
+                    progress?.Report(new BpmAnalysisProgress(0.18, _sessionHost.IsLoaded ? "分析节拍" : "初始化推理引擎"));
+                }
+
+                MelSpectrogramMath.ComputeWindowSlice(
+                    windowBuffer.AsSpan(0, windowLength),
+                    windowGlobalStart,
+                    totalSamplesRead,
+                    endOfStream,
+                    chunkStartFrame,
+                    validFrames,
+                    chunkBuffer,
+                    fftRe,
+                    fftIm,
+                    fftMag,
+                    cancellationToken);
+
                 var validFloats = validFrames * MelSpectrogramMath.NumMels;
-                Array.Copy(melData, srcFloatOffset, chunkBuffer, 0, validFloats);
                 if (validFloats < chunkBuffer.Length)
                 {
                     Array.Clear(chunkBuffer, validFloats, chunkBuffer.Length - validFloats);
                 }
 
                 var (chunkLogits, ep) = _sessionHost.RunChunk(modelPath, settings.UseGpuAcceleration, chunkBuffer);
+                hasInferred = true;
                 executionProvider = ep;
 
-                // 拼接有效无边界效应区段
-                var copyFrom = c == 0 ? 0 : BorderFrames;
-                var copyTo = c == chunkStarts.Count - 1
+                var isLastChunk = endOfStream && (chunkStartFrame + ChunkFrames >= totalKnownFrames);
+                var copyFrom = chunkIndex == 0 ? 0 : BorderFrames;
+                var copyTo = isLastChunk
                     ? validFrames
                     : Math.Min(validFrames, ChunkFrames - BorderFrames);
-                for (var f = copyFrom; f < copyTo; f++)
+
+                var requiredLength = chunkStartFrame + copyTo;
+                while (allBeatLogits.Count < requiredLength)
                 {
-                    var dst = startFrame + f;
-                    if (dst < frameCount)
-                    {
-                        allBeatLogits[dst] = chunkLogits[f];
-                    }
+                    allBeatLogits.Add(0f);
                 }
 
-                var fraction = 0.45 + 0.50 * (c + 1) / chunkStarts.Count;
-                progress?.Report(new BpmAnalysisProgress(fraction, $"分析节拍（{executionProvider}）"));
+                for (var f = copyFrom; f < copyTo; f++)
+                {
+                    allBeatLogits[chunkStartFrame + f] = chunkLogits[f];
+                }
+
+                var progressFraction = estimatedTotalFrames > 0
+                    ? Math.Clamp(0.20 + 0.74 * (chunkStartFrame + validFrames) / estimatedTotalFrames, 0.20, 0.94)
+                    : 0.60;
+                progress?.Report(new BpmAnalysisProgress(progressFraction, $"分析节拍（{executionProvider}）"));
                 Thread.Yield();
+
+                if (isLastChunk)
+                {
+                    break;
+                }
+
+                chunkStartFrame += StepFrames;
+                chunkIndex++;
+
+                // 丢弃后续块及反射边界不再需要的左侧旧样本（保留 FftSize 余量确保尾块 reflect 不越界）。
+                var keepGlobalStart = Math.Max(0L, (long)chunkStartFrame * MelSpectrogramMath.HopLength - MelSpectrogramMath.FftSize);
+                if (keepGlobalStart > windowGlobalStart)
+                {
+                    var drop = (int)Math.Min(windowLength, keepGlobalStart - windowGlobalStart);
+                    var remaining = windowLength - drop;
+                    if (remaining > 0)
+                    {
+                        Array.Copy(windowBuffer, drop, windowBuffer, 0, remaining);
+                    }
+
+                    windowGlobalStart += drop;
+                    windowLength = remaining;
+                }
             }
         }
         catch (OperationCanceledException)
         {
             throw;
+        }
+        catch (BpmAnalysisException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (!hasInferred)
+        {
+            _logger.Warn($"BPM decode/feature failed for {filePath}: {ex.Message}");
+            throw new BpmAnalysisException(filePath, $"无法解码音频文件“{Path.GetFileName(filePath)}”：{ex.Message}", ex);
         }
         catch (Exception ex)
         {
@@ -202,12 +312,15 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
         }
         finally
         {
-            _sessionHost.NotifyAnalysisFinished(settings.IdleUnloadSeconds);
+            if (hasInferred)
+            {
+                _sessionHost.NotifyAnalysisFinished(settings.IdleUnloadSeconds);
+            }
         }
 
         // 4. 拍点拾取与全局 BPM 聚合
         progress?.Report(new BpmAnalysisProgress(0.96, "计算节拍"));
-        var estimation = BeatThisPostProcessor.EstimateGlobalBpm(allBeatLogits);
+        var estimation = BeatThisPostProcessor.EstimateGlobalBpm(allBeatLogits.ToArray());
         stopwatch.Stop();
 
         var result = new BpmAnalysisResult(
@@ -237,89 +350,15 @@ public sealed class OnnxBeatThisBpmAnalyzer : IBpmAnalyzer
         return result;
     }
 
-    private static List<int> BuildChunkStarts(int totalFrames)
+    private static int ComputeFrameCountLong(long sampleCount)
     {
-        var starts = new List<int> { 0 };
-        if (totalFrames <= ChunkFrames)
+        if (sampleCount <= 0)
         {
-            return starts;
+            return 0;
         }
 
-        var next = StepFrames;
-        while (next < totalFrames)
-        {
-            starts.Add(next);
-            if (next + ChunkFrames >= totalFrames)
-            {
-                break;
-            }
-
-            next += StepFrames;
-        }
-
-        return starts;
-    }
-
-    private static float[] DecodeToMono22k(
-        string filePath,
-        IProgress<BpmAnalysisProgress>? progress,
-        CancellationToken cancellationToken)
-    {
-        using var reader = new SharedAudioFileReader(filePath);
-        ISampleProvider monoProvider = reader.WaveFormat.Channels switch
-        {
-            1 => reader,
-            2 => new StereoToMonoSampleProvider(reader) { LeftVolume = 0.5f, RightVolume = 0.5f },
-            _ => new MultiChannelToMonoProvider(reader)
-        };
-
-        ISampleProvider resampled = monoProvider.WaveFormat.SampleRate == MelSpectrogramMath.SampleRate
-            ? monoProvider
-            : new WdlResamplingSampleProvider(monoProvider, MelSpectrogramMath.SampleRate);
-
-        var totalSeconds = reader.TotalTime.TotalSeconds;
-        var estimatedSamples = totalSeconds > 0
-            ? (int)Math.Clamp(totalSeconds * MelSpectrogramMath.SampleRate + 4096, 4096, 200_000_000)
-            : MelSpectrogramMath.SampleRate * 180;
-
-        var samples = new float[estimatedSamples];
-        var totalRead = 0;
-        var blocks = 0;
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (totalRead + ReadBlockFrames > samples.Length)
-            {
-                var newLength = (int)Math.Min(Array.MaxLength, Math.Max((long)samples.Length * 2, (long)totalRead + ReadBlockFrames));
-                Array.Resize(ref samples, newLength);
-            }
-
-            var read = resampled.Read(samples, totalRead, ReadBlockFrames);
-            if (read <= 0)
-            {
-                break;
-            }
-
-            totalRead += read;
-            blocks++;
-
-            if (blocks % 8 == 0)
-            {
-                var frac = totalSeconds > 0
-                    ? Math.Clamp((totalRead / (double)MelSpectrogramMath.SampleRate) / totalSeconds, 0.0, 1.0)
-                    : 0.5;
-                progress?.Report(new BpmAnalysisProgress(0.02 + 0.24 * frac, "解码音频"));
-                Thread.Yield();
-            }
-        }
-
-        if (totalRead != samples.Length)
-        {
-            Array.Resize(ref samples, totalRead);
-        }
-
-        return samples;
+        var frames = 1L + sampleCount / MelSpectrogramMath.HopLength;
+        return (int)Math.Min(int.MaxValue, frames);
     }
 
     private static string FormatAlgorithmId(BpmModelKind kind) => kind switch

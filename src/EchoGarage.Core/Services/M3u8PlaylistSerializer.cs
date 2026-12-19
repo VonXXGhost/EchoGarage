@@ -34,7 +34,7 @@ public static class M3u8PlaylistSerializer
 
         foreach (var track in tracks)
         {
-            if (track is null || string.IsNullOrWhiteSpace(track.Path))
+            if (track is null || string.IsNullOrWhiteSpace(track.Path) || MediaPath.IsCuePath(track.Path))
             {
                 continue;
             }
@@ -104,7 +104,7 @@ public static class M3u8PlaylistSerializer
         while (reader.ReadLine() is { } rawLine)
         {
             var line = rawLine.Trim().TrimStart('\uFEFF').Trim();
-            if (line.Length == 0 || line.StartsWith('#'))
+            if (line.Length == 0 || line.StartsWith('#') || line.IndexOf('\0') >= 0)
             {
                 continue;
             }
@@ -182,6 +182,11 @@ public static class M3u8PlaylistSerializer
             return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
         }
 
+        if (TryDecodeUtf16WithoutBom(bytes) is { } utf16Text)
+        {
+            return utf16Text;
+        }
+
         try
         {
             return StrictUtf8.GetString(bytes);
@@ -190,6 +195,44 @@ public static class M3u8PlaylistSerializer
         {
             return DecodeLegacyBytes(bytes);
         }
+    }
+
+    private static string? TryDecodeUtf16WithoutBom(byte[] bytes)
+    {
+        if (bytes.Length < 4 || (bytes.Length & 1) != 0)
+        {
+            return null;
+        }
+
+        var sampleLen = Math.Min(bytes.Length, 4096) & ~1;
+        var pairs = sampleLen / 2;
+        var evenNulls = 0;
+        var oddNulls = 0;
+        for (var i = 0; i < sampleLen; i += 2)
+        {
+            if (bytes[i] == 0)
+            {
+                evenNulls++;
+            }
+
+            if (bytes[i + 1] == 0)
+            {
+                oddNulls++;
+            }
+        }
+
+        var minAsciiNulls = Math.Max(2, pairs / 5);
+        if (oddNulls >= minAsciiNulls && evenNulls * 10 < pairs)
+        {
+            return Encoding.Unicode.GetString(bytes);
+        }
+
+        if (evenNulls >= minAsciiNulls && oddNulls * 10 < pairs)
+        {
+            return Encoding.BigEndianUnicode.GetString(bytes);
+        }
+
+        return null;
     }
 
     private static string DecodeLegacyBytes(byte[] bytes)

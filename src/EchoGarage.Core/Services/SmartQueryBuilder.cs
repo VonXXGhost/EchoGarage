@@ -201,8 +201,9 @@ public static class SmartQueryBuilder
             return null;
         }
 
-        if (!double.TryParse(rule.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) &&
-            !double.TryParse(rule.Value, NumberStyles.Float, CultureInfo.CurrentCulture, out number))
+        if ((!double.TryParse(rule.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) &&
+             !double.TryParse(rule.Value, NumberStyles.Float, CultureInfo.CurrentCulture, out number)) ||
+            !double.IsFinite(number))
         {
             return null;
         }

@@ -32,6 +32,8 @@ public sealed class JsonPlaybackDurationStatsService : IPlaybackDurationStatsSer
     private readonly AppPaths _paths;
     private readonly IAppLogger _logger;
     private readonly Func<DateOnly> _localDateProvider;
+    private readonly Func<DateTime> _localNowProvider;
+    private readonly bool _hasCustomLocalDateProvider;
     private readonly Func<DateTime> _utcNowProvider;
     private readonly TimeSpan _settleInterval;
     private readonly TimeSpan _periodicFlushInterval;
@@ -67,12 +69,15 @@ public sealed class JsonPlaybackDurationStatsService : IPlaybackDurationStatsSer
         Func<DateTime>? utcNowProvider = null,
         TimeSpan? settleInterval = null,
         TimeSpan? periodicFlushInterval = null,
-        TimeSpan? pauseFlushDebounce = null)
+        TimeSpan? pauseFlushDebounce = null,
+        Func<DateTime>? localNowProvider = null)
     {
         _paths = paths ?? throw new ArgumentNullException(nameof(paths));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _isSuppressed = suppressRecording;
-        _localDateProvider = localDateProvider ?? (() => DateOnly.FromDateTime(DateTime.Now));
+        _hasCustomLocalDateProvider = localDateProvider is not null && localNowProvider is null;
+        _localNowProvider = localNowProvider ?? (() => DateTime.Now);
+        _localDateProvider = localDateProvider ?? (() => DateOnly.FromDateTime(_localNowProvider()));
         _utcNowProvider = utcNowProvider ?? (() => DateTime.UtcNow);
         _settleInterval = settleInterval is { } s && s > TimeSpan.Zero ? s : DefaultSettleInterval;
         _periodicFlushInterval = periodicFlushInterval is { } p && p > TimeSpan.Zero ? p : DefaultPeriodicFlushInterval;
@@ -648,7 +653,8 @@ public sealed class JsonPlaybackDurationStatsService : IPlaybackDurationStatsSer
     private bool DrainPendingTicksLocked()
     {
         var today = _localDateProvider();
-        var dateRolledOver = _lastSettledDate is { } previousDate && previousDate != today;
+        var previousDate = _lastSettledDate;
+        var dateRolledOver = previousDate is { } prev && prev != today;
         _lastSettledDate = today;
 
         var ticks = Interlocked.Exchange(ref _pendingTicks, 0);
@@ -666,9 +672,42 @@ public sealed class JsonPlaybackDurationStatsService : IPlaybackDurationStatsSer
         }
 
         var targetMap = _loaded ? _persistedDays : _pendingDeltaDays;
-        targetMap[today] = targetMap.TryGetValue(today, out var existing)
-            ? PlaybackDurationLedger.AddSaturating(existing, wholeMs)
-            : wholeMs;
+        if (dateRolledOver && !_hasCustomLocalDateProvider && previousDate is { } previousDay)
+        {
+            // 跨本地零点时精确切分昨/今日时长：若已暂停（如 23:59:59 暂停后 1.5 s 防抖才结算淡出尾帧），
+            // 全额归昨日，不虚增次日活跃天数；若连续播放跨零点，今日最多只记自 00:00:00 以来实际经过的毫秒数。
+            long maxTodayMs = 0;
+            if (_isPlaying)
+            {
+                var nowLocal = _localNowProvider();
+                if (DateOnly.FromDateTime(nowLocal) == today)
+                {
+                    maxTodayMs = Math.Max(0L, (long)(nowLocal - nowLocal.Date).TotalMilliseconds);
+                }
+            }
+
+            var todayMs = Math.Min(wholeMs, maxTodayMs);
+            var previousDayMs = wholeMs - todayMs;
+            if (previousDayMs > 0)
+            {
+                targetMap[previousDay] = targetMap.TryGetValue(previousDay, out var prevExisting)
+                    ? PlaybackDurationLedger.AddSaturating(prevExisting, previousDayMs)
+                    : previousDayMs;
+            }
+
+            if (todayMs > 0)
+            {
+                targetMap[today] = targetMap.TryGetValue(today, out var existingToday)
+                    ? PlaybackDurationLedger.AddSaturating(existingToday, todayMs)
+                    : todayMs;
+            }
+        }
+        else
+        {
+            targetMap[today] = targetMap.TryGetValue(today, out var existing)
+                ? PlaybackDurationLedger.AddSaturating(existing, wholeMs)
+                : wholeMs;
+        }
         _revision++;
         _firstUnflushedUtc ??= _utcNowProvider();
         return dateRolledOver;

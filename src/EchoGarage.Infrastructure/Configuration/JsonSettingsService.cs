@@ -18,6 +18,10 @@ public sealed class JsonSettingsService : ISettingsService
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private AppSettings _current = new();
     private volatile bool _loaded;
+    private long _saveRevision;
+    private long _lastWrittenRevision;
+    private string? _lastSavedJson;
+    private string? _verifiedCacheDirectory;
 
     public JsonSettingsService(AppPaths paths, IAppLogger logger)
     {
@@ -78,6 +82,7 @@ public sealed class JsonSettingsService : ISettingsService
             }
         }
 
+        EnsureCacheDirectory(loaded);
         lock (_stateGate)
         {
             _current = loaded;
@@ -94,11 +99,15 @@ public sealed class JsonSettingsService : ISettingsService
                 }
 
                 shouldSave = !string.Equals(originalJson, normalizedJson, StringComparison.Ordinal);
+                if (!shouldSave)
+                {
+                    Volatile.Write(ref _lastSavedJson, normalizedJson);
+                }
             }
 
             if (shouldSave)
             {
-                await SaveInternalAsync(cancellationToken).ConfigureAwait(false);
+                await SaveInternalAsync(durable: true, cancellationToken).ConfigureAwait(false);
             }
 
             _loaded = true;
@@ -115,7 +124,7 @@ public sealed class JsonSettingsService : ISettingsService
             return;
         }
 
-        await SaveInternalAsync(cancellationToken).ConfigureAwait(false);
+        await SaveInternalAsync(durable: false, cancellationToken).ConfigureAwait(false);
         Changed?.Invoke(this, _current);
     }
 
@@ -131,20 +140,34 @@ public sealed class JsonSettingsService : ISettingsService
         }
 
         string json;
+        long revision;
+        AppSettings snapshot;
         lock (_stateGate)
         {
             _current = Normalize(_current);
+            snapshot = _current;
             json = JsonSerializer.Serialize(_current, JsonDefaults.Options);
+            revision = Interlocked.Increment(ref _saveRevision);
         }
+
+        EnsureCacheDirectory(snapshot);
 
         _writeGate.Wait();
         string? temp = null;
         try
         {
+            if (string.Equals(json, Volatile.Read(ref _lastSavedJson), StringComparison.Ordinal) &&
+                File.Exists(_paths.SettingsFile))
+            {
+                return;
+            }
+
             Directory.CreateDirectory(_paths.ConfigDirectory);
             temp = $"{_paths.SettingsFile}.tmp.{Guid.NewGuid():N}";
             WriteTextDurable(temp, json);
             File.Move(temp, _paths.SettingsFile, true);
+            Volatile.Write(ref _lastWrittenRevision, revision);
+            Volatile.Write(ref _lastSavedJson, json);
         }
         finally
         {
@@ -167,7 +190,7 @@ public sealed class JsonSettingsService : ISettingsService
             json = JsonSerializer.Serialize(Normalize(_current), JsonDefaults.Options);
         }
 
-        await WriteTextDurableAsync(path, json, cancellationToken);
+        await WriteTextDurableAsync(path, json, durable: true, cancellationToken);
         _logger.Info($"Settings exported to {path}");
     }
 
@@ -186,17 +209,22 @@ public sealed class JsonSettingsService : ISettingsService
         try
         {
             string json;
+            long revision;
             lock (_stateGate)
             {
                 snapshot = Normalize(imported);
                 _current = snapshot;
                 json = JsonSerializer.Serialize(_current, JsonDefaults.Options);
+                revision = Interlocked.Increment(ref _saveRevision);
             }
 
+            EnsureCacheDirectory(snapshot);
             Directory.CreateDirectory(_paths.ConfigDirectory);
             temp = $"{_paths.SettingsFile}.tmp.{Guid.NewGuid():N}";
-            await WriteTextDurableAsync(temp, json, cancellationToken);
+            await WriteTextDurableAsync(temp, json, durable: true, cancellationToken);
             File.Move(temp, _paths.SettingsFile, true);
+            Volatile.Write(ref _lastWrittenRevision, revision);
+            Volatile.Write(ref _lastSavedJson, json);
             _loaded = true;
         }
         finally
@@ -209,30 +237,56 @@ public sealed class JsonSettingsService : ISettingsService
         Changed?.Invoke(this, snapshot);
     }
 
-    private Task SaveInternalAsync(CancellationToken cancellationToken)
+    private Task SaveInternalAsync(bool durable, CancellationToken cancellationToken)
     {
         // Normalize and serialize synchronously on the caller's thread (typically UI) before awaiting
         // _writeGate so background threads never iterate mutable AppSettings collections concurrently.
         string json;
+        long revision;
+        AppSettings snapshot;
         lock (_stateGate)
         {
             _current = Normalize(_current);
+            snapshot = _current;
             json = JsonSerializer.Serialize(_current, JsonDefaults.Options);
+            revision = Interlocked.Increment(ref _saveRevision);
         }
 
-        return WriteSerializedAsync(json, cancellationToken);
+        return WriteSerializedAsync(snapshot, json, revision, durable, cancellationToken);
     }
 
-    private async Task WriteSerializedAsync(string json, CancellationToken cancellationToken)
+    private async Task WriteSerializedAsync(
+        AppSettings snapshot,
+        string json,
+        long revision,
+        bool durable,
+        CancellationToken cancellationToken)
     {
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         string? temp = null;
         try
         {
+            // 若已有更新版本完成落盘，跳过乱序到达的旧快照，防止覆盖最新设置。
+            if (revision < Volatile.Read(ref _lastWrittenRevision))
+            {
+                return;
+            }
+
+            if (!durable &&
+                string.Equals(json, Volatile.Read(ref _lastSavedJson), StringComparison.Ordinal) &&
+                File.Exists(_paths.SettingsFile))
+            {
+                Volatile.Write(ref _lastWrittenRevision, revision);
+                return;
+            }
+
+            EnsureCacheDirectory(snapshot);
             Directory.CreateDirectory(_paths.ConfigDirectory);
             temp = $"{_paths.SettingsFile}.tmp.{Guid.NewGuid():N}";
-            await WriteTextDurableAsync(temp, json, cancellationToken).ConfigureAwait(false);
+            await WriteTextDurableAsync(temp, json, durable, cancellationToken).ConfigureAwait(false);
             File.Move(temp, _paths.SettingsFile, true);
+            Volatile.Write(ref _lastWrittenRevision, revision);
+            Volatile.Write(ref _lastSavedJson, json);
         }
         finally
         {
@@ -274,12 +328,19 @@ public sealed class JsonSettingsService : ISettingsService
         stream.Flush(flushToDisk: true);
     }
 
-    private static async Task WriteTextDurableAsync(string path, string content, CancellationToken cancellationToken)
+    private static async Task WriteTextDurableAsync(string path, string content, bool durable, CancellationToken cancellationToken)
     {
         var bytes = Utf8NoBom.GetBytes(content);
         await using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous);
         await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-        stream.Flush(flushToDisk: true);
+        if (durable)
+        {
+            stream.Flush(flushToDisk: true);
+        }
+        else
+        {
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private static void CleanupTempFile(string? temp)
@@ -396,18 +457,30 @@ public sealed class JsonSettingsService : ISettingsService
             .Select(g => g.First())
             .ToList();
 
+        return settings;
+    }
+
+    private void EnsureCacheDirectory(AppSettings settings)
+    {
+        var desired = settings.CacheDirectory;
+        if (string.Equals(desired, Volatile.Read(ref _verifiedCacheDirectory), StringComparison.OrdinalIgnoreCase) &&
+            Directory.Exists(desired))
+        {
+            return;
+        }
+
         try
         {
-            Directory.CreateDirectory(settings.CacheDirectory);
+            Directory.CreateDirectory(desired);
+            Volatile.Write(ref _verifiedCacheDirectory, desired);
         }
         catch (Exception ex)
         {
-            _logger.Warn($"Configured cache directory is unavailable ({settings.CacheDirectory}): {ex.Message}. Falling back to default.");
+            _logger.Warn($"Configured cache directory is unavailable ({desired}): {ex.Message}. Falling back to default.");
             settings.CacheDirectory = _paths.DefaultCacheDirectory;
             Directory.CreateDirectory(settings.CacheDirectory);
+            Volatile.Write(ref _verifiedCacheDirectory, settings.CacheDirectory);
         }
-
-        return settings;
     }
 
     /// <summary>

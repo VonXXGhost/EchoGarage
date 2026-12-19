@@ -179,27 +179,35 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
 
     public async Task<IReadOnlyList<Track>> GetPlaylistTracksAsync(Playlist playlist, CancellationToken cancellationToken = default)
     {
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
         if (playlist.IsSmart)
         {
+            await using var smartConnection = await _database.OpenConnectionAsync(registerSmartFunctions: true, cancellationToken);
             var query = SmartQueryBuilder.Build(playlist.GetSmartDefinition());
-            var sql = $"""
+            await using var smartCmd = smartConnection.CreateCommand();
+            smartCmd.CommandText = $"""
                 SELECT {LibraryTrackColumns} FROM tracks t
                 WHERE {query.WhereSql}
                 ORDER BY t.AlbumArtist COLLATE NOCASE, t.Album COLLATE NOCASE, t.DiscNumber, t.TrackNumber, t.Title COLLATE NOCASE;
                 """;
-            var smartRows = await connection.QueryAsync<Track>(sql, new DynamicParameters(query.Parameters));
-            return smartRows.ToList();
+            foreach (var (name, value) in query.Parameters)
+            {
+                smartCmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            }
+
+            return await SqliteTrackReader.ReadLibraryTracksAsync(smartCmd, cancellationToken, initialCapacity: 256);
         }
 
-        var rows = await connection.QueryAsync<Track>($"""
+        await using var connection = await _database.OpenConnectionAsync(registerSmartFunctions: false, cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
             SELECT {SnapshotTrackColumns}
             FROM playlist_items i
             LEFT JOIN tracks t ON t.Path = i.TrackPath
             WHERE i.PlaylistId = @playlistId
             ORDER BY i.Position;
-            """, new { playlistId = playlist.Id });
-        return rows.ToList();
+            """;
+        command.Parameters.AddWithValue("@playlistId", playlist.Id);
+        return await SqliteTrackReader.ReadSnapshotTracksAsync(command, cancellationToken, initialCapacity: 128);
     }
 
     public async Task<IReadOnlyList<string>> GetPlaylistItemPathsAsync(long playlistId,
@@ -220,7 +228,7 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
             return 0;
         }
 
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
+        await using var connection = await _database.OpenConnectionAsync(registerSmartFunctions: false, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         IReadOnlyList<Track> toInsert = tracks;
@@ -240,28 +248,42 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
             "SELECT COALESCE(MAX(Position), 0) FROM playlist_items WHERE PlaylistId = @playlistId;",
             new { playlistId }, transaction, cancellationToken: cancellationToken));
         var now = DateTime.UtcNow;
+        var nowText = SqliteTrackReader.FormatUtcDateTime(now);
 
-        foreach (var track in toInsert)
+        await using (var insertCmd = connection.CreateCommand())
         {
-            position++;
-            var path = PathUtil.TryNormalize(track.Path, out var normalized) ? normalized : track.Path;
-            await connection.ExecuteAsync(new CommandDefinition("""
+            insertCmd.Transaction = (SqliteTransaction)transaction;
+            insertCmd.CommandText = """
                 INSERT INTO playlist_items (
                     PlaylistId, TrackPath, Position, TitleSnapshot, ArtistSnapshot, AlbumSnapshot,
                     DurationMsSnapshot, CoverKeySnapshot, AddedAtUtc)
                 VALUES (@playlistId, @path, @position, @title, @artist, @album, @duration, @coverKey, @now);
-                """, new
+                """;
+            var pPlaylistId = insertCmd.Parameters.Add("@playlistId", SqliteType.Integer);
+            var pPath = insertCmd.Parameters.Add("@path", SqliteType.Text);
+            var pPosition = insertCmd.Parameters.Add("@position", SqliteType.Integer);
+            var pTitle = insertCmd.Parameters.Add("@title", SqliteType.Text);
+            var pArtist = insertCmd.Parameters.Add("@artist", SqliteType.Text);
+            var pAlbum = insertCmd.Parameters.Add("@album", SqliteType.Text);
+            var pDuration = insertCmd.Parameters.Add("@duration", SqliteType.Integer);
+            var pCoverKey = insertCmd.Parameters.Add("@coverKey", SqliteType.Text);
+            var pNow = insertCmd.Parameters.Add("@now", SqliteType.Text);
+            pPlaylistId.Value = playlistId;
+            pNow.Value = nowText;
+            insertCmd.Prepare();
+
+            foreach (var track in toInsert)
             {
-                playlistId,
-                path,
-                position,
-                title = track.DisplayTitle,
-                artist = track.Artist,
-                album = track.Album,
-                duration = track.DurationMs,
-                coverKey = track.CoverKey,
-                now
-            }, transaction, cancellationToken: cancellationToken));
+                position++;
+                pPath.Value = PathUtil.TryNormalize(track.Path, out var normalized) ? normalized : track.Path;
+                pPosition.Value = position;
+                pTitle.Value = track.DisplayTitle;
+                pArtist.Value = track.Artist;
+                pAlbum.Value = track.Album;
+                pDuration.Value = track.DurationMs;
+                pCoverKey.Value = (object?)track.CoverKey ?? DBNull.Value;
+                await insertCmd.ExecuteNonQueryAsync(cancellationToken);
+            }
         }
 
         await connection.ExecuteAsync(new CommandDefinition(
@@ -352,7 +374,10 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
             return counts;
         }
 
-        await using var connection = await _database.OpenConnectionAsync(cancellationToken);
+        var smartPlaylists = playlists.Where(p => p.IsSmart).ToList();
+        await using var connection = await _database.OpenConnectionAsync(
+            registerSmartFunctions: smartPlaylists.Count > 0,
+            cancellationToken);
         var normalIds = playlists.Where(p => !p.IsSmart).Select(p => p.Id).ToList();
         if (normalIds.Count > 0)
         {
@@ -369,7 +394,6 @@ public sealed class SqlitePlaylistRepository : IPlaylistRepository
             }
         }
 
-        var smartPlaylists = playlists.Where(p => p.IsSmart).ToList();
         if (smartPlaylists.Count > 0)
         {
             await CountSmartPlaylistsAsync(connection, smartPlaylists, counts, cancellationToken);

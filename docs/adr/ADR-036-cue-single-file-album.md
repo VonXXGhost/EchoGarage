@@ -1,7 +1,7 @@
 # ADR-036：CUE 单文件专辑支持
 
-- 状态：Accepted（owner 2026-12-12 批准；2026-12-18 修订增补同目录同主干扩展名回退）
-- 日期：2026-12-12（2026-12-18 修订）
+- 状态：Accepted（owner 2026-12-12 批准；2026-12-18 修订增补同目录同主干扩展名回退；2026-12-19 修订界定分轨多 FILE 型 CUE 扫描边界并补充元数据字段）
+- 日期：2026-12-12（2026-12-18、2026-12-19 修订）
 - 关联：ADR-003（文件是唯一真相）、ADR-004（播放列表模型）、ADR-007（文件监听与缓存失效）、
   ADR-009（WASAPI 音频管线）、ADR-010（缓存可用性失效条件）、ADR-015（波形进度条）、
   ADR-017（音频转换）、ADR-020（播放中文件写入）、ADR-021（文件操作）、ADR-028（响度）、
@@ -47,10 +47,11 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
 
 `Core/Models/CueSheet`、`CueTrack` + `Core/Services/CueSheetParser`（纯函数，无 IO、无 TagLib）：
 
-- 解析 `REM GENRE` / `REM DATE` / `REM COMMENT`、专辑级 `TITLE` / `PERFORMER`、`FILE "…" WAVE`
+- 解析 `REM GENRE` / `REM DATE` / `REM COMMENT` / `REM DISCNUMBER`、`CATALOG`、专辑级 `TITLE` / `PERFORMER`、`FILE "…" WAVE`
   （相对 CUE 所在目录，支持多 FILE、Tab 分隔、带类型词的引号文件名与 UNC 路径）、`TRACK nn AUDIO`
   （自动跳过 `MODE1/2352` 等数据轨并用其起点截断上一音轨）、`TITLE` / `PERFORMER` / `SONGWRITER` /
   `ISRC`、`INDEX 00` / `INDEX 01`、`PREGAP`；时间格式 `mm:ss:ff`（75 帧/秒）与 `mm:ss`。
+- 元数据补全（2026-12-19 修订）：扫描入库时将 `REM DISCNUMBER` 填充到 `Track.DiscNumber`；单轨/批量格式转换时将 `ISRC` 与 `CATALOG`（`CATALOGNUMBER`）透传至输出文件标签。
 - 分轨结束时间 = 同一 FILE 内下一分轨的起点（缺失/重复 `INDEX 01` 时封顶不泄漏到整轨末尾）；
   最后一个分轨为“到音频结尾”。
 - 缺省值：专辑名取 CUE 的 `TITLE`，没有则取 CUE 文件名；艺术家回退专辑 `PERFORMER`；流派 / 年份取 REM；
@@ -69,13 +70,21 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
 
 `LibraryScanner` 在扫描目录前先展开 `*.cue`：
 
-1. CUE 解析成功后，为该 CUE 的每一分轨生成 `Track`（`Path` 为虚拟路径，`FolderId` 指向 CUE 所在媒体库文件夹）；
-2. 被该 CUE 引用的音频文件**不再单独入库**；`IndexFilesAsync` 批量导入（拖入目录 / 命令行打开 / M3U8 导入）
+1. **分轨多 FILE 型 CUE 扫描边界（2026-12-19 修订）**：
+   EAC / CUETools / XLD 等抓轨工具在分轨抓取模式下常附带一份多 `FILE` 且每个 `FILE` 仅含 1 条 `TRACK` 的伴随 `.cue`。
+   `CueSheet.IsSplitTrackSheet` 在不同 `FILE` 数量 ≥ 2 且没有任何单个 `FILE` 包含 ≥ 2 条音轨（大小写不敏感去重）时返回 `true`；
+   `LibraryScanner.ExpandScanItems` 与 `IndexFilesAsync` 遇到此类 `.cue` 时跳过虚拟分轨展开，直接将真实独立音频文件按普通曲目入库，
+   避免把可编辑的独立文件降级为只读虚拟轨、覆盖完整内嵌标签或因重命名导致断链；
+   `CueSheetRegistry.FindCueSheetsForAudio` 同样跳过 `IsSplitTrackSheet == true` 的 `.cue`，避免独立文件变更误触发 CUE 扫描。
+   单文件整轨 CUE 或混合多碟整轨 CUE（至少一个 `FILE` 含 ≥ 2 条音轨）的 `IsSplitTrackSheet` 为 `false`，仍按下方规则展开；
+   `CueSheetParser.Parse` 与 `CueSheetRegistry.TryLoad` / `TryResolve` 保留完整多 `FILE` 语法解析能力以兼容历史虚拟路径。
+2. 对非分轨型 CUE（`IsSplitTrackSheet == false`），解析成功后为该 CUE 的每一分轨生成 `Track`（`Path` 为虚拟路径，`FolderId` 指向 CUE 所在媒体库文件夹）；
+3. 被该 CUE 引用的音频文件**不再单独入库**；`IndexFilesAsync` 批量导入（拖入目录 / 命令行打开 / M3U8 导入）
    同样先展开 `.cue` 并过滤同批被覆盖的整轨音频；若 CUE 解析失败，则按普通音频文件入库，避免整张专辑消失；
-3. 增量判断复用既有规则：分轨缓存行的文件戳取 `.cue` 与所引用音频两者的 `ModifiedAtUtc` 较大者、
+4. 增量判断复用既有规则：分轨缓存行的文件戳取 `.cue` 与所引用音频两者的 `ModifiedAtUtc` 较大者、
    `FileSize` 取音频文件大小，并对通过文件戳校验的 CUE 分轨追加时长与元数据比对，避免旧时间戳 `.cue`
    覆盖时漏扫；
-4. 每张 CUE 的分轨数量、分轨号变化会导致旧行在新一轮扫描中标记为 missing；`SqlitePlaylistRepository`
+5. 每张 CUE 的分轨数量、分轨号变化会导致旧行在新一轮扫描中标记为 missing；`SqlitePlaylistRepository`
    的失效条目清理通过 `IMediaResolver.Exists` 判断，保留有效分轨。
 
 `FileSystemWatcher` 收到 CUE 变更时，失效该 CUE 的注册表缓存与分轨波形缓存，并重扫所在文件夹；
@@ -119,6 +128,7 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
   “物理路径”，已集中经 `IMediaResolver` / `MediaPath` 处理。
 - 已知限制：CUE 引用的音频缺失时，分轨会按 missing 规则显示为不可播放；CUE 内 `INDEX 00` 仅用于
   展示预间隙起点，播放、波形与转换均从 `INDEX 01` 开始。
+- 分轨多 FILE 型 CUE 兼容（2026-12-19 修订）：若媒体库此前存在分轨 CUE 产生的虚拟条目，下次扫描所在文件夹时会将其标记为 missing 并把真实独立音频正常入库（无破坏性迁移）；未新增配置开关，也不禁止解析多 `FILE` 语法，以保留对“多碟整轨合并在同一 `.cue`”（如 `Demo Album Disc 1.flac` / `Demo Album Disc 2.flac`）的支持。
 
 ## 4. 备选方案
 
@@ -143,4 +153,5 @@ CUE + 单个无损音频文件（整轨 WAV / FLAC / APE 转换后的 WAV 等）
   FLAC+CUE 首次精确寻址 / 波形对应 / 单轨转换端到端回归）共 29 项；
   全量测试 1,244 项通过（1 项因缺少真实样本跳过）。
 - 实测样例验证：WAV+CUE 扫描 / 跳转 / 波形缓存命中，以及 FLAC+CUE 多轨直接双击播放、波形对应与单轨格式转换。
+- 2026-12-19 修订验证：`DeepAuditFixRegressionTests.LibraryScanner_SplitTrackMultiFileCue_IndexesStandaloneAudioInsteadOfHijacking` 覆盖分轨多 FILE CUE（如 `01. Demo Track 01.flac`、`02. Demo Track 02.flac`）直通物理音频且监听器不误绑；`DeepAuditFixRegressionTests.CueSheetParser_ParsesRemDiscNumberAndCatalog` 覆盖 `REM DISCNUMBER` 与 `CATALOG` 解析。
 - 发布目录不含运行时数据；验证使用独立 `ECHOGARAGE_DATA_DIR` 副本（AGENTS.md §3）。

@@ -56,6 +56,8 @@ public sealed class HotkeyService : IDisposable
     private readonly IAppLogger _logger;
     private readonly List<LocalBinding> _local = [];
     private readonly List<GlobalBinding> _global = [];
+    private volatile LocalBinding[] _localSnapshot = [];
+    private volatile GlobalBinding[] _globalSnapshot = [];
     private HwndSource? _source;
     private Window? _window;
     private int _nextGlobalId = FirstGlobalId;
@@ -121,6 +123,10 @@ public sealed class HotkeyService : IDisposable
                 PresetId = preset.Id
             }, gesture);
         }
+
+        // 发布只读数组快照，供独立 Win32 媒体键钩子线程无锁读取（不与 UI 线程 Reload 竞态）。
+        _localSnapshot = _local.ToArray();
+        _globalSnapshot = _global.ToArray();
 
         // Media keys are invisible to WPF and RegisterHotKey; the low-level hook handles them.
         UpdateMediaHook();
@@ -277,7 +283,7 @@ public sealed class HotkeyService : IDisposable
     private HotkeyBinding? FindMediaBinding(MediaKeyHookEventArgs e, out bool configured)
     {
         configured = false;
-        foreach (var entry in _global)
+        foreach (var entry in _globalSnapshot)
         {
             if (MatchesMediaGesture(entry.Gesture, e))
             {
@@ -287,7 +293,7 @@ public sealed class HotkeyService : IDisposable
         }
 
         var foreground = ForegroundWindowHelper.IsOwnProcessForeground();
-        foreach (var entry in _local)
+        foreach (var entry in _localSnapshot)
         {
             if (!MatchesMediaGesture(entry.Gesture, e))
             {

@@ -13,6 +13,9 @@
 
 - 当前没有待批准的提案。
 
+2026-12-19 批准的 ADR-036 修订（分轨多 FILE 型 CUE 的扫描边界与 `REM DISCNUMBER` / `CATALOG` 补充）已并入
+`docs/adr/ADR-036-cue-single-file-album.md` 并更新 `docs/adr/ADR-index.md`，提案文件已删除。
+
 2026-12-18 批准的 ADR-038（软件级按日真实播放时长统计）已移入 `docs/adr/ADR-038-playback-duration-stats.md`
 （同步补充 ADR-003 / ADR-006 数据边界说明并更新 `docs/adr/ADR-index.md`），提案文件已删除。
 

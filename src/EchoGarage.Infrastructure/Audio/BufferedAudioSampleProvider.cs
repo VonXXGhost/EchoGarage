@@ -302,10 +302,12 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
             return 0;
         }
 
-        int toCopy;
-        bool eofAfterCopy;
-        bool hasDecodeException;
-        bool shouldWake;
+        var toCopy = 0;
+        var eofAfterCopy = false;
+        var hasDecodeException = false;
+        var shouldWake = false;
+        var isUnderrun = false;
+        long underrunLogCount = 0;
         Exception? fatalException = null;
         TimeSpan? stalledSeekTarget = null;
         double stalledSeekSeconds = 0;
@@ -384,15 +386,15 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                 else
                 {
                     // 临时欠载：补静音维持 WASAPI 硬件时钟不断流，不返回 0 以防误判曲目结束。
+                    isUnderrun = true;
                     var underruns = Interlocked.Increment(ref _underrunCount);
                     if (underruns == 1 || underruns % 50 == 0)
                     {
-                        _logger?.Debug($"Audio ring buffer underrun #{underruns}; outputting silence while decode catches up.");
+                        underrunLogCount = underruns;
                     }
 
                     TryWakeDecoder();
                     ClearSamples(buffer, offset, count);
-                    return count;
                 }
             }
             else
@@ -405,6 +407,19 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
                 eofAfterCopy = _sourceEof && _count == 0;
                 shouldWake = !hasDecodeException && (_ring.Length - _count) >= _chunkSamples;
             }
+        }
+
+        if (isUnderrun)
+        {
+            if (underrunLogCount > 0 && _logger is not null)
+            {
+                var countSnapshot = underrunLogCount;
+                ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                    _logger.Debug($"Audio ring buffer underrun #{countSnapshot}; outputting silence while decode catches up."),
+                    state: null);
+            }
+
+            return count;
         }
 
         if (fatalException is not null)
@@ -801,7 +816,7 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
 
     private void EnsureRenderThreadPriority()
     {
-        if (!_enableMmcss || Interlocked.Exchange(ref _mmcssInitialized, 1) != 0)
+        if (!_enableMmcss || Interlocked.CompareExchange(ref _mmcssInitialized, 1, 0) != 0)
         {
             return;
         }
@@ -843,7 +858,8 @@ public sealed class BufferedAudioSampleProvider : ISampleProvider, IDisposable
         }
 
         Volatile.Write(ref _mmcssHandle, IntPtr.Zero);
-        Volatile.Write(ref _mmcssInitialized, 0);
+        // 标记为终态（2）：该实例进入停止/EOF/异常后不再在尾声回调中重复注册 MMCSS。
+        Volatile.Write(ref _mmcssInitialized, 2);
         try
         {
             AvRevertMmThreadCharacteristics(handle);

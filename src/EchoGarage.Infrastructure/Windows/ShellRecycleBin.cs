@@ -50,6 +50,72 @@ public sealed class ShellRecycleBin : IRecycleBin
         _driveTypeResolver = driveTypeResolver;
     }
 
+    public bool[] TryDeleteBatch(IReadOnlyList<string> paths)
+    {
+        var results = new bool[paths.Count];
+        if (paths.Count == 0)
+        {
+            return results;
+        }
+
+        var validIndices = new List<int>(paths.Count);
+        var validPaths = new List<string>(paths.Count);
+        for (var i = 0; i < paths.Count; i++)
+        {
+            var path = paths[i];
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(path);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"回收站删除跳过：路径无效 path={path} error={ex.Message}");
+                continue;
+            }
+
+            if (!IsRecyclablePath(fullPath, out var rejectReason))
+            {
+                _logger.Warn(rejectReason!);
+                continue;
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                _logger.Warn($"回收站删除跳过：文件不存在 {fullPath}");
+                continue;
+            }
+
+            validIndices.Add(i);
+            validPaths.Add(fullPath);
+        }
+
+        if (validPaths.Count == 0)
+        {
+            return results;
+        }
+
+        try
+        {
+            var batchResults = ExecuteBatchOnStaThread(validPaths);
+            for (var i = 0; i < validIndices.Count; i++)
+            {
+                results[validIndices[i]] = batchResults[i];
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"批量回收站删除异常 count={validPaths.Count} error={ex.Message}");
+        }
+
+        return results;
+    }
+
     public bool TryDelete(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -147,6 +213,86 @@ public sealed class ShellRecycleBin : IRecycleBin
 
         rejectReason = null;
         return true;
+    }
+
+    private bool[] ExecuteBatchOnStaThread(IReadOnlyList<string> fullPaths)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA &&
+            TryExecuteBatchOnCurrentStaThread(fullPaths, out var directResults))
+        {
+            return directResults;
+        }
+
+        var results = new bool[fullPaths.Count];
+        Exception? captured = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                _ = TryExecuteBatchOnCurrentStaThread(fullPaths, out results);
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "ShellRecycleBin-Batch-STA"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (captured is not null)
+        {
+            throw captured;
+        }
+
+        return results;
+    }
+
+    private bool TryExecuteBatchOnCurrentStaThread(IReadOnlyList<string> fullPaths, out bool[] results)
+    {
+        results = new bool[fullPaths.Count];
+        var coInitHr = CoInitializeEx(IntPtr.Zero, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+        if (coInitHr == RpcEChangedMode)
+        {
+            return false;
+        }
+
+        if (coInitHr < 0)
+        {
+            _logger.Warn($"批量回收站删除失败：COM STA 初始化失败 count={fullPaths.Count} hr=0x{coInitHr:X8}");
+            return true;
+        }
+
+        var shouldUninitialize = coInitHr is SOk or SFalse;
+        try
+        {
+            // 复用单一 STA 线程与单次 COM 初始化逐条执行 IFileOperation，既避免每文件起一条线程的开销，
+            // 又确保单个被占用的文件不会连累同批其它有效文件。
+            for (var i = 0; i < fullPaths.Count; i++)
+            {
+                try
+                {
+                    results[i] = DeleteViaFileOperation(fullPaths[i]);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"回收站删除异常 path={fullPaths[i]} error={ex.Message}");
+                }
+            }
+
+            return true;
+        }
+        finally
+        {
+            if (shouldUninitialize)
+            {
+                CoUninitialize();
+            }
+        }
     }
 
     private bool ExecuteOnStaThread(string fullPath)

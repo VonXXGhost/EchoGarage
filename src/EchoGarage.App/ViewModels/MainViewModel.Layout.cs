@@ -242,6 +242,11 @@ public sealed partial class MainViewModel
             ? item => item is TrackRowViewModel row && TrackSearch.MatchesTerms(row.Track, fields, mode, terms)
             : null;
 
+        if (!isActive && _tracksView.Filter is null && _groupedTracksView.Filter is null)
+        {
+            return;
+        }
+
         _tracksView.Filter = predicate;
         _groupedTracksView.Filter = predicate;
     }
@@ -309,35 +314,58 @@ public sealed partial class MainViewModel
 
     private void ApplySortAndGrouping()
     {
-        // Interactive sort/grouping changes go through descriptor sorting again: the collection
-        // order is stale after that until the next source switch pre-sorts the rows.
-        _viewUsesCollectionOrder = false;
-
         var primarySort = BuildPrimarySort();
         var grouped = IsGroupedViewActive;
+        var sortDescriptions = grouped ? BuildGroupedSort(primarySort) : primarySort;
 
-        // Every descriptor mutation normally makes ListCollectionView.RefreshOrDefer() re-sort and
-        // re-group the whole list. Deferring both views coalesces the changes into a single refresh
-        // per view (the explicit Refresh() calls this used to do were a second full refresh).
-        using (_tracksView.DeferRefresh())
-        using (_groupedTracksView.DeferRefresh())
+        // 交互式排序与分组切换同样走强类型 TrackRowSorter.Sort + Tracks.ReplaceAll，
+        // 避免 ListCollectionView 基于反射的 SortDescriptions 在万级列表上阻塞 UI 数百毫秒；
+        // 并在进入 DeferRefresh 之前暂清 SelectedRow，杜绝 Selector.SetCurrentToSelected 抛异常。
+        var preservedSelectedRow = SelectedRow;
+        var preservedSelectedRows = SelectedRows.Count > 0 ? SelectedRows.ToList() : null;
+        if (Tracks.Count > 0)
         {
-            // Flat DataGrid view: always the user's chosen order, never grouped.
-            _tracksView.GroupDescriptions.Clear();
-            ApplySortDescriptions(_tracksView, primarySort);
+            SelectedRow = null;
+        }
 
-            // Album list: group only for album-oriented sorts. For any other sort the
-            // ListView mirrors the flat order so playback and display stay consistent.
-            _groupedTracksView.GroupDescriptions.Clear();
-            if (grouped)
+        var sorted = Tracks.Count > 1 ? TrackRowSorter.Sort(Tracks.ToList(), sortDescriptions) : null;
+        _viewUsesCollectionOrder = true;
+
+        var groupedDefer = _groupedTracksView.DeferRefresh();
+        var tracksDefer = _tracksView.DeferRefresh();
+        try
+        {
+            if (sorted is not null)
             {
-                _groupedTracksView.GroupDescriptions.Add(CreateAlbumGroupDescription());
-                ApplySortDescriptions(_groupedTracksView, BuildGroupedSort(primarySort));
+                Tracks.ReplaceAll(sorted);
+                _tracksVersion++;
             }
-            else
+
+            ApplyViewGrouping();
+        }
+        finally
+        {
+            groupedDefer.Dispose();
+            tracksDefer.Dispose();
+        }
+
+        if (preservedSelectedRows is not null)
+        {
+            foreach (var row in preservedSelectedRows)
             {
-                ApplySortDescriptions(_groupedTracksView, primarySort);
+                row.IsSelected = true;
+                SelectedRows.Add(row);
             }
+        }
+
+        if (preservedSelectedRow is not null)
+        {
+            SelectedRow = preservedSelectedRow;
+        }
+
+        if (preservedSelectedRow is not null || preservedSelectedRows is { Count: > 0 })
+        {
+            SelectedRowsRestored?.Invoke(this, EventArgs.Empty);
         }
 
         RebuildGroupedView();
@@ -769,6 +797,27 @@ public sealed partial class MainViewModel
     public void PersistCurrentLayout(PlaylistViewLayout? capturedLayout, bool captureFromView = true,
         SourceNodeViewModel? destination = null)
     {
+        _ = PersistCurrentLayoutCore(capturedLayout, captureFromView, destination, updateCurrentLayout: destination is null);
+    }
+
+    /// <summary>
+    /// 持久化布局（关闭窗口时可 await，确保普通播放列表的 SQLite 布局写入完成后再退出）。
+    /// 当 <paramref name="updateCurrentLayout"/> 为 false（如切换来源保存旧列表或退出阶段）时，
+    /// 不再反向改写 <see cref="CurrentLayout"/>，避免触发无谓的分组视图重建。
+    /// </summary>
+    public Task PersistCurrentLayoutAsync(
+        PlaylistViewLayout? capturedLayout = null,
+        bool captureFromView = true,
+        SourceNodeViewModel? destination = null,
+        bool updateCurrentLayout = true) =>
+        PersistCurrentLayoutCore(capturedLayout, captureFromView, destination, updateCurrentLayout);
+
+    private Task PersistCurrentLayoutCore(
+        PlaylistViewLayout? capturedLayout,
+        bool captureFromView,
+        SourceNodeViewModel? destination,
+        bool updateCurrentLayout)
+    {
         var target = destination ?? _activeSource ?? SelectedSource;
         _host.Logger.Debug(
             $"Persist layout: captured={(capturedLayout is null ? "null" : "provided")} captureFromView={captureFromView} " +
@@ -782,39 +831,44 @@ public sealed partial class MainViewModel
                 // The grid has not been built yet; persisting now would overwrite the saved
                 // layout with the in-memory default.
                 _host.Logger.Debug("Persist layout skipped: the view has no columns yet.");
-                return;
+                return Task.CompletedTask;
             }
         }
 
-        if (capturedLayout is not null)
+        var layoutToSave = capturedLayout is not null
+            ? ViewLayoutFactory.Normalize(capturedLayout)
+            : CurrentLayout;
+
+        if (capturedLayout is not null && updateCurrentLayout)
         {
-            CurrentLayout = ViewLayoutFactory.Normalize(capturedLayout);
+            CurrentLayout = layoutToSave;
         }
 
         if (target?.Kind == SourceKind.Playlist && target.Playlist is not null)
         {
             var playlist = target.Playlist;
-            var serialized = ViewLayoutFactory.Serialize(CurrentLayout);
+            var serialized = ViewLayoutFactory.Serialize(layoutToSave);
             // Keep the in-memory node in sync with the database: switching back to this playlist
             // deserializes from the node, not from the repository, and a stale value made the
             // playlist reopen with an old layout (and then overwrite the library layout).
             playlist.ViewLayoutJson = serialized;
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _host.PlaylistRepository.UpdatePlaylistLayoutAsync(playlist.Id, serialized);
-                }
-                catch (Exception ex)
-                {
-                    _host.Logger.Warn($"Saving playlist layout failed: {ex.Message}");
-                }
-            });
+            return PersistPlaylistLayoutInBackgroundAsync(playlist.Id, serialized);
         }
-        else
+
+        Settings.LibraryLayout = layoutToSave.Clone();
+        QueueSettingsSave();
+        return Task.CompletedTask;
+    }
+
+    private async Task PersistPlaylistLayoutInBackgroundAsync(long playlistId, string serialized)
+    {
+        try
         {
-            Settings.LibraryLayout = CurrentLayout.Clone();
-            QueueSettingsSave();
+            await Task.Run(() => _host.PlaylistRepository.UpdatePlaylistLayoutAsync(playlistId, serialized));
+        }
+        catch (Exception ex)
+        {
+            _host.Logger.Warn($"Saving playlist layout failed: {ex.Message}");
         }
     }
 

@@ -32,6 +32,7 @@ public sealed class FileWaveformCache : IWaveformCache
     private const string FileExtension = ".wfm";
     private const double TrimTargetRatio = 0.9;
     private const int TrimWriteInterval = 16;
+    private static readonly TimeSpan LruTouchInterval = TimeSpan.FromHours(1);
 
     private readonly IAppLogger _logger;
     private readonly int _analyzerVersion;
@@ -103,10 +104,14 @@ public sealed class FileWaveformCache : IWaveformCache
             return null;
         }
 
-        // 命中即刷新 LRU 时间戳（ADR-015 §7.5）。
+        // 命中按 1 小时节流刷新 LRU 时间戳（与封面缓存一致），避免同一首歌反复重播造成高频 NTFS 元数据写入。
         try
         {
-            File.SetLastWriteTimeUtc(cachePath, DateTime.UtcNow);
+            var now = DateTime.UtcNow;
+            if (File.GetLastWriteTimeUtc(cachePath) < now - LruTouchInterval)
+            {
+                File.SetLastWriteTimeUtc(cachePath, now);
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -236,7 +241,15 @@ public sealed class FileWaveformCache : IWaveformCache
             return;
         }
 
-        TryDelete(GetCachePath(filePath), "主动失效");
+        _writeGate.Wait();
+        try
+        {
+            TryDelete(GetCachePath(filePath), "主动失效");
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
     }
 
     public async Task ClearAsync(CancellationToken cancellationToken = default)

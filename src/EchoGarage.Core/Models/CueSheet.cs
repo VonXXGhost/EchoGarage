@@ -12,7 +12,37 @@ public sealed class CueSheet
     public string? Genre { get; init; }
     public string? Comment { get; init; }
     public int? Year { get; init; }
+    public int? DiscNumber { get; init; }
+    public string? Catalog { get; init; }
     public required IReadOnlyList<CueTrack> Tracks { get; init; }
+
+    /// <summary>
+    /// True when the sheet describes an already-split multi-FILE album (e.g. EAC "Multiple WAV
+    /// Files With Gaps" backup CUE where each FILE holds only a single track). Such sheets do
+    /// not split a single-file album image and should not hijack the standalone audio files
+    /// during library scanning.
+    /// </summary>
+    public bool IsSplitTrackSheet
+    {
+        get
+        {
+            if (Tracks.Count < 2)
+            {
+                return false;
+            }
+
+            var seenFiles = new HashSet<string>(Tracks.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var track in Tracks)
+            {
+                if (!seenFiles.Add(track.FilePath))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
 }
 
 /// <summary>One <c>TRACK</c> entry of a <see cref="CueSheet"/>.</summary>

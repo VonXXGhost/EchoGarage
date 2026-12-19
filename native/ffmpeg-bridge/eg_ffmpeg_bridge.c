@@ -93,6 +93,7 @@ typedef struct {
     int64_t current_frame;
     int64_t total_frames;
     int decoder_draining;
+    int swr_flushed;
     int eof;
 } eg_decoder;
 
@@ -364,6 +365,81 @@ static int convert_frame_to_leftover(eg_decoder* dec, int skip_frames) {
     return converted_frames;
 }
 
+static int flush_swr_to_leftover(eg_decoder* dec) {
+    if (!dec->swr_ctx || dec->swr_flushed) {
+        return 0;
+    }
+    dec->swr_flushed = 1;
+    if (dec->out_channels <= 0) {
+        return 0;
+    }
+
+    int64_t delay = swr_get_delay(dec->swr_ctx, dec->out_sample_rate);
+    if (delay <= 0) {
+        return 0;
+    }
+    if (delay > ((int64_t)(1 << 28)) / dec->out_channels) {
+        return AVERROR(ENOMEM);
+    }
+
+    int64_t needed_floats = delay * (int64_t)dec->out_channels;
+    int ret = ensure_leftover_capacity(dec, (int)needed_floats);
+    if (ret < 0) {
+        return ret;
+    }
+
+    uint8_t* out_planes[1] = { (uint8_t*)dec->leftover };
+    int converted_frames = swr_convert(
+        dec->swr_ctx,
+        out_planes,
+        (int)delay,
+        NULL,
+        0);
+    if (converted_frames <= 0) {
+        clear_leftover(dec);
+        return converted_frames;
+    }
+
+    dec->leftover_offset_floats = 0;
+    dec->leftover_count_floats = converted_frames * dec->out_channels;
+    return converted_frames;
+}
+
+static int try_convert_frame_directly(eg_decoder* dec, float* dst_samples, int max_out_floats, int* out_written_floats) {
+    *out_written_floats = 0;
+    AVFrame* f = dec->frame;
+    int in_rate = f->sample_rate > 0 ? f->sample_rate : dec->out_sample_rate;
+    int ret = ensure_swr(dec, (enum AVSampleFormat)f->format, in_rate, &f->ch_layout);
+    if (ret < 0) {
+        return ret;
+    }
+    if (dec->out_channels <= 0 || in_rate != dec->out_sample_rate) {
+        return 0;
+    }
+    if (swr_get_delay(dec->swr_ctx, in_rate) != 0) {
+        return 0;
+    }
+
+    int64_t needed_floats = (int64_t)f->nb_samples * (int64_t)dec->out_channels;
+    if (needed_floats <= 0 || needed_floats > (int64_t)max_out_floats) {
+        return 0;
+    }
+
+    uint8_t* out_planes[1] = { (uint8_t*)dst_samples };
+    int converted_frames = swr_convert(
+        dec->swr_ctx,
+        out_planes,
+        f->nb_samples,
+        (const uint8_t**)f->extended_data,
+        f->nb_samples);
+    if (converted_frames < 0) {
+        return converted_frames;
+    }
+
+    *out_written_floats = converted_frames * dec->out_channels;
+    return 1;
+}
+
 static void decoder_destroy(eg_decoder* dec) {
     if (!dec) {
         return;
@@ -445,6 +521,7 @@ static int seek_stream_to_start(eg_decoder* dec) {
     reset_swr(dec);
     clear_leftover(dec);
     dec->decoder_draining = 0;
+    dec->swr_flushed = 0;
     dec->eof = 0;
     return ret;
 }
@@ -698,10 +775,19 @@ EG_API int eg_decoder_read_float(
             }
             written += to_copy;
             dec->current_frame += to_copy / channels;
+            if (dec->current_frame > dec->total_frames) {
+                dec->total_frames = dec->current_frame;
+            }
             continue;
         }
 
         if (dec->eof) {
+            if (!dec->swr_flushed) {
+                int flush_ret = flush_swr_to_leftover(dec);
+                if (flush_ret > 0) {
+                    continue;
+                }
+            }
             break;
         }
 
@@ -712,6 +798,12 @@ EG_API int eg_decoder_read_float(
             return written > 0 ? written : ret;
         }
         if (!got_frame) {
+            if (!dec->swr_flushed) {
+                int flush_ret = flush_swr_to_leftover(dec);
+                if (flush_ret > 0) {
+                    continue;
+                }
+            }
             break;
         }
 
@@ -721,6 +813,27 @@ EG_API int eg_decoder_read_float(
                 dec->base_pts = pts;
             }
             dec->has_observed_first_pts = 1;
+        }
+
+        int direct_floats = 0;
+        int direct_ret = try_convert_frame_directly(
+            dec,
+            out_samples + written,
+            requested - written,
+            &direct_floats);
+        if (direct_ret < 0) {
+            av_frame_unref(dec->frame);
+            write_av_err(err_buf, err_buf_len, "Audio sample conversion error", direct_ret);
+            return written > 0 ? written : direct_ret;
+        }
+        if (direct_ret > 0) {
+            av_frame_unref(dec->frame);
+            written += direct_floats;
+            dec->current_frame += direct_floats / channels;
+            if (dec->current_frame > dec->total_frames) {
+                dec->total_frames = dec->current_frame;
+            }
+            continue;
         }
 
         ret = convert_frame_to_leftover(dec, 0);
@@ -748,7 +861,8 @@ EG_API int eg_decoder_seek_frame(
     if (target_frame < 0) {
         target_frame = 0;
     }
-    if (dec->total_frames > 0 && target_frame > dec->total_frames) {
+    /* Lossy VBR streams without TOC headers can underestimate total_frames; only hard-clamp lossless streams. */
+    if (dec->is_lossless && dec->total_frames > 0 && target_frame > dec->total_frames) {
         target_frame = dec->total_frames;
     }
 
@@ -769,12 +883,12 @@ EG_API int eg_decoder_seek_frame(
     dec->has_seeked = 1;
 
     /*
-     * For lossy MDCT codecs (MP3/AAC/Vorbis/WMA), pull the seek point ~100 ms earlier
-     * so the overlap-add decoder state converges cleanly before target_frame;
-     * Ogg Opus demuxer already applies RFC 6716 seek_preroll internally.
+     * For all lossy codecs (MP3/AAC/Vorbis/Opus/WMA), pull the seek point ~100 ms earlier
+     * so overlap-add / SILK-CELT decoder state converges cleanly before target_frame;
+     * preroll frames are PTS-trimmed accurately below.
      */
     int64_t preroll_frames = 0;
-    if (!dec->is_lossless && dec->codec_id != AV_CODEC_ID_OPUS) {
+    if (!dec->is_lossless) {
         preroll_frames = dec->out_sample_rate / 10;
     }
     int64_t seek_frame = target_frame > preroll_frames ? (target_frame - preroll_frames) : 0;
@@ -799,6 +913,7 @@ EG_API int eg_decoder_seek_frame(
             reset_swr(dec);
             clear_leftover(dec);
             dec->decoder_draining = 0;
+            dec->swr_flushed = 0;
             dec->eof = 0;
         }
     }

@@ -1487,9 +1487,9 @@ public sealed partial class MainViewModel
         }
     }
 
-    public async Task LoadRowCoverAsync(TrackRowViewModel row, bool force = false)
+    public async Task LoadRowCoverAsync(TrackRowViewModel row, bool force = false, CancellationToken cancellationToken = default)
     {
-        if (_isDisposed || (!force && row.CoverImage is not null))
+        if (_isDisposed || cancellationToken.IsCancellationRequested || (!force && row.CoverImage is not null))
         {
             return;
         }
@@ -1505,16 +1505,17 @@ public sealed partial class MainViewModel
             return;
         }
 
+        var tracksVersion = _tracksVersion;
         var decodeWidth = RowCoverDecodeWidth;
         try
         {
             var playablePath = MediaPath.IsCuePath(track.Path)
-                ? await Task.Run(() => _host.Media.ResolvePlayablePath(track.Path))
+                ? await Task.Run(() => _host.Media.ResolvePlayablePath(track.Path), cancellationToken)
                 : track.Path;
             var image = await _host.CoverImages.GetAsync(new CoverRequest(
                 playablePath, track.CoverKey,
-                track.ModifiedAtUtc, track.FileSize), decodeWidth);
-            if (_isDisposed)
+                track.ModifiedAtUtc, track.FileSize), decodeWidth, cancellationToken);
+            if (_isDisposed || cancellationToken.IsCancellationRequested || tracksVersion != _tracksVersion)
             {
                 return;
             }
@@ -1525,6 +1526,10 @@ public sealed partial class MainViewModel
             {
                 row.CoverImage = image;
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Row scrolled out of view or source switched before decode finished.
         }
         catch (Exception ex)
         {

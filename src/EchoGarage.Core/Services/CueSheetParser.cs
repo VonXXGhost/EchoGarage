@@ -25,7 +25,9 @@ public static class CueSheetParser
         string? albumPerformer = null;
         string? albumGenre = null;
         string? albumComment = null;
+        string? albumCatalog = null;
         int? albumYear = null;
+        int? albumDiscNumber = null;
         var currentFile = string.Empty;
         TrackBuilder? current = null;
 
@@ -65,10 +67,23 @@ public static class CueSheetParser
                                 albumComment = Unquote(value);
                             }
                             break;
+                        case "DISCNUMBER":
+                            if (current is null)
+                            {
+                                albumDiscNumber = ParsePositiveIntPrefix(value);
+                            }
+                            break;
                     }
 
                     break;
                 }
+
+                case "CATALOG":
+                    if (current is null)
+                    {
+                        albumCatalog = Unquote(argument);
+                    }
+                    break;
 
                 case "FILE":
                 {
@@ -277,6 +292,8 @@ public static class CueSheetParser
             Genre = BlankToNull(albumGenre),
             Comment = BlankToNull(albumComment),
             Year = albumYear,
+            DiscNumber = albumDiscNumber,
+            Catalog = BlankToNull(albumCatalog),
             Tracks = result,
         };
     }
@@ -419,6 +436,22 @@ public static class CueSheetParser
         return text.Length >= 4 &&
                int.TryParse(text.AsSpan(0, 4), NumberStyles.None, CultureInfo.InvariantCulture, out var year)
             ? year
+            : null;
+    }
+
+    private static int? ParsePositiveIntPrefix(string value)
+    {
+        var text = Unquote(value);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var slash = text.IndexOf('/');
+        var segment = slash >= 0 ? text.AsSpan(0, slash).Trim() : text.AsSpan().Trim();
+        return int.TryParse(segment, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) &&
+               parsed is >= 1 and <= 999
+            ? parsed
             : null;
     }
 

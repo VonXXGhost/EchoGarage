@@ -102,13 +102,18 @@ public sealed class LibraryFileWatcher : IFileWatcherService
 
     private void OnCreated(string rootFolder, FileSystemEventArgs e)
     {
-        if (IsInternalTempFile(e.FullPath))
+        if (IsInternalTempFile(e.FullPath) || HasReparsePointAncestor(rootFolder, e.FullPath))
         {
             return;
         }
 
         if (Directory.Exists(e.FullPath))
         {
+            if (IsReparsePoint(e.FullPath))
+            {
+                return;
+            }
+
             RaiseEvent(LibraryChangeKind.DirectoryChanged, rootFolder);
             return;
         }
@@ -118,7 +123,7 @@ public sealed class LibraryFileWatcher : IFileWatcherService
 
     private void OnChanged(string rootFolder, FileSystemEventArgs e)
     {
-        if (IsInternalTempFile(e.FullPath))
+        if (IsInternalTempFile(e.FullPath) || HasReparsePointAncestor(rootFolder, e.FullPath))
         {
             return;
         }
@@ -133,7 +138,7 @@ public sealed class LibraryFileWatcher : IFileWatcherService
 
     private void OnDeleted(string rootFolder, FileSystemEventArgs e)
     {
-        if (IsInternalTempFile(e.FullPath))
+        if (IsInternalTempFile(e.FullPath) || HasReparsePointAncestor(rootFolder, e.FullPath))
         {
             return;
         }
@@ -151,8 +156,18 @@ public sealed class LibraryFileWatcher : IFileWatcherService
 
     internal void OnRenamed(string rootFolder, RenamedEventArgs e)
     {
+        if (HasReparsePointAncestor(rootFolder, e.FullPath) && HasReparsePointAncestor(rootFolder, e.OldFullPath))
+        {
+            return;
+        }
+
         if (Directory.Exists(e.FullPath))
         {
+            if (IsReparsePoint(e.FullPath))
+            {
+                return;
+            }
+
             RaiseEvent(LibraryChangeKind.DirectoryChanged, rootFolder);
             return;
         }
@@ -195,6 +210,53 @@ public sealed class LibraryFileWatcher : IFileWatcherService
 
         var fileName = System.IO.Path.GetFileName(path);
         return fileName.Contains(".echogarage-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 与 <see cref="LibraryScanner"/> 保持一致：忽略位于符号链接 / 联接点目录之下的变更事件，
+    /// 避免扫描器跳过该目录、监听器却把其中的文件按单文件入库。
+    /// </summary>
+    private static bool HasReparsePointAncestor(string rootFolder, string? fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || string.IsNullOrWhiteSpace(rootFolder))
+        {
+            return false;
+        }
+
+        try
+        {
+            var normalizedRoot = rootFolder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var dir = Path.GetDirectoryName(fullPath);
+            while (!string.IsNullOrEmpty(dir) &&
+                   dir.Length > normalizedRoot.Length &&
+                   dir.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                if (Directory.Exists(dir) && IsReparsePoint(dir))
+                {
+                    return true;
+                }
+
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+        catch
+        {
+            // Ignore transient path inspection errors.
+        }
+
+        return false;
     }
 
     private void RaiseFile(string path, TrackChangeReason reason)

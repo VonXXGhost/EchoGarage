@@ -52,6 +52,7 @@ internal static class VisualizerRenderHost
                 _thread = new Thread(() =>
                 {
                     var dispatcher = Dispatcher.CurrentDispatcher;
+                    dispatcher.UnhandledException += OnRenderDispatcherUnhandledException;
                     bool shouldRun;
                     lock (SyncRoot)
                     {
@@ -65,11 +66,19 @@ internal static class VisualizerRenderHost
                     ready.TrySetResult(dispatcher);
                     if (!shouldRun)
                     {
+                        dispatcher.UnhandledException -= OnRenderDispatcherUnhandledException;
                         dispatcher.InvokeShutdown();
                         return;
                     }
 
-                    Dispatcher.Run();
+                    try
+                    {
+                        Dispatcher.Run();
+                    }
+                    finally
+                    {
+                        dispatcher.UnhandledException -= OnRenderDispatcherUnhandledException;
+                    }
                 })
                 {
                     IsBackground = true,
@@ -117,6 +126,14 @@ internal static class VisualizerRenderHost
     }
 
     public static bool IsShuttingDown => Volatile.Read(ref _shuttingDown);
+
+    private static void OnRenderDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        // 独立可视化渲染线程上的非致命异常（如 GPU 设备重置 / 窗口句柄销毁瞬时竞态）
+        // 不得击穿整个播放器进程；标记已处理并记录诊断信息。
+        Debug.WriteLine($"Visualizer render thread unhandled exception: {e.Exception}");
+        e.Handled = true;
+    }
 }
 
 /// <summary>将跨线程 <see cref="VisualTarget"/> 注册为当前 STA 线程的渲染源。</summary>
@@ -283,6 +300,26 @@ internal sealed class SpectrumRenderSession : IDisposable
 
     public SpectrumFrame? CurrentFrame => Volatile.Read(ref _latestFrame);
 
+    /// <summary>
+    /// 复制当前帧快照供主 UI 线程同步截图使用，避免主线程读取时与后台渲染线程复用同一数组发生撕裂。
+    /// </summary>
+    public SpectrumFrame? CaptureSnapshotFrame()
+    {
+        lock (_statsGate)
+        {
+            if (_latestFrame is not { } frame)
+            {
+                return null;
+            }
+
+            return new SpectrumFrame(
+                frame.Levels.ToArray(),
+                frame.Peaks.ToArray(),
+                frame.BandCount,
+                frame.IsSilent);
+        }
+    }
+
     public void ResetStatistics()
     {
         Interlocked.Exchange(ref _renderedFrames, 0);
@@ -425,15 +462,27 @@ internal sealed class SpectrumRenderSession : IDisposable
             _lastRenderingTime = rendering.RenderingTime;
         }
 
-        var frame = source.NextFrame(dt);
-        Volatile.Write(ref _latestFrame, frame);
-        RenderVisual(frame, countStats: true);
-
-        if (IsFrameCompletelySilent(frame))
+        try
         {
-            _sleeping = true;
+            var frame = source.NextFrame(dt);
+            lock (_statsGate)
+            {
+                Volatile.Write(ref _latestFrame, frame);
+            }
+
+            RenderVisual(frame, countStats: true);
+
+            if (IsFrameCompletelySilent(frame))
+            {
+                _sleeping = true;
+                Unhook();
+                source.RequestWakeNotification();
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Spectrum render tick failed: {ex.Message}");
             Unhook();
-            source.RequestWakeNotification();
         }
     }
 

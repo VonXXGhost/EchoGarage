@@ -108,6 +108,33 @@ public interface ITagService
         return (data.Bpm, data.DurationMs);
     }
     void Write(string path, TagEditModel edit);
+
+    /// <summary>
+    /// 只写入标准 BPM 标签而不重解析/覆盖其它文本字段（艺术家、流派、多值分号与原始日期等）。
+    /// </summary>
+    void WriteBpm(string path, double? bpm, bool roundId3ToInteger)
+    {
+        var current = Read(path, includeCover: false);
+        Write(path, new TagEditModel
+        {
+            Title = current.Title,
+            Artist = current.Artist,
+            Album = current.Album,
+            AlbumArtist = current.AlbumArtist,
+            Composer = current.Composer,
+            Genre = current.Genre,
+            Comment = current.Comment,
+            Year = current.Year ?? 0,
+            YearText = current.YearText,
+            YearChanged = false,
+            TrackNumber = current.TrackNumber,
+            DiscNumber = current.DiscNumber,
+            RemoveCover = false,
+            Bpm = bpm,
+            BpmChanged = true,
+            RoundId3BpmToInteger = roundId3ToInteger
+        });
+    }
 }
 
 /// <summary>
@@ -207,6 +234,9 @@ public interface IAudioPlayer : IDisposable
     void Seek(TimeSpan position);
 
     void ConfigureOutput(string? deviceId, OutputMode mode);
+
+    /// <summary>输出设备拓扑变化时清理缓存的端点名称与独占协商格式。</summary>
+    void InvalidateDeviceCache() { }
 }
 
 /// <summary>
@@ -216,6 +246,9 @@ public interface IAudioPlayer : IDisposable
 public interface IAudioDeviceMonitor : IDisposable
 {
     event EventHandler<AudioDevicesChangedEventArgs>? DevicesChanged;
+
+    /// <summary>最近一次已枚举的输出设备快照；尚未完成首次枚举时为 null。</summary>
+    IReadOnlyList<AudioDeviceInfo>? CurrentSnapshot => null;
 
     /// <summary>启动后台监视线程；重复调用无副作用。</summary>
     void Start();

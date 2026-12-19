@@ -35,6 +35,8 @@ public partial class LoudnessScanRowViewModel : ObservableObject
 
     public bool IsWaiting => Status == "等待中";
 
+    public bool IsPending => IsWaiting || Status.StartsWith("分析中", StringComparison.Ordinal);
+
     [ObservableProperty]
     private string _status = "等待中";
 

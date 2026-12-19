@@ -224,17 +224,9 @@ public sealed class HotkeyCaptureButton : Button
         }
     }
 
-    /// <summary>Called by the low-level hook on the UI thread while this button is capturing.</summary>
-    private void OnMediaKeyCaptured(string keyName)
+    /// <summary>Called by the dedicated low-level hook thread while this button is capturing.</summary>
+    private void OnMediaKeyCaptured(string keyName, HotkeyModifiers modifiers)
     {
-        if (!_sessionOpen)
-        {
-            return;
-        }
-
-        // Reading Keyboard.Modifiers inside the hook callback is accurate; deferring the actual
-        // commit keeps the hook callback short.
-        var modifiers = ToHotkeyModifiers(Keyboard.Modifiers);
         Dispatcher.BeginInvoke(new Action(() =>
         {
             if (!_sessionOpen)

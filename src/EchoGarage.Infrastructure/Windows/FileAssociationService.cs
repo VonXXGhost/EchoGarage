@@ -52,7 +52,28 @@ public sealed class FileAssociationService
     private string SupportedTypesPath => $@"Software\Classes\Applications\{ApplicationName}\SupportedTypes";
     private string FileAssociationsPath => $@"Software\{ProgId}\Capabilities\FileAssociations";
 
-    public bool IsRegistered() => _store.KeyExists($@"{ProgIdPath}\shell\open\command");
+    public bool IsRegistered(string? expectedExecutablePath = null)
+    {
+        var commandKey = $@"{ProgIdPath}\shell\open\command";
+        if (!_store.KeyExists(commandKey))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedExecutablePath))
+        {
+            return true;
+        }
+
+        var command = _store.GetValue(commandKey, null) as string;
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return false;
+        }
+
+        var expected = $"\"{expectedExecutablePath}\" \"%1\"";
+        return string.Equals(command.Trim(), expected, StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// 当前注册状态（只读）：哪些格式登记在 Capabilities 里、哪些还写入了 OpenWithProgids。

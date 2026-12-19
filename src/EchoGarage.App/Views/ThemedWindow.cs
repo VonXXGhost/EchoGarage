@@ -112,7 +112,8 @@ public class ThemedWindow : Window
             return false;
         }
 
-        var (scaleX, scaleY) = GetDpiScale(visual);
+        // 混合 DPI 多屏场景优先查询目标显示器自身的有效 DPI，避免拿旧屏的 VisualTreeHelper.GetDpi 误算工作区。
+        var (scaleX, scaleY) = TryGetMonitorDpiScale(monitor) ?? GetDpiScale(visual);
         var width = (info.rcWork.Right - info.rcWork.Left) / scaleX;
         var height = (info.rcWork.Bottom - info.rcWork.Top) / scaleY;
         if (width <= 0 || height <= 0)
@@ -126,6 +127,25 @@ public class ThemedWindow : Window
             width,
             height);
         return true;
+    }
+
+    private static (double ScaleX, double ScaleY)? TryGetMonitorDpiScale(IntPtr monitor)
+    {
+        try
+        {
+            const int mdtEffectiveDpi = 0;
+            if (GetDpiForMonitor(monitor, mdtEffectiveDpi, out var dpiX, out var dpiY) == 0 &&
+                dpiX > 0 && dpiY > 0)
+            {
+                return (dpiX / 96.0, dpiY / 96.0);
+            }
+        }
+        catch
+        {
+            // Fall back to visual DPI on older platforms.
+        }
+
+        return null;
     }
 
     private static (double ScaleX, double ScaleY) GetDpiScale(Visual? visual)
@@ -245,4 +265,7 @@ public class ThemedWindow : Window
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 }

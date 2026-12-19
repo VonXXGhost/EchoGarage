@@ -29,17 +29,23 @@ public sealed class TagLibTagService : ITagService
 
         using var file = TagLib.File.Create(path, readStyle);
         var properties = file.Properties;
-        var core = ReadCore(file, path, includeCover, trackConsumedFreeformKeys: true, out var consumedFreeformKeys);
+        var core = ReadCore(file, path, includeCover, trackConsumedFreeformKeys: true, out var consumedFreeformKeys, out var ffProbeFromCore);
 
         int? bitsPerSample = properties is { BitsPerSample: > 0 } audioProperties
             ? audioProperties.BitsPerSample
             : null;
-        if (bitsPerSample is null &&
-            IsLosslessCodec(core.Codec) &&
-            FfmpegAudioReader.TryProbe(path, out var ffProbe) &&
-            ffProbe.BitsPerSample > 0)
+        if (bitsPerSample is null && IsLosslessCodec(core.Codec))
         {
-            bitsPerSample = ffProbe.BitsPerSample;
+            if (ffProbeFromCore is { BitsPerSample: > 0 } cachedProbe)
+            {
+                bitsPerSample = cachedProbe.BitsPerSample;
+            }
+            else if (ffProbeFromCore is null &&
+                     FfmpegAudioReader.TryProbe(path, out var ffProbe) &&
+                     ffProbe.BitsPerSample > 0)
+            {
+                bitsPerSample = ffProbe.BitsPerSample;
+            }
         }
 
         return core with
@@ -54,7 +60,7 @@ public sealed class TagLibTagService : ITagService
     public AudioTagData ReadForIndex(string path)
     {
         using var file = TagLib.File.Create(path, TagLib.ReadStyle.Average | TagLib.ReadStyle.PictureLazy);
-        return ReadCore(file, path, includeCover: false, trackConsumedFreeformKeys: false, out _);
+        return ReadCore(file, path, includeCover: false, trackConsumedFreeformKeys: false, out _, out _);
     }
 
     public (double? Bpm, long DurationMs) ReadBpmOnly(string path)
@@ -70,8 +76,10 @@ public sealed class TagLibTagService : ITagService
         string path,
         bool includeCover,
         bool trackConsumedFreeformKeys,
-        out HashSet<string>? consumedFreeformKeys)
+        out HashSet<string>? consumedFreeformKeys,
+        out FfmpegAudioProbe? ffProbeResult)
     {
+        ffProbeResult = null;
         var tag = file.Tag;
         var properties = file.Properties;
         var picture = includeCover && tag is not null ? SelectCover(tag.Pictures) : null;
@@ -121,6 +129,7 @@ public sealed class TagLibTagService : ITagService
         if ((durationMs <= 0 || sampleRate <= 0 || channels <= 0) &&
             FfmpegAudioReader.TryProbe(path, out var ffProbe))
         {
+            ffProbeResult = ffProbe;
             if (durationMs <= 0 && ffProbe.Duration > TimeSpan.Zero)
             {
                 durationMs = (long)Math.Round(ffProbe.Duration.TotalMilliseconds);
@@ -183,34 +192,51 @@ public sealed class TagLibTagService : ITagService
             picture?.MimeType);
     }
 
-    public void Write(string path, TagEditModel edit)
+    public void Write(string path, TagEditModel edit) =>
+        WriteWithExclusiveFallback(path, (targetPath, abstraction) => WriteCore(targetPath, abstraction, edit));
+
+    public void WriteBpm(string path, double? bpm, bool roundId3ToInteger) =>
+        WriteWithExclusiveFallback(path, (targetPath, abstraction) => WriteBpmCore(targetPath, abstraction, bpm, roundId3ToInteger));
+
+    private void WriteWithExclusiveFallback(string path, Action<string, ExclusiveFileAbstraction> writeAction)
     {
         ThrowIfReadOnly(path);
 
-        // When the file is held open (e.g. it is the track currently being played), writing in
-        // place would corrupt the decoder's view of the file. Write a full copy next to the
-        // original and atomically replace it instead; the existing reader keeps its old handle
-        // and finishes playing from the old file object without interruption.
-        if (IsExclusivelyLocked(path))
-        {
-            WriteViaReplacement(path, edit);
-            return;
-        }
-
+        // 直接以 FileShare.None 独占打开文件交给 TagLib 读写，消除「先探测再写入」的 TOCTOU 竞态窗口：
+        // 只要此时有播放器或外部程序持共享读句柄，打开即刻命中共享冲突并无缝切换为原子替换（ADR-020）。
         try
         {
-            WriteCore(path, edit);
+            using var exclusive = ExclusiveFileAbstraction.Open(path);
+            writeAction(path, exclusive);
+            return;
         }
         catch (IOException ex) when (IsSharingViolation(ex))
         {
-            _logger.Warn($"In-place tag write hit sharing violation for {path}; retrying via atomic replacement: {ex.Message}");
-            WriteViaReplacement(path, edit);
+            _logger.Debug($"In-place tag write hit sharing violation for {path}; retrying via atomic replacement: {ex.Message}");
+        }
+        catch (UnauthorizedAccessException ex) when (!IsFileReadOnly(path))
+        {
+            _logger.Debug($"In-place tag write denied for {path}; retrying via atomic replacement: {ex.Message}");
+        }
+
+        WriteViaReplacement(path, writeAction);
+    }
+
+    private static bool IsFileReadOnly(string path)
+    {
+        try
+        {
+            return File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
+        }
+        catch
+        {
+            return false;
         }
     }
 
     private static void ThrowIfReadOnly(string path)
     {
-        if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0)
+        if (IsFileReadOnly(path))
         {
             throw new UnauthorizedAccessException("文件为只读，无法写入标签，请先取消只读属性。");
         }
@@ -222,38 +248,26 @@ public sealed class TagLibTagService : ITagService
         return code is 32 or 33;
     }
 
-    private static bool IsExclusivelyLocked(string path)
-    {
-        try
-        {
-            using var probe = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-            return false;
-        }
-        catch (IOException ex) when (ex is not FileNotFoundException and not DirectoryNotFoundException)
-        {
-            return true;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return true;
-        }
-    }
-
-    private void WriteViaReplacement(string path, TagEditModel edit)
+    private void WriteViaReplacement(string path, Action<string, ExclusiveFileAbstraction> writeAction)
     {
         ThrowIfReadOnly(path);
 
         var directory = System.IO.Path.GetDirectoryName(path)
             ?? throw new InvalidOperationException($"无法确定文件所在目录：{path}");
         var extension = System.IO.Path.GetExtension(path);
+        // 使用短临时文件名（保留 .echogarage- 标识供文件监听器过滤），避免长文件名叠加后缀后超出 NTFS 255 字符上限。
         var tempPath = System.IO.Path.Combine(
             directory,
-            $"{System.IO.Path.GetFileNameWithoutExtension(path)}.echogarage-{Guid.NewGuid().ToString("N")[..8]}{extension}");
+            $"tmp.echogarage-{Guid.NewGuid().ToString("N")[..8]}{extension}");
 
         try
         {
             File.Copy(path, tempPath, overwrite: true);
-            WriteCore(tempPath, edit);
+            using (var tempExclusive = ExclusiveFileAbstraction.Open(tempPath))
+            {
+                writeAction(tempPath, tempExclusive);
+            }
+
             try
             {
                 File.Replace(tempPath, path, destinationBackupFileName: null, ignoreMetadataErrors: true);
@@ -286,9 +300,21 @@ public sealed class TagLibTagService : ITagService
         }
     }
 
-    private void WriteCore(string path, TagEditModel edit)
+    private void WriteBpmCore(string path, ExclusiveFileAbstraction abstraction, double? bpm, bool roundId3ToInteger)
     {
-        using var file = TagLib.File.Create(path, TagLib.ReadStyle.None);
+        using var file = TagLib.File.Create(abstraction, TagLib.ReadStyle.None);
+        if (!file.Writeable)
+        {
+            throw new InvalidOperationException("该音频文件不支持写入标签。");
+        }
+
+        WriteBpm(file, path, bpm, roundId3ToInteger);
+        file.Save();
+    }
+
+    private void WriteCore(string path, ExclusiveFileAbstraction abstraction, TagEditModel edit)
+    {
+        using var file = TagLib.File.Create(abstraction, TagLib.ReadStyle.None);
         if (!file.Writeable)
         {
             throw new InvalidOperationException("该音频文件不支持写入标签。");
@@ -300,10 +326,26 @@ public sealed class TagLibTagService : ITagService
             : file.Tag;
 
         tag.Title = edit.Title;
-        tag.Performers = Split(edit.Artist);
+        // 若多值字段与文件原有拼接值完全一致，则跳过重拆写回，避免仅改标题/封面时误拆名称里原本的字面分号。
+        var existingArtist = FirstNonEmpty(tag.JoinedPerformers, tag.FirstPerformer);
+        if (!string.Equals((edit.Artist ?? string.Empty).Trim(), existingArtist, StringComparison.Ordinal))
+        {
+            tag.Performers = Split(edit.Artist);
+        }
+
         tag.Album = edit.Album;
-        tag.AlbumArtists = Split(edit.AlbumArtist);
-        tag.Composers = Split(edit.Composer);
+        var existingAlbumArtist = FirstNonEmpty(tag.JoinedAlbumArtists, tag.FirstAlbumArtist);
+        if (!string.Equals((edit.AlbumArtist ?? string.Empty).Trim(), existingAlbumArtist, StringComparison.Ordinal))
+        {
+            tag.AlbumArtists = Split(edit.AlbumArtist);
+        }
+
+        var existingComposer = FirstNonEmpty(tag.JoinedComposers, tag.FirstComposer);
+        if (!string.Equals((edit.Composer ?? string.Empty).Trim(), existingComposer, StringComparison.Ordinal))
+        {
+            tag.Composers = Split(edit.Composer);
+        }
+
         // 流派允许多值，按界面约定用半角逗号 + 空格分隔；其余字段仍沿用 ';' 拆分（ADR-035）。
         tag.Genres = TagGenreText.Split(edit.Genre).ToArray();
         tag.Comment = edit.Comment;
@@ -1614,5 +1656,53 @@ public sealed class TagLibTagService : ITagService
 
         var extension = System.IO.Path.GetExtension(path).TrimStart('.').ToUpperInvariant();
         return string.IsNullOrEmpty(extension) ? "AUDIO" : extension;
+    }
+
+    /// <summary>
+    /// 持有单一独占 <see cref="FileStream"/>（<see cref="FileShare.None"/>）的 TagLib 文件抽象：
+    /// 从打开解析到保存全程保持同一 OS 独占句柄，彻底消除先探测再写入之间的 TOCTOU 窗口。
+    /// </summary>
+    private sealed class ExclusiveFileAbstraction : TagLib.File.IFileAbstraction, IDisposable
+    {
+        private readonly FileStream _stream;
+
+        private ExclusiveFileAbstraction(string path, FileStream stream)
+        {
+            Name = path;
+            _stream = stream;
+        }
+
+        public static ExclusiveFileAbstraction Open(string path)
+        {
+            var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return new ExclusiveFileAbstraction(path, stream);
+        }
+
+        public string Name { get; }
+
+        public Stream ReadStream
+        {
+            get
+            {
+                _stream.Position = 0;
+                return _stream;
+            }
+        }
+
+        public Stream WriteStream
+        {
+            get
+            {
+                _stream.Position = 0;
+                return _stream;
+            }
+        }
+
+        public void CloseStream(Stream stream)
+        {
+            // Keep the exclusive handle alive across TagLib Read -> Write transitions until Dispose().
+        }
+
+        public void Dispose() => _stream.Dispose();
     }
 }

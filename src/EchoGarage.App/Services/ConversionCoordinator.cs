@@ -23,6 +23,33 @@ public sealed class ConversionCoordinator
     private bool _preparing;
     private bool _running;
     private ConversionProgressWindow? _window;
+    private CancellationTokenSource? _activeBatchCts;
+
+    public bool IsRunning => _running || _preparing;
+
+    public void CancelAndClose()
+    {
+        try
+        {
+            _activeBatchCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already finished.
+        }
+
+        if (_window is { IsLoaded: true } window)
+        {
+            try
+            {
+                window.Close();
+            }
+            catch
+            {
+                // Best effort during shutdown.
+            }
+        }
+    }
 
     public ConversionCoordinator(AppHost host, MainViewModel vm, IDialogService dialogs, Window owner)
     {
@@ -54,7 +81,7 @@ public sealed class ConversionCoordinator
                 return;
             }
 
-            var tracks = _vm.SelectedRows.Select(row => row.Track).ToList();
+            var tracks = _vm.GetFileOperationTargets().Select(row => row.Track).ToList();
             if (tracks.Count == 0)
             {
                 _dialogs.Info("请先在列表中选择要转换的歌曲。");
@@ -195,6 +222,7 @@ public sealed class ConversionCoordinator
     {
         _running = true;
         var cancellation = new CancellationTokenSource();
+        _activeBatchCts = cancellation;
         setBatchCts(cancellation);
 
         var results = new List<(ConversionPlanItem Item, ConversionPreset Preset, ConversionResultRowViewModel Row, ConversionResult Result)>(batch.Count);
@@ -215,7 +243,13 @@ public sealed class ConversionCoordinator
             {
                 var ((item, itemPreset, row), currentIndex) = indexed;
                 var fileName = MediaPath.DisplayFileName(item.Track.Path);
-                _ = _owner.Dispatcher.BeginInvoke(new Action(() => row.MarkRunning()));
+                _ = _owner.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (!token.IsCancellationRequested)
+                    {
+                        row.MarkRunning();
+                    }
+                }));
 
                 var progress = new Progress<ConversionProgress>(report =>
                 {
@@ -268,6 +302,7 @@ public sealed class ConversionCoordinator
         }
         finally
         {
+            _activeBatchCts = null;
             setBatchCts(null);
             cancelled = cancelled || cancellation.IsCancellationRequested;
             cancellation.Dispose();

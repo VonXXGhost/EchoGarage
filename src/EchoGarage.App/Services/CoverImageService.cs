@@ -31,7 +31,7 @@ public sealed class CoverImageService : IDisposable
     private readonly ICoverCache _cache;
     private readonly IAppLogger _logger;
     private readonly ConcurrentDictionary<string, BitmapSource?> _images = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Lazy<Task<BitmapSource?>>> _inFlight = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, InFlightEntry> _inFlight = new(StringComparer.Ordinal);
 
     // 每次 Invalidate / Clear 都给受影响的键递增版本号（与 _images / _budget 同受 _lruGate 保护）：
     // 已经开始的加载任务只能把结果交给当时的调用者，不能把旧图（或旧“无封面”结论）写回缓存，
@@ -152,21 +152,40 @@ public sealed class CoverImageService : IDisposable
 
         // Many list rows can request the same album cover within a few milliseconds while the
         // user scrolls. Coalesce them into one extraction + decode instead of queuing duplicates.
-        // The lazy factory must start on the thread pool: its synchronous prefix runs the cover
-        // cache's file probes and (on a miss) TagLib cover extraction. Awaiting the lazy from the
-        // UI thread would otherwise run that IO on the dispatcher and stall the cover fade.
-        // 共享加载任务只绑定服务级 _disposeToken，避免首个调用者因滚动取消时连带取消正在播放面板或
-        // 其它可见行的加载；单个调用者通过 WaitAsync(cancellationToken) 独立取消自己的等待。
-        var lazy = _inFlight.GetOrAdd(memoryKey, key =>
+        // 引用计数共享任务：单个调用者取消只减少等待计数（不连累正在等待同一封面的其它调用者）；
+        // 当某封面的所有调用者都已滚出视口取消时，立刻取消底层任务释放 _concurrency 槽位。
+        InFlightEntry entry;
+        while (true)
         {
-            var initialVersion = ReadVersion(key);
-            Lazy<Task<BitmapSource?>>? self = null;
-            self = new Lazy<Task<BitmapSource?>>(
-                () => Task.Run(() => LoadThroughAsync(key, request, decodeWidth, initialVersion, self!, _disposeToken)),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-            return self;
-        });
-        return await lazy.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            entry = _inFlight.GetOrAdd(memoryKey, key =>
+            {
+                var initialVersion = ReadVersion(key);
+                var created = new InFlightEntry(_disposeToken);
+                created.Start(() => Task.Run(() => LoadThroughAsync(key, request, decodeWidth, initialVersion, created, created.Token)));
+                return created;
+            });
+
+            if (entry.TryAcquireCaller())
+            {
+                break;
+            }
+
+            // That entry already lost all callers and canceled; evict and start a fresh one.
+            _inFlight.TryRemove(new KeyValuePair<string, InFlightEntry>(memoryKey, entry));
+        }
+
+        try
+        {
+            return await entry.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (entry.ReleaseCaller())
+            {
+                _inFlight.TryRemove(new KeyValuePair<string, InFlightEntry>(memoryKey, entry));
+            }
+        }
     }
 
     private async Task<BitmapSource?> LoadThroughAsync(
@@ -174,7 +193,7 @@ public sealed class CoverImageService : IDisposable
         CoverRequest request,
         int decodeWidth,
         long version,
-        Lazy<Task<BitmapSource?>> selfLazy,
+        InFlightEntry selfEntry,
         CancellationToken cancellationToken)
     {
         try
@@ -288,7 +307,99 @@ public sealed class CoverImageService : IDisposable
         }
         finally
         {
-            _inFlight.TryRemove(KeyValuePair.Create(memoryKey, selfLazy));
+            _inFlight.TryRemove(KeyValuePair.Create(memoryKey, selfEntry));
+            selfEntry.CompleteAndDisposeCts();
+        }
+    }
+
+    private sealed class InFlightEntry
+    {
+        private readonly object _gate = new();
+        private readonly CancellationTokenSource _cts;
+        private int _activeCallers;
+        private bool _canceled;
+        private bool _completed;
+        private Task<BitmapSource?>? _task;
+
+        public InFlightEntry(CancellationToken disposeToken)
+        {
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(disposeToken);
+        }
+
+        public CancellationToken Token => _cts.Token;
+
+        public Task<BitmapSource?> Task => _task ?? throw new InvalidOperationException("InFlightEntry was not started.");
+
+        public void Start(Func<Task<BitmapSource?>> starter)
+        {
+            lock (_gate)
+            {
+                _task ??= starter();
+            }
+        }
+
+        public bool TryAcquireCaller()
+        {
+            lock (_gate)
+            {
+                if (_canceled)
+                {
+                    return false;
+                }
+
+                _activeCallers++;
+                return true;
+            }
+        }
+
+        /// <summary>Decrements active callers and cancels the underlying load if nobody is still waiting.</summary>
+        public bool ReleaseCaller()
+        {
+            var shouldCancel = false;
+            lock (_gate)
+            {
+                if (_activeCallers > 0)
+                {
+                    _activeCallers--;
+                }
+
+                if (_activeCallers == 0 && !_completed && !_canceled)
+                {
+                    _canceled = true;
+                    shouldCancel = true;
+                }
+            }
+
+            if (shouldCancel)
+            {
+                try
+                {
+                    _cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Already completed.
+                }
+            }
+
+            return shouldCancel;
+        }
+
+        public void CompleteAndDisposeCts()
+        {
+            lock (_gate)
+            {
+                _completed = true;
+            }
+
+            try
+            {
+                _cts.Dispose();
+            }
+            catch
+            {
+                // Best effort.
+            }
         }
     }
 

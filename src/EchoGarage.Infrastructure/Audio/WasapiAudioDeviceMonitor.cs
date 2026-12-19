@@ -31,6 +31,7 @@ public sealed class WasapiAudioDeviceMonitor : IAudioDeviceMonitor
     private Thread? _thread;
     private IMMNotificationClient? _notificationClient;
     private IReadOnlyList<AudioDeviceInfo> _lastSnapshot = [];
+    private volatile IReadOnlyList<AudioDeviceInfo>? _currentSnapshot;
     private volatile bool _stopRequested;
     private bool _started;
     private bool _disposed;
@@ -41,6 +42,8 @@ public sealed class WasapiAudioDeviceMonitor : IAudioDeviceMonitor
     }
 
     public event EventHandler<AudioDevicesChangedEventArgs>? DevicesChanged;
+
+    public IReadOnlyList<AudioDeviceInfo>? CurrentSnapshot => _currentSnapshot;
 
     public void Start()
     {
@@ -128,6 +131,7 @@ public sealed class WasapiAudioDeviceMonitor : IAudioDeviceMonitor
 
             var snapshot = WasapiOutputDeviceEnumerator.GetActiveRenderDevices(enumerator);
             _lastSnapshot = snapshot;
+            _currentSnapshot = snapshot;
             _logger.Info($"Audio device monitor started; initial output devices: {Describe(snapshot)}");
             RaiseDevicesChanged(snapshot, AudioDeviceChangeSet.Empty, isInitial: true);
 
@@ -169,6 +173,7 @@ public sealed class WasapiAudioDeviceMonitor : IAudioDeviceMonitor
                     }
 
                     _lastSnapshot = current;
+                    _currentSnapshot = current;
                     _logger.Info($"Audio output devices changed: {DescribeChanges(changes)}; now: {Describe(current)}");
                     RaiseDevicesChanged(current, changes, isInitial: false);
                 }

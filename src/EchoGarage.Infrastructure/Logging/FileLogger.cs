@@ -104,9 +104,16 @@ public sealed class FileLogger : IAppLogger, IDisposable
             var cutoff = DateTime.UtcNow.AddDays(-30);
             foreach (var file in Directory.EnumerateFiles(_logDirectory, "echogarage-*.log"))
             {
-                if (File.GetLastWriteTimeUtc(file) < cutoff)
+                try
                 {
-                    File.Delete(file);
+                    if (File.GetLastWriteTimeUtc(file) < cutoff)
+                    {
+                        File.Delete(file);
+                    }
+                }
+                catch
+                {
+                    // Skip individual locked/inaccessible files and continue pruning the rest.
                 }
             }
         }

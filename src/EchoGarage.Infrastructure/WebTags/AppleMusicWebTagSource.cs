@@ -80,20 +80,34 @@ public sealed class AppleMusicWebTagSource : IWebTagSource
         }
 
         _logger.Info($"Apple Music 搜索无专辑结果，尝试由 {page.DerivedAlbumIds.Count} 个歌曲结果反推专辑。");
-        var results = new List<WebTagSearchItem>(page.DerivedAlbumIds.Count);
-        foreach (var derivedId in page.DerivedAlbumIds)
+        var orderedResults = new WebTagSearchItem?[page.DerivedAlbumIds.Count];
+        using var concurrency = new SemaphoreSlim(3, 3);
+        var tasks = new Task[page.DerivedAlbumIds.Count];
+        for (var i = 0; i < page.DerivedAlbumIds.Count; i++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+            var index = i;
+            var derivedId = page.DerivedAlbumIds[index];
+            tasks[index] = Task.Run(async () =>
             {
-                var releasePage = await FetchReleasePageAsync(client, derivedId, cancellationToken).ConfigureAwait(false);
-                results.Add(ToSearchItem(derivedId, releasePage));
-            }
-            catch (WebTagSourceException exception)
-            {
-                _logger.Warn($"Apple Music 反推专辑 {derivedId} 失败，已跳过：{exception.Message}");
-            }
+                await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    var releasePage = await FetchReleasePageAsync(client, derivedId, cancellationToken).ConfigureAwait(false);
+                    orderedResults[index] = ToSearchItem(derivedId, releasePage);
+                }
+                catch (WebTagSourceException exception)
+                {
+                    _logger.Warn($"Apple Music 反推专辑 {derivedId} 失败，已跳过：{exception.Message}");
+                }
+                finally
+                {
+                    concurrency.Release();
+                }
+            }, cancellationToken);
         }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+        var results = orderedResults.Where(item => item is not null).Select(item => item!).ToList();
 
         _logger.Info($"Apple Music 搜索完成：关键词 \"{term}\" 反推得到 {results.Count} 个专辑。");
         return results;

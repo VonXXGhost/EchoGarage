@@ -32,7 +32,36 @@ public static class PathUtil
             return true;
         }
 
-        return SupportedExtensions.Contains(System.IO.Path.GetExtension(path)) || IsCueSheet(path);
+        return IsSupportedAudioFileName(path.AsSpan());
+    }
+
+    /// <summary>Zero-allocation extension check for file names during directory enumeration.</summary>
+    public static bool IsSupportedAudioFileName(ReadOnlySpan<char> fileName)
+    {
+        if (fileName.IsEmpty)
+        {
+            return false;
+        }
+
+        var extension = System.IO.Path.GetExtension(fileName);
+        if (extension.IsEmpty)
+        {
+            return false;
+        }
+
+        return extension.Equals(".flac", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".m4a", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".wav", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".cue", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".aac", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".ogg", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".opus", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".ape", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".aiff", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".aif", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase) ||
+               extension.Equals(".wma", StringComparison.OrdinalIgnoreCase);
     }
 
     public static string Normalize(string path)

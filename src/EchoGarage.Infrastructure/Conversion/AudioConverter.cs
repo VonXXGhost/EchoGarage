@@ -216,13 +216,14 @@ public sealed class AudioConverter : IAudioConverter
                 Report(ConversionStage.WritingTags, 0.9);
                 try
                 {
+                    var stripLoudnessTags = request.GainDb != 0.0;
                     if (cueTrack is not null)
                     {
                         CopyCueTags(cueTrack, encodedPath, effectivePreset.CopyCover);
                     }
                     else
                     {
-                        CopyTags(sourcePath, encodedPath, effectivePreset.CopyCover);
+                        CopyTags(sourcePath, encodedPath, effectivePreset.CopyCover, stripLoudnessTags);
                     }
                 }
                 catch (Exception exception)
@@ -232,7 +233,7 @@ public sealed class AudioConverter : IAudioConverter
                 }
             }
 
-            File.Move(encodedPath, outputPath, overwrite: true);
+            MoveToOutputAtomically(encodedPath, outputPath, outputDirectory);
             Report(ConversionStage.Done, 1.0);
             _logger.Info($"Converted {sourcePath} -> {outputPath} ({effectivePreset.Format}).");
             return ConversionResult.Ok(outputPath, warning);
@@ -462,10 +463,55 @@ public sealed class AudioConverter : IAudioConverter
         }
     }
 
-    private void CopyTags(string sourcePath, string outputPath, bool copyCover)
+    private static void MoveToOutputAtomically(string encodedPath, string outputPath, string outputDirectory)
+    {
+        var sameRoot = string.Equals(
+            Path.GetPathRoot(Path.GetFullPath(encodedPath)),
+            Path.GetPathRoot(Path.GetFullPath(outputPath)),
+            StringComparison.OrdinalIgnoreCase);
+        if (sameRoot)
+        {
+            try
+            {
+                File.Move(encodedPath, outputPath, overwrite: true);
+                return;
+            }
+            catch (IOException ex) when ((ex.HResult & 0xFFFF) == 17)
+            {
+                // 同盘符下的 NTFS 卷挂载点仍会返回 ERROR_NOT_SAME_DEVICE，回退到目标目录原子暂存替换。
+            }
+        }
+
+        // 跨卷时先复制到目标目录的隐藏临时文件，再在目标卷上执行原子 File.Move，
+        // 避免 FileSystemWatcher 看到半截写入文件或中途失败损坏已有目标文件。
+        var stagedPath = Path.Combine(
+            outputDirectory,
+            $"tmp.echogarage-{Guid.NewGuid():N}{Path.GetExtension(outputPath)}");
+        try
+        {
+            File.Copy(encodedPath, stagedPath, overwrite: true);
+            File.Move(stagedPath, outputPath, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(stagedPath))
+                {
+                    File.Delete(stagedPath);
+                }
+            }
+            catch
+            {
+                // Best effort cleanup.
+            }
+        }
+    }
+
+    private void CopyTags(string sourcePath, string outputPath, bool copyCover, bool stripLoudnessTags = false)
     {
         var tags = _tagService.Read(sourcePath, includeCover: copyCover);
-        _tagService.Write(outputPath, CreateTagCopy(tags, copyCover));
+        _tagService.Write(outputPath, CreateTagCopy(tags, copyCover, stripLoudnessTags));
     }
 
     private void CopyCueTags(ResolvedCueTrack cueTrack, string outputPath, bool copyCover)
@@ -480,6 +526,8 @@ public sealed class AudioConverter : IAudioConverter
         var title = string.IsNullOrWhiteSpace(cueTrack.Title)
             ? $"{Path.GetFileNameWithoutExtension(cueTrack.Sheet.Path)} ({cueTrack.Track.Number:00})"
             : cueTrack.Title;
+        var extra = BuildCueAdditionalTags(outputPath, cueTrack.Track.Isrc, cueTrack.Sheet.Catalog);
+
         var tags = new AudioTagData(
             Title: title,
             Artist: cueTrack.Performer ?? string.Empty,
@@ -490,7 +538,7 @@ public sealed class AudioConverter : IAudioConverter
             Comment: cueTrack.Sheet.Comment ?? string.Empty,
             Year: cueTrack.Year,
             TrackNumber: cueTrack.Track.Number,
-            DiscNumber: 0,
+            DiscNumber: cueTrack.Sheet.DiscNumber ?? 0,
             DurationMs: cueTrack.DurationMs,
             Bitrate: 0,
             SampleRate: 0,
@@ -500,6 +548,7 @@ public sealed class AudioConverter : IAudioConverter
             CoverMime: coverMime)
         {
             YearText = cueTrack.Year is > 0 ? cueTrack.Year.Value.ToString(CultureInfo.InvariantCulture) : null,
+            AdditionalTags = extra,
         };
 
         _tagService.Write(outputPath, CreateTagCopy(tags, copyCover));
@@ -573,11 +622,11 @@ public sealed class AudioConverter : IAudioConverter
     /// 单独抽成公开静态方法便于单元测试断言字段传递：尤其 <see cref="TagEditModel.YearText"/>
     /// 必须一并复制，否则 <c>TagLibTagService</c> 会按“清空年份”处理，导致输出文件年份丢失。
     /// </summary>
-    public static TagEditModel CreateTagCopy(AudioTagData tags, bool copyCover)
+    public static TagEditModel CreateTagCopy(AudioTagData tags, bool copyCover, bool stripLoudnessTags = false)
     {
         ArgumentNullException.ThrowIfNull(tags);
 
-        return new TagEditModel
+        var model = new TagEditModel
         {
             Title = tags.Title,
             Artist = tags.Artist,
@@ -599,7 +648,103 @@ public sealed class AudioConverter : IAudioConverter
             NewCoverMime = copyCover ? tags.CoverMime : null,
             RemoveCover = false
         };
+
+        if (tags.AdditionalTags is { Count: > 0 })
+        {
+            foreach (var entry in tags.AdditionalTags)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Kind) ||
+                    string.IsNullOrWhiteSpace(entry.Key) ||
+                    string.IsNullOrWhiteSpace(entry.Value))
+                {
+                    continue;
+                }
+
+                if (stripLoudnessTags && IsLoudnessMetadataEntry(entry))
+                {
+                    continue;
+                }
+
+                model.AdditionalTagChanges.Add(new AudioTagChange(entry.Kind, entry.Key, entry.Value));
+            }
+        }
+
+        return model;
     }
+
+    private static List<AudioTagEntry> BuildCueAdditionalTags(string outputPath, string? isrc, string? catalog)
+    {
+        var entries = new List<AudioTagEntry>(2);
+        var ext = Path.GetExtension(outputPath).ToLowerInvariant();
+        var trimmedIsrc = isrc?.Trim();
+        var trimmedCatalog = catalog?.Trim();
+
+        switch (ext)
+        {
+            case ".flac" or ".ogg" or ".opus":
+                if (!string.IsNullOrEmpty(trimmedIsrc))
+                {
+                    entries.Add(new AudioTagEntry("ISRC", trimmedIsrc) { Kind = AdditionalTagKinds.Xiph, Key = "ISRC" });
+                }
+
+                if (!string.IsNullOrEmpty(trimmedCatalog))
+                {
+                    entries.Add(new AudioTagEntry("目录号", trimmedCatalog) { Kind = AdditionalTagKinds.Xiph, Key = "CATALOGNUMBER" });
+                }
+
+                break;
+
+            case ".mp3" or ".wav" or ".aiff" or ".aif" or ".aac":
+                if (!string.IsNullOrEmpty(trimmedIsrc))
+                {
+                    entries.Add(new AudioTagEntry("ISRC", trimmedIsrc) { Kind = AdditionalTagKinds.Id3Text, Key = "TSRC" });
+                }
+
+                if (!string.IsNullOrEmpty(trimmedCatalog))
+                {
+                    entries.Add(new AudioTagEntry("目录号", trimmedCatalog) { Kind = AdditionalTagKinds.Id3UserText, Key = "CATALOGNUMBER" });
+                }
+
+                break;
+
+            case ".m4a" or ".mp4" or ".m4b":
+                if (!string.IsNullOrEmpty(trimmedIsrc))
+                {
+                    entries.Add(new AudioTagEntry("ISRC", trimmedIsrc)
+                    {
+                        Kind = AdditionalTagKinds.AppleFreeform,
+                        Key = AdditionalTagKey.AppleFreeform("com.apple.iTunes", "ISRC")
+                    });
+                }
+
+                if (!string.IsNullOrEmpty(trimmedCatalog))
+                {
+                    entries.Add(new AudioTagEntry("目录号", trimmedCatalog)
+                    {
+                        Kind = AdditionalTagKinds.AppleFreeform,
+                        Key = AdditionalTagKey.AppleFreeform("com.apple.iTunes", "CATALOGNUMBER")
+                    });
+                }
+
+                break;
+        }
+
+        return entries;
+    }
+
+    private static bool IsLoudnessMetadataEntry(AudioTagEntry entry)
+    {
+        var key = string.Equals(entry.Kind, AdditionalTagKinds.AppleFreeform, StringComparison.OrdinalIgnoreCase)
+            ? AdditionalTagKey.SplitAppleFreeform(entry.Key).Name
+            : entry.Key;
+        return IsLoudnessMetadataKey(key) || IsLoudnessMetadataKey(entry.Name);
+    }
+
+    private static bool IsLoudnessMetadataKey(string key) =>
+        key.StartsWith("REPLAYGAIN_", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(key, "ITUNNORM", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(key, "R128_TRACK_GAIN", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(key, "R128_ALBUM_GAIN", StringComparison.OrdinalIgnoreCase);
 
     private static string DescribeMissingEncoder(ConversionFormat format)
     {

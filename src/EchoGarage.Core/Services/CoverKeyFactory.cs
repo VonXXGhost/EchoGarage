@@ -32,7 +32,8 @@ public static class CoverKeyFactory
             return "album_" + Hash(identity);
         }
 
-        return "file_" + Hash(path.Trim().ToUpperInvariant());
+        var normalizedPath = PathUtil.TryNormalize(path, out var resolved) ? resolved : path.Trim();
+        return "file_" + Hash(normalizedPath.ToUpperInvariant());
     }
 
     public static string ForFolder(string folderPath) => "folder_" + Hash(folderPath.Trim().ToUpperInvariant());
