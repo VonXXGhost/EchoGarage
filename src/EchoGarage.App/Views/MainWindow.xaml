@@ -67,9 +67,12 @@
             <Setter Property="TextTrimming" Value="CharacterEllipsis" />
         </Style>
 
-        <!-- 「正在播放」页右侧播放列表行：无边框卡片，播放中按主题高亮。 -->
+        <!-- 「正在播放」页右侧播放列表行：固定 52 DIP 高度消除中英混排字高差异，
+             彻底避免大列表 Recycling + Pixel 虚拟化下的滚动高度估算抖动循环。 -->
         <Style x:Key="NowPlayingSidebarItem" TargetType="ListViewItem">
+            <Setter Property="Height" Value="52" />
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
             <Setter Property="Padding" Value="0" />
             <Setter Property="Margin" Value="0,1" />
             <Setter Property="Background" Value="Transparent" />
@@ -81,8 +84,8 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ListViewItem">
                         <Border x:Name="RowRoot" Background="{TemplateBinding Background}" CornerRadius="7"
-                                Padding="2,6,8,6" SnapsToDevicePixels="True">
-                            <ContentPresenter />
+                                Padding="2,5,8,5" SnapsToDevicePixels="True">
+                            <ContentPresenter VerticalAlignment="Center" />
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
@@ -1673,6 +1676,7 @@
                                 Background="{DynamicResource PanelBackgroundBrush}"
                                 BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                                 Padding="12,8,12,8"
+                                MouseWheel="OnNowPlayingVizCardMouseWheel"
                                 Visibility="{Binding ShowNowPlayingVizCard, Converter={StaticResource BoolToVisibility}}">
                             <Grid>
                                 <Grid.RowDefinitions>
@@ -1833,7 +1837,7 @@
                                                        AutomationProperties.AutomationId="NowPlayingPageSpectrum" />
 
                                 <!-- 和弦进行可视化（ADR-039，仅限本页、按需分析） -->
-                                <Grid x:Name="NowPlayingChordHost" Grid.Row="1"
+                                <Grid x:Name="NowPlayingChordHost" Grid.Row="1" Background="Transparent"
                                       Visibility="{Binding IsNowPlayingChordsVisible, Converter={StaticResource BoolToVisibility}}">
                                     <controls:ChordTimelineView x:Name="NowPlayingChordTimeline"
                                                                 ChordState="{Binding NowPlayingChordState}"
@@ -1960,7 +1964,8 @@
                                   VirtualizingPanel.IsVirtualizing="True"
                                   VirtualizingPanel.VirtualizationMode="Recycling"
                                   VirtualizingPanel.ScrollUnit="Pixel"
-                                  VirtualizingPanel.CacheLength="2"
+                                  VirtualizingPanel.CacheLengthUnit="Item"
+                                  VirtualizingPanel.CacheLength="8,8"
                                   PreviewMouseRightButtonDown="OnNowPlayingPageListPreviewMouseRightButtonDown"
                                   SelectionChanged="OnNowPlayingPageSelectionChanged"
                                   MouseDoubleClick="OnNowPlayingPageListDoubleClick">

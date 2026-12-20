@@ -22,7 +22,10 @@ public sealed class ChordTimelineView : FrameworkElement
 {
     private const double TimelinePixelsPerSecond = 112.0;
     private const double FrameRateTolerance = 0.85;
-    private const double ManualScrollHoldSeconds = 6.0;
+    private const double ManualScrollHoldSeconds = 8.0;
+    private const double ScrollbarLaneWidth = 12.0;
+    private const double ScrollbarTrackPaddingY = 4.0;
+    private const double MinScrollbarThumbHeight = 24.0;
     private const int MaxCachedTexts = 1024;
 
     public static readonly DependencyProperty ChordStateProperty = DependencyProperty.Register(
@@ -143,23 +146,37 @@ public sealed class ChordTimelineView : FrameworkElement
     private Brush _activeBeatFillBrush = Brushes.LightBlue;
     private Brush _beatTrackBrush = Brushes.LightGray;
     private Brush _scrollThumbBrush = Brushes.Gray;
+    private Brush _scrollThumbHoverBrush = Brushes.DimGray;
+    private Brush _scrollTrackHoverBrush = Brushes.Transparent;
 
     private readonly Dictionary<TextCacheKey, FormattedText> _textCache = new(256);
 
-    // 命中测试与滚轮状态
+    // 命中测试、滚轮与交互式滚动条状态
     private readonly List<HitTarget> _hitTargets = new(64);
     private Rect _returnToCurrentButtonRect = Rect.Empty;
+    private Rect _scrollbarTrackRect = Rect.Empty;
+    private Rect _scrollbarThumbRect = Rect.Empty;
+    private double _scrollbarTrackTop;
+    private double _scrollbarTrackHeight;
+    private double _scrollbarMaxScroll;
     private int _hoveredHitIndex = -1;
     private bool _hoveringReturnButton;
+    private bool _hoveringScrollbar;
+    private bool _isDraggingScrollbar;
+    private double _scrollbarDragGrabOffsetY;
     private double _scrollY;
     private double _targetScrollY;
     private bool _scrollInitialized;
     private long _manualScrollUntilTimestamp;
+    private bool _manualBrowsePinnedWhilePaused;
+    private ChordLayoutMode _lastLayoutMode = ChordLayoutMode.MeasureGrid;
 
     // 高帧率单调锁相环（PLL）时钟状态
     private double _anchorPositionSeconds;
     private long _anchorTimestamp;
     private double _visualPositionSeconds;
+    private double _lastLiveSampleSeconds = double.NaN;
+    private long _lastLiveSampleTimestamp;
     private long _lastFrameTimestamp;
     private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
     private TimeSpan _lastDrawnRenderingTime = TimeSpan.MinValue;
@@ -307,6 +324,10 @@ public sealed class ChordTimelineView : FrameworkElement
     public double RenderingFramesPerSecond => MeasuredSeconds > 0.05 ? _renderingTicks / MeasuredSeconds : 0;
     public double AverageRenderMilliseconds => _renderedFrames > 0 ? _renderMsSum / _renderedFrames : 0;
     public double MaxRenderMilliseconds => _renderMsMax;
+    public double CurrentScrollOffsetY => _scrollY;
+    public double MaxScrollOffsetY => Math.Max(0.0, _contentHeight - ActualHeight);
+    public bool IsManualBrowsing => IsManualBrowseActive(Stopwatch.GetTimestamp());
+    internal double VisualPositionSeconds => _visualPositionSeconds;
 
     public void ResetRenderStatistics()
     {
@@ -326,28 +347,154 @@ public sealed class ChordTimelineView : FrameworkElement
         InvalidateVisual();
     }
 
-    protected override void OnMouseWheel(MouseWheelEventArgs e)
+    /// <summary>
+    /// 按鼠标滚轮增量上下滚动网格视图（支持外层卡片边缘滚轮转发与高分辨率触控板）。
+    /// 暂停态下手动滚动永久保持当前位置，直到点击「回到当前」、跳转或恢复播放；播放态下保持 8 秒便于浏览全曲。
+    /// </summary>
+    public bool TryScrollByWheelDelta(int delta)
     {
-        base.OnMouseWheel(e);
         var display = DisplaySettings ?? new ChordDisplaySettings();
         if (display.LayoutMode != ChordLayoutMode.MeasureGrid)
+        {
+            return false;
+        }
+
+        if (_layoutRows.Count == 0 && _grid.AllMeasures.Count > 0 && ActualWidth >= 20 && ActualHeight >= 20)
+        {
+            EnsureMeasureGridLayout(ActualWidth, ActualHeight);
+        }
+
+        var maxScroll = Math.Max(0.0, _contentHeight - ActualHeight);
+        if (maxScroll <= 1.0)
+        {
+            return false;
+        }
+
+        var step = -delta * 0.55;
+        _scrollY = Math.Clamp(_scrollY + step, 0.0, maxScroll);
+        _targetScrollY = _scrollY;
+        _scrollInitialized = true;
+        _hoveredHitIndex = -1;
+        MarkManualBrowseActive();
+        InvalidateVisual();
+        return true;
+    }
+
+    /// <summary>退出手动浏览并立即回到当前播放/暂停所在小节。</summary>
+    public void ReturnToCurrentPosition()
+    {
+        _manualScrollUntilTimestamp = 0;
+        _manualBrowsePinnedWhilePaused = false;
+        _hoveringReturnButton = false;
+        if (_isDraggingScrollbar)
+        {
+            _isDraggingScrollbar = false;
+            if (IsMouseCaptured)
+            {
+                ReleaseMouseCapture();
+            }
+        }
+
+        InvalidateVisual();
+    }
+
+    internal bool TryBeginScrollbarDragAt(Point pt)
+    {
+        if (_scrollbarTrackRect.IsEmpty || !_scrollbarTrackRect.Contains(pt) || _scrollbarMaxScroll <= 1.0)
+        {
+            return false;
+        }
+
+        _isDraggingScrollbar = true;
+        _hoveringScrollbar = true;
+        _hoveredHitIndex = -1;
+        _hoveringReturnButton = false;
+
+        if (_scrollbarThumbRect.Contains(pt))
+        {
+            _scrollbarDragGrabOffsetY = pt.Y - _scrollbarThumbRect.Top;
+        }
+        else
+        {
+            _scrollbarDragGrabOffsetY = _scrollbarThumbRect.Height * 0.5;
+            UpdateScrollFromScrollbarPointerY(pt.Y);
+        }
+
+        MarkManualBrowseActive();
+        InvalidateVisual();
+        return true;
+    }
+
+    internal void UpdateScrollbarDragY(double pointerY)
+    {
+        if (_isDraggingScrollbar)
+        {
+            UpdateScrollFromScrollbarPointerY(pointerY);
+        }
+    }
+
+    internal void EndScrollbarDrag()
+    {
+        if (!_isDraggingScrollbar)
         {
             return;
         }
 
+        _isDraggingScrollbar = false;
+        MarkManualBrowseActive();
+        InvalidateVisual();
+    }
+
+    private bool IsManualBrowseActive(long nowTs) =>
+        _isDraggingScrollbar ||
+        (!IsPlaying && _manualBrowsePinnedWhilePaused) ||
+        (IsPlaying && _manualScrollUntilTimestamp > nowTs);
+
+    private void MarkManualBrowseActive()
+    {
+        if (!IsPlaying)
+        {
+            _manualBrowsePinnedWhilePaused = true;
+            _manualScrollUntilTimestamp = 0;
+        }
+        else
+        {
+            _manualScrollUntilTimestamp = Stopwatch.GetTimestamp() + (long)(ManualScrollHoldSeconds * Stopwatch.Frequency);
+        }
+    }
+
+    private void UpdateScrollFromScrollbarPointerY(double pointerY)
+    {
         var maxScroll = Math.Max(0.0, _contentHeight - ActualHeight);
         if (maxScroll <= 1.0)
         {
             return;
         }
 
-        var step = -e.Delta * 0.55;
-        _scrollY = Math.Clamp(_scrollY + step, 0.0, maxScroll);
+        var trackH = _scrollbarTrackHeight > 1.0
+            ? _scrollbarTrackHeight
+            : Math.Max(1.0, ActualHeight - ScrollbarTrackPaddingY * 2.0);
+        var thumbH = _scrollbarThumbRect.Height > 0.0
+            ? _scrollbarThumbRect.Height
+            : Math.Clamp((ActualHeight / Math.Max(1.0, _contentHeight)) * trackH, MinScrollbarThumbHeight, trackH * 0.75);
+        var travel = Math.Max(1.0, trackH - thumbH);
+        var desiredThumbTop = pointerY - _scrollbarDragGrabOffsetY;
+        var ratio = Math.Clamp((desiredThumbTop - _scrollbarTrackTop) / travel, 0.0, 1.0);
+        _scrollY = Math.Clamp(ratio * maxScroll, 0.0, maxScroll);
         _targetScrollY = _scrollY;
         _scrollInitialized = true;
-        _manualScrollUntilTimestamp = Stopwatch.GetTimestamp() + (long)(ManualScrollHoldSeconds * Stopwatch.Frequency);
-        e.Handled = true;
+        _hoveredHitIndex = -1;
+        MarkManualBrowseActive();
         InvalidateVisual();
+    }
+
+    protected override void OnMouseWheel(MouseWheelEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (TryScrollByWheelDelta(e.Delta))
+        {
+            e.Handled = true;
+        }
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -355,9 +502,17 @@ public sealed class ChordTimelineView : FrameworkElement
         base.OnMouseMove(e);
         var pt = e.GetPosition(this);
 
-        var overReturn = !_returnToCurrentButtonRect.IsEmpty && _returnToCurrentButtonRect.Contains(pt);
+        if (_isDraggingScrollbar)
+        {
+            UpdateScrollFromScrollbarPointerY(pt.Y);
+            e.Handled = true;
+            return;
+        }
+
+        var overScrollbar = !_scrollbarTrackRect.IsEmpty && _scrollbarTrackRect.Contains(pt);
+        var overReturn = !overScrollbar && !_returnToCurrentButtonRect.IsEmpty && _returnToCurrentButtonRect.Contains(pt);
         var found = -1;
-        if (!overReturn)
+        if (!overScrollbar && !overReturn)
         {
             for (var i = 0; i < _hitTargets.Count; i++)
             {
@@ -369,10 +524,11 @@ public sealed class ChordTimelineView : FrameworkElement
             }
         }
 
-        if (found != _hoveredHitIndex || overReturn != _hoveringReturnButton)
+        if (found != _hoveredHitIndex || overReturn != _hoveringReturnButton || overScrollbar != _hoveringScrollbar)
         {
             _hoveredHitIndex = found;
             _hoveringReturnButton = overReturn;
+            _hoveringScrollbar = overScrollbar;
             Cursor = (found >= 0 || overReturn) ? Cursors.Hand : Cursors.Arrow;
             InvalidateVisual();
         }
@@ -381,10 +537,16 @@ public sealed class ChordTimelineView : FrameworkElement
     protected override void OnMouseLeave(MouseEventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_hoveredHitIndex >= 0 || _hoveringReturnButton)
+        if (_isDraggingScrollbar)
+        {
+            return;
+        }
+
+        if (_hoveredHitIndex >= 0 || _hoveringReturnButton || _hoveringScrollbar)
         {
             _hoveredHitIndex = -1;
             _hoveringReturnButton = false;
+            _hoveringScrollbar = false;
             Cursor = Cursors.Arrow;
             InvalidateVisual();
         }
@@ -395,12 +557,17 @@ public sealed class ChordTimelineView : FrameworkElement
         base.OnMouseLeftButtonDown(e);
         var pt = e.GetPosition(this);
 
+        if (TryBeginScrollbarDragAt(pt))
+        {
+            CaptureMouse();
+            e.Handled = true;
+            return;
+        }
+
         if (!_returnToCurrentButtonRect.IsEmpty && _returnToCurrentButtonRect.Contains(pt))
         {
-            _manualScrollUntilTimestamp = 0;
-            _hoveringReturnButton = false;
+            ReturnToCurrentPosition();
             e.Handled = true;
-            InvalidateVisual();
             return;
         }
 
@@ -409,10 +576,40 @@ public sealed class ChordTimelineView : FrameworkElement
             if (_hitTargets[i].Bounds.Contains(pt))
             {
                 _manualScrollUntilTimestamp = 0;
+                _manualBrowsePinnedWhilePaused = false;
                 SeekRequested?.Invoke(this, _hitTargets[i].SeekMs / 1000.0);
                 e.Handled = true;
                 return;
             }
+        }
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonUp(e);
+        if (_isDraggingScrollbar)
+        {
+            EndScrollbarDrag();
+            if (IsMouseCaptured)
+            {
+                ReleaseMouseCapture();
+            }
+
+            var pt = e.GetPosition(this);
+            _hoveringScrollbar = !_scrollbarTrackRect.IsEmpty && _scrollbarTrackRect.Contains(pt);
+            e.Handled = true;
+            InvalidateVisual();
+        }
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        if (_isDraggingScrollbar)
+        {
+            EndScrollbarDrag();
+            _hoveringScrollbar = false;
+            InvalidateVisual();
         }
     }
 
@@ -422,6 +619,8 @@ public sealed class ChordTimelineView : FrameworkElement
         base.OnRender(dc);
         _hitTargets.Clear();
         _returnToCurrentButtonRect = Rect.Empty;
+        _scrollbarTrackRect = Rect.Empty;
+        _scrollbarThumbRect = Rect.Empty;
 
         var width = ActualWidth;
         var height = ActualHeight;
@@ -429,6 +628,9 @@ public sealed class ChordTimelineView : FrameworkElement
         {
             return;
         }
+
+        // 透明命中底板：确保小节卡片间隙、段落标题空白与短行尾部均完整接收滚轮与指针事件。
+        dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, width, height));
 
         var state = ChordState;
         if (state is null || !state.HasAnalysis || state.Chords.Count == 0)
@@ -485,7 +687,7 @@ public sealed class ChordTimelineView : FrameworkElement
         var desiredScroll = ComputeAutoFollowScrollY(activeRowY, height, maxScroll);
 
         var nowTs = Stopwatch.GetTimestamp();
-        var isManualBrowse = _manualScrollUntilTimestamp > nowTs;
+        var isManualBrowse = IsManualBrowseActive(nowTs);
         if (!_scrollInitialized)
         {
             _scrollY = desiredScroll;
@@ -504,7 +706,7 @@ public sealed class ChordTimelineView : FrameworkElement
         _scrollY = Math.Clamp(_scrollY, 0.0, maxScroll);
 
         var hasScrollbar = maxScroll > 2.0;
-        var contentRight = hasScrollbar ? width - 8.0 : width;
+        var contentRight = hasScrollbar ? Math.Max(40.0, width - ScrollbarLaneWidth - 2.0) : width;
         var compact = height < 120;
         var colGap = compact ? 6.0 : 8.0;
         var cardWidth = Math.Max(70.0, (contentRight - colGap * (_layoutColumns - 1)) / _layoutColumns);
@@ -555,21 +757,45 @@ public sealed class ChordTimelineView : FrameworkElement
                 }
             }
 
-            // 右侧细滚动条指示器
+            // 右侧交互式滚动条（支持直接拖拽滑块与点击轨道跳转，暂停/播放均可自由浏览）
             if (hasScrollbar && _contentHeight > 0)
             {
-                var thumbH = Math.Clamp((height / _contentHeight) * height, 20.0, height * 0.75);
-                var thumbY = (_scrollY / maxScroll) * (height - thumbH);
+                var trackTop = ScrollbarTrackPaddingY;
+                var trackH = Math.Max(1.0, height - ScrollbarTrackPaddingY * 2.0);
+                var thumbH = Math.Clamp((height / _contentHeight) * trackH, MinScrollbarThumbHeight, trackH * 0.75);
+                var travel = Math.Max(0.0, trackH - thumbH);
+                var thumbY = trackTop + (maxScroll > 0.0 ? (_scrollY / maxScroll) * travel : 0.0);
+
+                _scrollbarTrackRect = new Rect(width - ScrollbarLaneWidth, 0.0, ScrollbarLaneWidth, height);
+                _scrollbarThumbRect = new Rect(width - ScrollbarLaneWidth, thumbY, ScrollbarLaneWidth, thumbH);
+                _scrollbarTrackTop = trackTop;
+                _scrollbarTrackHeight = trackH;
+                _scrollbarMaxScroll = maxScroll;
+
+                var activeBar = _isDraggingScrollbar || _hoveringScrollbar;
+                if (activeBar)
+                {
+                    dc.DrawRoundedRectangle(
+                        _scrollTrackHoverBrush,
+                        null,
+                        new Rect(width - 8.0, trackTop, 6.0, trackH),
+                        3.0,
+                        3.0);
+                }
+
+                var thumbW = activeBar ? 6.0 : 4.0;
+                var thumbX = width - (activeBar ? 8.0 : 6.0);
+                var thumbBrush = activeBar ? _scrollThumbHoverBrush : _scrollThumbBrush;
                 dc.DrawRoundedRectangle(
-                    _scrollThumbBrush,
+                    thumbBrush,
                     null,
-                    new Rect(width - 4.0, thumbY, 3.0, thumbH),
-                    1.5,
-                    1.5);
+                    new Rect(thumbX, thumbY, thumbW, thumbH),
+                    thumbW * 0.5,
+                    thumbW * 0.5);
             }
 
             // 手动翻阅离开当前小节时，右下角浮现「回到当前」小胶囊
-            if (isManualBrowse && Math.Abs(_scrollY - desiredScroll) > 36.0)
+            if (isManualBrowse && Math.Abs(_scrollY - desiredScroll) > 24.0)
             {
                 var btnText = GetCachedText("回到当前", isSymbol: false, FontWeights.SemiBold, 10.5, BrushRole.Accent);
                 var btnW = btnText.Width + 18.0;
@@ -1536,7 +1762,7 @@ public sealed class ChordTimelineView : FrameworkElement
     // 预构建缓存与冻结资源
     // =========================================================================
 
-    private void RebuildPrecomputedModels()
+    private void RebuildPrecomputedModels(bool resetScroll)
     {
         var state = ChordState;
         var display = ChordDisplaySettings.Normalize(DisplaySettings);
@@ -1545,8 +1771,16 @@ public sealed class ChordTimelineView : FrameworkElement
         _layoutRows.Clear();
         ClearBakedDrawings();
         _layoutBuiltWidth = -1;
-        _scrollInitialized = false;
-        _manualScrollUntilTimestamp = 0;
+        if (resetScroll || display.LayoutMode != _lastLayoutMode)
+        {
+            _scrollInitialized = false;
+            _manualScrollUntilTimestamp = 0;
+            _manualBrowsePinnedWhilePaused = false;
+            _isDraggingScrollbar = false;
+            _hoveringScrollbar = false;
+        }
+
+        _lastLayoutMode = display.LayoutMode;
 
         _timelineChords.Clear();
         if (state is { HasAnalysis: true, Chords.Count: > 0 })
@@ -1603,6 +1837,8 @@ public sealed class ChordTimelineView : FrameworkElement
         _activeBeatFillBrush = WithAlpha(accent, 0.14);
         _beatTrackBrush = WithAlpha(border, 0.48);
         _scrollThumbBrush = WithAlpha(muted, 0.45);
+        _scrollThumbHoverBrush = WithAlpha(muted, 0.76);
+        _scrollTrackHoverBrush = WithAlpha(border, 0.24);
     }
 
     private static Pen CreateFrozenPen(Brush brush, double thickness)
@@ -1714,7 +1950,8 @@ public sealed class ChordTimelineView : FrameworkElement
     private static void OnStateOrDisplayChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var view = (ChordTimelineView)d;
-        view.RebuildPrecomputedModels();
+        var resetScroll = e.Property == ChordStateProperty;
+        view.RebuildPrecomputedModels(resetScroll);
         view.UpdateRenderHook();
         view.InvalidateVisual();
     }
@@ -1723,14 +1960,22 @@ public sealed class ChordTimelineView : FrameworkElement
     {
         var view = (ChordTimelineView)d;
         var incoming = Math.Max(0.0, (double)e.NewValue);
+        var previous = view._visualPositionSeconds;
         view._anchorPositionSeconds = incoming;
         view._anchorTimestamp = Stopwatch.GetTimestamp();
 
-        // 暂停态或明显跳转（Seek / 切歌 > 0.25s）时立刻吸附并重绘，避免缓动回弹。
-        if (!view.IsPlaying || Math.Abs(incoming - view._visualPositionSeconds) > 0.25)
+        // 明显跳转（Seek / 切歌 > 0.25s）时立刻吸附并解除手动浏览；
+        // 暂停态下的微小位置更新不打断用户的自由滚动浏览。
+        var isLargeJump = Math.Abs(incoming - previous) > 0.25;
+        if (!view.IsPlaying || isLargeJump)
         {
             view._visualPositionSeconds = incoming;
-            view._manualScrollUntilTimestamp = 0;
+            if (isLargeJump)
+            {
+                view._manualScrollUntilTimestamp = 0;
+                view._manualBrowsePinnedWhilePaused = false;
+            }
+
             view.InvalidateVisual();
         }
     }
@@ -1738,11 +1983,28 @@ public sealed class ChordTimelineView : FrameworkElement
     private static void OnIsPlayingChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var view = (ChordTimelineView)d;
+        var now = Stopwatch.GetTimestamp();
+        var isPlaying = (bool)e.NewValue;
+        if (!isPlaying)
+        {
+            // 播放中刚手动翻阅后按下暂停：保留当前浏览位置，避免突然跳回。
+            if (view._manualScrollUntilTimestamp > now || view._isDraggingScrollbar)
+            {
+                view._manualBrowsePinnedWhilePaused = true;
+            }
+        }
+        else if (!view._isDraggingScrollbar)
+        {
+            // 恢复播放时解除暂停态永久固定，平滑跟回当前小节。
+            view._manualBrowsePinnedWhilePaused = false;
+            view._manualScrollUntilTimestamp = 0;
+        }
+
         var current = view.ReadCurrentAnchorSeconds();
         view._anchorPositionSeconds = current;
-        view._anchorTimestamp = Stopwatch.GetTimestamp();
+        view._anchorTimestamp = now;
         view._visualPositionSeconds = current;
-        view._lastFrameTimestamp = view._anchorTimestamp;
+        view._lastFrameTimestamp = now;
         view.UpdateRenderHook();
         view.InvalidateVisual();
     }
@@ -1752,7 +2014,7 @@ public sealed class ChordTimelineView : FrameworkElement
         ((ChordTimelineView)d)._lastDrawnRenderingTime = TimeSpan.MinValue;
     }
 
-    private double ReadCurrentAnchorSeconds()
+    private bool TryReadLivePositionSeconds(out double liveSeconds)
     {
         if (LivePositionProvider is { } provider)
         {
@@ -1761,13 +2023,25 @@ public sealed class ChordTimelineView : FrameworkElement
                 var live = provider();
                 if (double.IsFinite(live) && live >= 0.0)
                 {
-                    return live;
+                    liveSeconds = live;
+                    return true;
                 }
             }
             catch
             {
-                // Fall back to bound PositionSeconds.
+                // Ignore provider errors and fall back to bound PositionSeconds.
             }
+        }
+
+        liveSeconds = double.NaN;
+        return false;
+    }
+
+    private double ReadCurrentAnchorSeconds()
+    {
+        if (TryReadLivePositionSeconds(out var live))
+        {
+            return live;
         }
 
         return Math.Max(0.0, PositionSeconds);
@@ -1785,7 +2059,7 @@ public sealed class ChordTimelineView : FrameworkElement
 
         if (_grid.AllMeasures.Count == 0 && ChordState is { HasAnalysis: true })
         {
-            RebuildPrecomputedModels();
+            RebuildPrecomputedModels(resetScroll: true);
         }
 
         UpdateRenderHook();
@@ -1798,6 +2072,15 @@ public sealed class ChordTimelineView : FrameworkElement
         {
             _hostWindow.StateChanged -= OnHostWindowStateChanged;
             _hostWindow = null;
+        }
+
+        if (_isDraggingScrollbar)
+        {
+            _isDraggingScrollbar = false;
+            if (IsMouseCaptured)
+            {
+                ReleaseMouseCapture();
+            }
         }
 
         UnhookRendering();
@@ -1852,6 +2135,8 @@ public sealed class ChordTimelineView : FrameworkElement
         _visualPositionSeconds = current;
         _anchorTimestamp = Stopwatch.GetTimestamp();
         _lastFrameTimestamp = _anchorTimestamp;
+        _lastLiveSampleSeconds = double.NaN;
+        _lastLiveSampleTimestamp = 0;
         CompositionTarget.Rendering += OnCompositionRendering;
     }
 
@@ -1907,30 +2192,96 @@ public sealed class ChordTimelineView : FrameworkElement
             : 0.0;
         _lastFrameTimestamp = now;
 
-        // 单调锁相环（PLL）：每帧由高精度 Stopwatch 平滑推进，同时柔性校正至真实 WASAPI 播放位置，
-        // 彻底消除 200ms 定时器造成的 5 Hz 顿挫与回跳。
-        var referencePos = LivePositionProvider is not null
-            ? ReadCurrentAnchorSeconds()
-            : _anchorPositionSeconds + Math.Clamp(Stopwatch.GetElapsedTime(_anchorTimestamp, now).TotalSeconds, 0.0, 0.35);
-
-        _visualPositionSeconds += dt;
-        var err = referencePos - _visualPositionSeconds;
-        if (Math.Abs(err) > 0.25)
+        if (StepAnimationClock(now, dt))
         {
-            _visualPositionSeconds = referencePos;
+            InvalidateVisual();
         }
-        else if (Math.Abs(err) > 0.0005)
+    }
+
+    internal bool StepAnimationClock(long now, double dt)
+    {
+        var needsRender = false;
+        if (LivePositionProvider is not null)
         {
-            // 仅温和追赶，绝不倒退跳动
-            var correction = err * Math.Min(1.0, dt * 10.0);
-            if (_visualPositionSeconds + correction >= _visualPositionSeconds - 0.002)
+            if (TryReadLivePositionSeconds(out var livePos))
             {
-                _visualPositionSeconds += correction;
+                if (_lastLiveSampleTimestamp == 0 || Math.Abs(livePos - _lastLiveSampleSeconds) > 0.0005)
+                {
+                    _lastLiveSampleSeconds = livePos;
+                    _lastLiveSampleTimestamp = now;
+                }
+
+                // 若真实音频时钟已停滞超过 180 ms（暂停过渡或缓冲停顿），立即停住播放头，
+                // 绝不盲目 += dt 后再回跳造成同小节锯齿反复滚动。
+                if (Stopwatch.GetElapsedTime(_lastLiveSampleTimestamp, now).TotalSeconds > 0.18)
+                {
+                    if (Math.Abs(_visualPositionSeconds - livePos) > 0.0005)
+                    {
+                        _visualPositionSeconds = livePos;
+                        needsRender = true;
+                    }
+                }
+                else
+                {
+                    _visualPositionSeconds += dt;
+                    var err = livePos - _visualPositionSeconds;
+                    if (Math.Abs(err) > 0.25)
+                    {
+                        _visualPositionSeconds = livePos;
+                    }
+                    else if (Math.Abs(err) > 0.0005)
+                    {
+                        var correction = err * Math.Min(1.0, dt * 10.0);
+                        if (_visualPositionSeconds + correction >= _visualPositionSeconds - 0.002)
+                        {
+                            _visualPositionSeconds += correction;
+                        }
+                    }
+
+                    needsRender = true;
+                }
+            }
+            else
+            {
+                // 底层播放器已暂停 / 停止 / 正在 Seek：严禁继续外推推进，直接吸附静态位置。
+                _lastLiveSampleSeconds = double.NaN;
+                _lastLiveSampleTimestamp = 0;
+                var staticPos = Math.Max(0.0, PositionSeconds);
+                if (Math.Abs(_visualPositionSeconds - staticPos) > 0.0005)
+                {
+                    _visualPositionSeconds = staticPos;
+                    needsRender = true;
+                }
+            }
+        }
+        else
+        {
+            var referencePos = _anchorPositionSeconds +
+                               Math.Clamp(Stopwatch.GetElapsedTime(_anchorTimestamp, now).TotalSeconds, 0.0, 0.35);
+            var advanced = Math.Min(_visualPositionSeconds + dt, referencePos + 0.02);
+            var err = referencePos - advanced;
+            if (Math.Abs(err) > 0.25)
+            {
+                advanced = referencePos;
+            }
+            else if (Math.Abs(err) > 0.0005)
+            {
+                var correction = err * Math.Min(1.0, dt * 10.0);
+                if (advanced + correction >= advanced - 0.002)
+                {
+                    advanced += correction;
+                }
+            }
+
+            if (Math.Abs(advanced - _visualPositionSeconds) > 0.0002)
+            {
+                _visualPositionSeconds = advanced;
+                needsRender = true;
             }
         }
 
         // 网格模式下的临界阻尼平滑滚屏
-        if (Math.Abs(_targetScrollY - _scrollY) > 0.25 && _manualScrollUntilTimestamp <= now)
+        if (Math.Abs(_targetScrollY - _scrollY) > 0.25 && !IsManualBrowseActive(now))
         {
             var alpha = 1.0 - Math.Exp(-dt * 9.5);
             _scrollY += (_targetScrollY - _scrollY) * alpha;
@@ -1938,9 +2289,11 @@ public sealed class ChordTimelineView : FrameworkElement
             {
                 _scrollY = _targetScrollY;
             }
+
+            needsRender = true;
         }
 
-        InvalidateVisual();
+        return needsRender;
     }
 
     private enum BrushRole : byte

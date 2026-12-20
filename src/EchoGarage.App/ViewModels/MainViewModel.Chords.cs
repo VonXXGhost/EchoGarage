@@ -64,6 +64,18 @@ public sealed partial class MainViewModel
     [NotifyPropertyChangedFor(nameof(ShowChordIdleEmptyState))]
     private bool _isChordEngineInstalled;
 
+    /// <summary>是否已至少完成一次真实磁盘引擎状态探测；探测完成前绝不误报“尚未安装”。</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowChordNotInstalledState))]
+    [NotifyPropertyChangedFor(nameof(ShowChordIdleEmptyState))]
+    private bool _isChordEngineStatusChecked;
+
+    /// <summary>正在异步核查引擎状态或读取 SQLite 和弦缓存期间为 true，防止切歌/初始化瞬间闪现“未安装”。</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowChordNotInstalledState))]
+    [NotifyPropertyChangedFor(nameof(ShowChordIdleEmptyState))]
+    private bool _isCheckingChordCache;
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowChordNotInstalledState))]
     [NotifyPropertyChangedFor(nameof(ShowChordLoadingState))]
@@ -112,10 +124,15 @@ public sealed partial class MainViewModel
         HasCurrentTrack && !NowPlayingChordState.HasAnalysis && !IsAnalyzingChords && HasChordError;
 
     public bool ShowChordNotInstalledState =>
-        HasCurrentTrack && !NowPlayingChordState.HasAnalysis && !IsAnalyzingChords && !HasChordError && !IsChordEngineInstalled;
+        HasCurrentTrack &&
+        !NowPlayingChordState.HasAnalysis &&
+        !IsAnalyzingChords &&
+        !IsCheckingChordCache &&
+        !HasChordError &&
+        IsChordEngineStatusChecked &&
+        !IsChordEngineInstalled;
 
-    public bool ShowChordIdleEmptyState =>
-        !HasCurrentTrack || (!ShowChordTimelineState && !ShowChordLoadingState && !ShowChordErrorState && !ShowChordNotInstalledState);
+    public bool ShowChordIdleEmptyState => !HasCurrentTrack;
 
     public string ChordLayoutToggleText =>
         Settings.Visualization.Chords.LayoutMode == ChordLayoutMode.Timeline ? "时间轴" : "网格";
@@ -204,10 +221,47 @@ public sealed partial class MainViewModel
         UpdateNowPlayingChordHeader(PositionSeconds, force: true);
     }
 
+    /// <summary>启动后在后台探测一次引擎安装态（不阻塞主窗口显示），避免首次切到和弦视图时短暂误判未安装。</summary>
+    internal void ProbeChordEngineStatusInBackground()
+    {
+        if (_isDisposed || IsChordEngineStatusChecked)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var installed = _host.ChordEngine.GetStatus().IsInstalled;
+                if (_isDisposed)
+                {
+                    return;
+                }
+
+                _dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_isDisposed)
+                    {
+                        return;
+                    }
+
+                    IsChordEngineInstalled = installed;
+                    IsChordEngineStatusChecked = true;
+                }), System.Windows.Threading.DispatcherPriority.Normal);
+            }
+            catch (Exception ex)
+            {
+                _host.Logger.Debug($"Background chord engine status probe failed: {ex.Message}");
+            }
+        });
+    }
+
     /// <summary>设置页完成安装/卸载或清空和弦缓存后刷新状态；若正在播放页且处于和弦模式则按需立即拉起。</summary>
     public void RefreshChordEngineState(bool reloadCurrentTrack = true)
     {
         IsChordEngineInstalled = _host.ChordEngine.GetStatus().IsInstalled;
+        IsChordEngineStatusChecked = true;
         if (reloadCurrentTrack)
         {
             _nowPlayingChordTrackPath = null;
@@ -253,7 +307,7 @@ public sealed partial class MainViewModel
         var path = row.Track.Path;
         if (!forceReanalyze &&
             string.Equals(_nowPlayingChordTrackPath, path, StringComparison.OrdinalIgnoreCase) &&
-            (NowPlayingChordState.HasAnalysis || IsAnalyzingChords))
+            (NowPlayingChordState.HasAnalysis || IsAnalyzingChords || IsCheckingChordCache))
         {
             UpdateNowPlayingChordHeader(PositionSeconds, force: true);
             return;
@@ -263,6 +317,7 @@ public sealed partial class MainViewModel
         _nowPlayingChordTrackPath = path;
         NowPlayingChordState = ChordDisplayState.Empty;
         ChordErrorMessage = string.Empty;
+        IsCheckingChordCache = true;
         UpdateNowPlayingChordHeader(0, force: true);
 
         var cts = new CancellationTokenSource();
@@ -285,6 +340,8 @@ public sealed partial class MainViewModel
     {
         CancelChordOperations();
         IsChordEngineInstalled = true;
+        IsChordEngineStatusChecked = true;
+        IsCheckingChordCache = false;
         _nowPlayingChordTrackPath = CurrentRow?.Track.Path;
         ChordErrorMessage = string.Empty;
         NowPlayingChordState = state;
@@ -398,6 +455,7 @@ public sealed partial class MainViewModel
             }
 
             IsChordEngineInstalled = engineStatus.IsInstalled;
+            IsChordEngineStatusChecked = true;
 
             if (!forceReanalyze)
             {
@@ -411,6 +469,7 @@ public sealed partial class MainViewModel
                 {
                     NowPlayingChordState = cached;
                     ChordErrorMessage = string.Empty;
+                    IsCheckingChordCache = false;
                     UpdateNowPlayingChordHeader(PositionSeconds, force: true);
                     MaybeSchedulePreAnalyzeNextTrack(path);
                     return;
@@ -421,16 +480,19 @@ public sealed partial class MainViewModel
             {
                 NowPlayingChordState = ChordDisplayState.Empty;
                 ChordErrorMessage = string.Empty;
+                IsCheckingChordCache = false;
                 return;
             }
 
             if (!_host.Media.Exists(path))
             {
                 ChordErrorMessage = "当前歌曲文件不存在，无法分析和弦。";
+                IsCheckingChordCache = false;
                 return;
             }
 
             IsAnalyzingChords = true;
+            IsCheckingChordCache = false;
             ChordAnalysisProgress = 0.02;
             ChordAnalysisStageText = "正在准备音频…";
 
@@ -498,6 +560,7 @@ public sealed partial class MainViewModel
             if (ReferenceEquals(Interlocked.CompareExchange(ref _chordWorkCts, null, cts), cts))
             {
                 IsAnalyzingChords = false;
+                IsCheckingChordCache = false;
             }
 
             cts.Dispose();
@@ -596,6 +659,7 @@ public sealed partial class MainViewModel
         CancelCts(ref _chordWorkCts);
         CancelCts(ref _chordPreAnalyzeCts);
         IsAnalyzingChords = false;
+        IsCheckingChordCache = false;
     }
 
     private static string BuildModulationTooltip(IReadOnlyList<KeySegment> segments)

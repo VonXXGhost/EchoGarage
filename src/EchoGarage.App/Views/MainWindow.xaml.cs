@@ -286,7 +286,11 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>把「正在播放」页右侧列表里的当前播放行滚动到视口中央（复用播放列表页的居中逻辑）。</summary>
+    /// <summary>
+    /// 把「正在播放」页右侧列表里的当前播放行滚动到视口中央。
+    /// 右侧列表每行已锁定统一高度，直接计算整像素偏移跳转，避免对 2000+ 项 Recycling
+    /// 列表调用 <c>ScrollIntoView</c> 触发 WPF 内部异步 MakeVisible 与像素估算抖动循环。
+    /// </summary>
     private void CenterNowPlayingListRow()
     {
         if (!_vm.IsNowPlayingPageActive || _vm.CurrentRow is not { } row)
@@ -294,9 +298,29 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!NowPlayingPageList.Items.Contains(row))
+        var index = NowPlayingPageList.Items.IndexOf(row);
+        if (index < 0)
         {
             return;
+        }
+
+        var scrollViewer = FindScrollViewer(NowPlayingPageList);
+        if (scrollViewer is not null && scrollViewer.ViewportHeight > 0 && scrollViewer.ExtentHeight > 0 && NowPlayingPageList.Items.Count > 0)
+        {
+            var rowHeight = scrollViewer.ExtentHeight / NowPlayingPageList.Items.Count;
+            if (rowHeight > 0)
+            {
+                var targetOffset = Math.Round(Math.Clamp(
+                    index * rowHeight - (scrollViewer.ViewportHeight - rowHeight) * 0.5,
+                    0.0,
+                    scrollViewer.ScrollableHeight));
+                if (Math.Abs(targetOffset - scrollViewer.VerticalOffset) >= 1.0)
+                {
+                    scrollViewer.ScrollToVerticalOffset(targetOffset);
+                }
+
+                return;
+            }
         }
 
         CenterItem(NowPlayingPageList, row,
@@ -2490,7 +2514,7 @@ public partial class MainWindow : Window
         // A fractional offset that the anchoring logic can never reach is one of the ways the
         // ScrollViewer can keep re-posting scroll operations. Snapping to a whole pixel value
         // gives the loop a fixed point; this is a no-op when no loop is running.
-        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
         {
             var viewer = sender is DependencyObject root ? FindScrollViewer(root) : null;
             viewer?.ScrollToVerticalOffset(Math.Round(viewer.VerticalOffset));

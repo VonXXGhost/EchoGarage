@@ -726,6 +726,35 @@ public sealed class ViewModelsAuditRegressionTests
         });
 
     // =====================================================================
+    // 14. MainViewModel: Chord engine "not installed" banner must not flash before probe/cache check
+    // =====================================================================
+
+    [Fact]
+    public Task MainViewModel_ChordNotInstalledPrompt_DoesNotFlashBeforeStatusCheckedOrDuringCacheCheck() =>
+        RunWithHostAsync(async (host, vm, _, _) =>
+        {
+            host.Settings.Current.Visualization.NowPlayingKind = NowPlayingVisualizerKind.Chords;
+            vm.RefreshVisualizer();
+
+            var track = MakeTrack(@"D:\DemoMusic\DemoTrack01.flac", "Demo Track 01", "Demo Artist", "Demo Album A", "Demo Artist", 1, 1);
+            vm.CurrentRow = new TrackRowViewModel(track, 1);
+
+            // 初始化阶段尚未探测引擎状态前：即使 HasCurrentTrack=true 且 _isChordEngineInstalled 仍为默认值 false，
+            // 也绝对不能误报“尚未安装”。
+            Assert.False(vm.IsChordEngineStatusChecked);
+            Assert.False(vm.ShowChordNotInstalledState);
+            Assert.False(vm.ShowChordIdleEmptyState);
+
+            // 切到正在播放页并触发刷新后，同步阶段立刻进入 IsCheckingChordCache，
+            // 直到后台真实核查完引擎状态且确认未安装时才呈现未安装提示。
+            vm.IsNowPlayingPageActive = true;
+            Assert.False(vm.ShowChordNotInstalledState);
+
+            await WaitUntilAsync(() => vm.IsChordEngineStatusChecked && !vm.IsCheckingChordCache, TimeSpan.FromSeconds(5));
+            Assert.Equal(!vm.IsChordEngineInstalled, vm.ShowChordNotInstalledState);
+        });
+
+    // =====================================================================
     // Helpers
     // =====================================================================
 

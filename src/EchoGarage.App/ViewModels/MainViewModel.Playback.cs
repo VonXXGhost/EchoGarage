@@ -951,7 +951,7 @@ public sealed partial class MainViewModel
                 canPause: HasCurrentTrack && e.State == AudioPlaybackState.Playing,
                 canNext: Tracks.Count > 0 || HasQueuedTracks,
                 canPrevious: Tracks.Count > 0);
-        }), DispatcherPriority.Background);
+        }), DispatcherPriority.Normal);
     }
 
     private void OnSystemMediaCommand(object? sender, SystemMediaCommand command)

@@ -250,11 +250,11 @@ public partial class MainWindow
                     break;
                 }
 
-                var targetOffset = Math.Clamp(
+                var targetOffset = Math.Round(Math.Clamp(
                     scrollViewer.VerticalOffset + centerErrorPx / pixelsPerUnit,
                     0,
-                    scrollViewer.ScrollableHeight);
-                if (Math.Abs(targetOffset - scrollViewer.VerticalOffset) < 0.01)
+                    scrollViewer.ScrollableHeight));
+                if (Math.Abs(targetOffset - scrollViewer.VerticalOffset) < 0.5)
                 {
                     break;
                 }
@@ -447,8 +447,15 @@ public partial class MainWindow
     /// 列表使用 Recycling 虚拟化，滚动时容器被复用、Loaded 不会再次触发；已滑出并复用回来的
     /// 行因此拿不到缩略图。滚动 / 容器生成状态变化时合并成一次回调，补加载当前已实化的行。
     /// </summary>
-    private void OnNowPlayingPageListScrollChanged(object? sender, ScrollChangedEventArgs e) =>
+    private void OnNowPlayingPageListScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (sender is not null)
+        {
+            OnListScrollChanged(sender, e);
+        }
+
         QueueVisibleNowPlayingCoverLoad();
+    }
 
     private void OnNowPlayingPageListGeneratorStatusChanged(object? sender, EventArgs e)
     {
@@ -1871,6 +1878,19 @@ public partial class MainWindow
     // =====================================================================
     // 「正在播放」页和弦可视化交互（ADR-039）
     // =====================================================================
+
+    private void OnNowPlayingVizCardMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Handled || !_vm.IsNowPlayingChordsVisible || !_vm.ShowChordTimelineState)
+        {
+            return;
+        }
+
+        if (NowPlayingChordTimeline.TryScrollByWheelDelta(e.Delta))
+        {
+            e.Handled = true;
+        }
+    }
 
     private void OnNowPlayingChordSeekRequested(object? sender, double targetSeconds)
     {

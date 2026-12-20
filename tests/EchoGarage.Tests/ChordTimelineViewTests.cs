@@ -43,6 +43,160 @@ public sealed class ChordTimelineViewTests
         }
     }
 
+    [Fact]
+    public void MeasureGrid_AllowsFreeVerticalScrollingWhenPaused_AndSupportsScrollbarDrag()
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                RunPausedScrollAndScrollbarSuite();
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (failure is not null)
+        {
+            throw new Exception("ChordTimelineView paused scroll test failed.", failure);
+        }
+    }
+
+    private static void RunPausedScrollAndScrollbarSuite()
+    {
+        var theme = LoadThemeDictionary("PureStudioTheme.xaml");
+        var state = CreateRichDemoState();
+        var settings = new ChordDisplaySettings
+        {
+            LayoutMode = ChordLayoutMode.MeasureGrid,
+            PrimaryLine = ChordPrimaryLine.ClassicFirst,
+            RomanStyle = ChordRomanStyle.JapaneseUppercase,
+            Simplified = false
+        };
+
+        // 选一个高度受限的视口（200 DIP），保证存在显著可滚动距离（MaxScrollOffsetY > 150）
+        const double width = 1100.0;
+        const double height = 200.0;
+        var view = RenderAndInspect(theme, state, settings, positionSeconds: 18.0, width, height, out var initialDrawing);
+        Assert.NotNull(initialDrawing);
+        Assert.False(view.IsPlaying);
+        Assert.True(view.MaxScrollOffsetY > 150.0, $"Expected scrollable content, got maxScroll={view.MaxScrollOffsetY:F1}");
+
+        // 1. 验证全区域透明命中底板存在（无小节卡片间隙或空白区域命中盲区）
+        Assert.NotNull(VisualTreeHelper.HitTest(view, new Point(width * 0.5, 4.0)));
+        Assert.NotNull(VisualTreeHelper.HitTest(view, new Point(width - 3.0, height * 0.5)));
+
+        // 初始暂停在副歌段（18.0s），应自动滚到中后部
+        var initialScroll = view.CurrentScrollOffsetY;
+        Assert.True(initialScroll > 60.0, $"Expected initial scroll > 60, got {initialScroll:F1}");
+
+        // 2. 暂停态向上滚轮浏览至曲首，且重绘后保持不弹回
+        for (var i = 0; i < 6; i++)
+        {
+            Assert.True(view.TryScrollByWheelDelta(+120));
+        }
+
+        view.UpdateLayout();
+        Assert.True(view.IsManualBrowsing);
+        Assert.True(view.CurrentScrollOffsetY < initialScroll - 60.0,
+            $"Expected scrolled up from {initialScroll:F1}, got {view.CurrentScrollOffsetY:F1}");
+        var browsedTop = view.CurrentScrollOffsetY;
+
+        // 模拟暂停态微小位置抖动（<=0.25s）与显示偏好切换（精简/完整）：不得打断用户的自由浏览
+        view.PositionSeconds = 18.05;
+        view.UpdateLayout();
+        Assert.Equal(browsedTop, view.CurrentScrollOffsetY, precision: 2);
+        Assert.True(view.IsManualBrowsing);
+
+        view.DisplaySettings = new ChordDisplaySettings
+        {
+            LayoutMode = ChordLayoutMode.MeasureGrid,
+            PrimaryLine = ChordPrimaryLine.RomanFirst,
+            Simplified = true
+        };
+        view.UpdateLayout();
+        Assert.Equal(browsedTop, view.CurrentScrollOffsetY, precision: 2);
+
+        // 3. 暂停态应渲染「回到当前」胶囊，点击 / 调用 ReturnToCurrentPosition 后回到暂停小节
+        var browsedDrawing = VisualTreeHelper.GetDrawing(view);
+        Assert.NotNull(browsedDrawing);
+        var browsedStats = CollectDrawingStats(browsedDrawing!);
+        Assert.Contains(browsedStats.Texts, t => t == "回到当前");
+
+        view.ReturnToCurrentPosition();
+        view.UpdateLayout();
+        Assert.False(view.IsManualBrowsing);
+        Assert.InRange(view.CurrentScrollOffsetY, initialScroll - 2.0, initialScroll + 2.0);
+
+        // 4. 交互式右侧滚动条拖拽：在暂停态可直达顶部与底部
+        Assert.True(view.TryBeginScrollbarDragAt(new Point(width - 5.0, height - 10.0)));
+        view.UpdateScrollbarDragY(height - 4.0);
+        view.EndScrollbarDrag();
+        view.UpdateLayout();
+        Assert.True(view.IsManualBrowsing);
+        Assert.InRange(view.CurrentScrollOffsetY, view.MaxScrollOffsetY - 8.0, view.MaxScrollOffsetY + 0.1);
+
+        Assert.True(view.TryBeginScrollbarDragAt(new Point(width - 5.0, 8.0)));
+        view.UpdateScrollbarDragY(4.0);
+        view.EndScrollbarDrag();
+        view.UpdateLayout();
+        Assert.True(view.IsManualBrowsing);
+        Assert.InRange(view.CurrentScrollOffsetY, 0.0, 8.0);
+
+        // 5. 暂停态发生明确 Seek 跳转（> 0.25s）：解除手动浏览并跟随新小节
+        view.PositionSeconds = 22.0;
+        view.UpdateLayout();
+        Assert.False(view.IsManualBrowsing);
+        Assert.True(view.CurrentScrollOffsetY > 60.0);
+
+        // 6. 播放中手动滚动后按下暂停：保留浏览位置，不弹回；再恢复播放后解除暂停态固定
+        view.IsPlaying = true;
+        Assert.True(view.TryScrollByWheelDelta(+240));
+        view.UpdateLayout();
+        var playingBrowsed = view.CurrentScrollOffsetY;
+        Assert.True(view.IsManualBrowsing);
+
+        view.IsPlaying = false;
+        view.UpdateLayout();
+        Assert.True(view.IsManualBrowsing);
+        Assert.Equal(playingBrowsed, view.CurrentScrollOffsetY, precision: 2);
+
+        view.IsPlaying = true;
+        view.UpdateLayout();
+        Assert.False(view.IsManualBrowsing);
+
+        // 7. 底层播放器已暂停（LivePositionProvider 返回 NaN）但 IsPlaying 尚未翻回时：
+        // 播放头必须稳停在 PositionSeconds，不得 += dt 后再回跳造成同小节锯齿往复滚动。
+        view.PositionSeconds = 12.5;
+        view.LivePositionProvider = () => double.NaN;
+        view.IsPlaying = true;
+        view.UpdateLayout();
+        var baseTs = Stopwatch.GetTimestamp();
+        for (var f = 1; f <= 40; f++)
+        {
+            var ts = baseTs + (long)(f * 0.016 * Stopwatch.Frequency);
+            view.StepAnimationClock(ts, 0.016);
+            Assert.Equal(12.5, view.VisualPositionSeconds, precision: 3);
+        }
+
+        // 若真实时钟停滞超过 180ms（如缓冲/暂停过渡），播放头也不得继续往前漂移后再回弹。
+        view.LivePositionProvider = () => 12.5;
+        var stallStart = baseTs + (long)(1.0 * Stopwatch.Frequency);
+        for (var f = 0; f < 30; f++)
+        {
+            var ts = stallStart + (long)(f * 0.016 * Stopwatch.Frequency);
+            view.StepAnimationClock(ts, 0.016);
+        }
+
+        Assert.Equal(12.5, view.VisualPositionSeconds, precision: 3);
+    }
+
     private static void RunOffscreenRenderSuite()
     {
         var dumpDir = Environment.GetEnvironmentVariable("ECHOGARAGE_DUMP_CHORD_PREVIEWS");

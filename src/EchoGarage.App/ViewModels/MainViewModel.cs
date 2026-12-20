@@ -207,6 +207,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public async Task InitializeAsync(bool loadInitialSource = true)
     {
         RefreshVisualizer();
+        if (IsNowPlayingChordsVisible)
+        {
+            ProbeChordEngineStatusInBackground();
+        }
+
         var stopwatch = Stopwatch.StartNew();
         await ReloadSourcesAsync();
         if (_isDisposed)
