@@ -34,9 +34,9 @@ from pathlib import Path
 from typing import Any
 
 ENGINE_ID = "sheetsage2-bf16"
-ENGINE_VERSION = 1
+ENGINE_VERSION = 2
 TARGET_SAMPLE_RATE = 24000
-CHORD_PROMPTS = ["timestamp", "downbeat_meter", "key", "chord_full"]
+CHORD_PROMPTS = ["timestamp", "downbeat_meter", "structure", "key", "chord_full"]
 
 
 def emit(obj: dict[str, Any]) -> None:
@@ -404,6 +404,7 @@ def run_serve(model_dir: Path) -> int:
                         "chords": [],
                         "keys": [],
                         "downbeats": [],
+                        "sections": [],
                     }
                 )
                 continue
@@ -411,7 +412,7 @@ def run_serve(model_dir: Path) -> int:
             total_windows = 1
             current_window = 1
             duration_s = waveform.size / float(sample_rate)
-            est_tokens = max(250, int(duration_s * 6.5))
+            est_tokens = max(250, int(duration_s * 7.2))
 
             def on_progress(info: dict[str, Any]) -> None:
                 nonlocal total_windows, current_window
@@ -454,6 +455,7 @@ def run_serve(model_dir: Path) -> int:
             labs = result.get("labs") or {}
             chord_rows = merge_consecutive_intervals(parse_lab_intervals(labs.get("chord")))
             key_rows = merge_consecutive_intervals(parse_lab_intervals(labs.get("key")))
+            structure_rows = merge_consecutive_intervals(parse_lab_intervals(labs.get("structure")))
             downbeats = parse_downbeats(labs.get("beat"))
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -466,6 +468,7 @@ def run_serve(model_dir: Path) -> int:
                     "chords": [{"s": s, "e": e, "c": c} for s, e, c in chord_rows],
                     "keys": [{"s": s, "e": e, "k": k} for s, e, k in key_rows],
                     "downbeats": downbeats,
+                    "sections": [{"s": s, "e": e, "l": lbl} for s, e, lbl in structure_rows],
                 }
             )
         except Exception as exc:

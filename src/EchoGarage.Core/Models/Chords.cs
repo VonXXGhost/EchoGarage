@@ -38,6 +38,16 @@ public enum ChordPrimaryLine
     RomanFirst = 1
 }
 
+/// <summary>和弦可视化的排版布局模式。</summary>
+public enum ChordLayoutMode
+{
+    /// <summary>多行小节网格（默认，参考 ChordTube：按曲式段落严格首小节左对齐，每行最多 4 小节）。</summary>
+    MeasureGrid = 0,
+
+    /// <summary>单行横向滚动时间轴（左侧当前和弦焦点卡 + 右侧连续滚动）。</summary>
+    Timeline = 1
+}
+
 /// <summary>外置和弦引擎一键安装的下载镜像预设（ADR-039 §2.2）。</summary>
 public enum ChordMirrorPreset
 {
@@ -63,11 +73,17 @@ public sealed record KeySegment(
     [property: JsonPropertyName("e")] long EndMs,
     [property: JsonPropertyName("k")] string Key);
 
-/// <summary>强拍与拍号标记（用于在时间轴上绘制真实小节线）。</summary>
+/// <summary>强拍与拍号标记（用于在时间轴与小节网格上划分真实小节）。</summary>
 public sealed record DownbeatMarker(
     [property: JsonPropertyName("t")] long TimeMs,
     [property: JsonPropertyName("n")] int Numerator = 4,
     [property: JsonPropertyName("d")] int Denominator = 4);
+
+/// <summary>曲式段落区间（由 SheetSage2 <c>structure</c> 任务识别，如 intro / verse / pre-chorus / chorus / bridge / outro）。</summary>
+public sealed record StructureSegment(
+    [property: JsonPropertyName("s")] long StartMs,
+    [property: JsonPropertyName("e")] long EndMs,
+    [property: JsonPropertyName("l")] string Label);
 
 /// <summary>单次和弦分析的完整结果。</summary>
 public sealed record ChordAnalysisResult(
@@ -77,12 +93,13 @@ public sealed record ChordAnalysisResult(
     string EngineId,
     int EngineVersion,
     string DeviceDescription,
-    TimeSpan Elapsed);
+    TimeSpan Elapsed,
+    IReadOnlyList<StructureSegment>? Sections = null);
 
 /// <summary>和弦后台分析阶段与进度（0..1，未知时为 -1）。</summary>
 public sealed record ChordAnalysisProgress(double Fraction, string Stage);
 
-/// <summary>SQLite <c>track_chord_cache</c> 表持久化记录（schema v9）。</summary>
+/// <summary>SQLite <c>track_chord_cache</c> 表持久化记录（schema v10）。</summary>
 public sealed class ChordCacheEntry
 {
     public string Path { get; set; } = string.Empty;
@@ -94,6 +111,7 @@ public sealed class ChordCacheEntry
     public IReadOnlyList<ChordEvent> Chords { get; set; } = [];
     public IReadOnlyList<KeySegment> KeySegments { get; set; } = [];
     public IReadOnlyList<DownbeatMarker> Downbeats { get; set; } = [];
+    public IReadOnlyList<StructureSegment> Sections { get; set; } = [];
     public string? ManualKeyOverride { get; set; }
     public DateTime UpdatedAtUtc { get; set; }
 }
@@ -108,10 +126,11 @@ public sealed record ChordDisplayState(
     string? ManualKeyOverride,
     string? EngineId,
     string? DeviceDescription = null,
-    TimeSpan? Elapsed = null)
+    TimeSpan? Elapsed = null,
+    IReadOnlyList<StructureSegment>? Sections = null)
 {
     public static ChordDisplayState Empty { get; } = new(
-        false, false, [], [], [], null, null);
+        false, false, [], [], [], null, null, null, null, []);
 }
 
 /// <summary>和弦缓存统计（供设置页「清空缓存 ▾」显示条目数）。</summary>
@@ -174,6 +193,9 @@ public sealed record ParsedKey(
 /// <summary>「正在播放」页和弦可视化的展示偏好（挂在 <see cref="VisualizationSettings.Chords"/> 下）。</summary>
 public sealed class ChordDisplaySettings
 {
+    /// <summary>排版布局模式：默认多行小节网格（ChordTube 风格），可切换单行横向滚动时间轴。</summary>
+    public ChordLayoutMode LayoutMode { get; set; } = ChordLayoutMode.MeasureGrid;
+
     /// <summary>双行显示的主行顺序：默认经典音名在上、罗马数字在下。</summary>
     public ChordPrimaryLine PrimaryLine { get; set; } = ChordPrimaryLine.ClassicFirst;
 
@@ -188,6 +210,11 @@ public sealed class ChordDisplaySettings
     public static ChordDisplaySettings Normalize(ChordDisplaySettings? settings)
     {
         var result = settings ?? new ChordDisplaySettings();
+        if (!Enum.IsDefined(result.LayoutMode))
+        {
+            result.LayoutMode = ChordLayoutMode.MeasureGrid;
+        }
+
         if (!Enum.IsDefined(result.PrimaryLine))
         {
             result.PrimaryLine = ChordPrimaryLine.ClassicFirst;

@@ -15,6 +15,15 @@ public sealed partial class MainViewModel
     private CancellationTokenSource? _chordPreAnalyzeCts;
     private string? _lastChordKeyHeaderKey;
     private bool _lastChordKeyHeaderManual;
+    private Func<double>? _livePlaybackPositionProvider;
+
+    /// <summary>非阻塞实时 WASAPI 播放位置回调（仅在正常播放且未拖动进度条时返回真实音频时钟，供 <c>ChordTimelineView</c> 锁相环平滑推进）。</summary>
+    public Func<double> LivePlaybackPositionProvider => _livePlaybackPositionProvider ??= () =>
+        !_isSeeking &&
+        _host.Player.TryReadPlaybackSnapshot(out var state, out var pos, out _) &&
+        state == AudioPlaybackState.Playing
+            ? pos.TotalSeconds
+            : double.NaN;
 
     // =====================================================================
     // 「正在播放」页独立可视化形态与和弦分析状态（ADR-039）
@@ -108,6 +117,9 @@ public sealed partial class MainViewModel
     public bool ShowChordIdleEmptyState =>
         !HasCurrentTrack || (!ShowChordTimelineState && !ShowChordLoadingState && !ShowChordErrorState && !ShowChordNotInstalledState);
 
+    public string ChordLayoutToggleText =>
+        Settings.Visualization.Chords.LayoutMode == ChordLayoutMode.Timeline ? "时间轴" : "网格";
+
     public string ChordSimplifiedToggleText => Settings.Visualization.Chords.Simplified ? "精简" : "完整";
 
     public string ChordPrimaryToggleText =>
@@ -135,6 +147,17 @@ public sealed partial class MainViewModel
 
     [RelayCommand]
     private void SwitchNowPlayingToChords() => SwitchNowPlayingVisualizer(NowPlayingVisualizerKind.Chords);
+
+    [RelayCommand]
+    private void ToggleChordLayoutMode()
+    {
+        Settings.Visualization.Chords.LayoutMode =
+            Settings.Visualization.Chords.LayoutMode == ChordLayoutMode.MeasureGrid
+                ? ChordLayoutMode.Timeline
+                : ChordLayoutMode.MeasureGrid;
+        QueueSettingsSave();
+        RefreshChordDisplayPreferences();
+    }
 
     [RelayCommand]
     private void ToggleChordSimplified()
@@ -175,6 +198,7 @@ public sealed partial class MainViewModel
     public void RefreshChordDisplayPreferences()
     {
         ChordDisplaySettingsSnapshot = Settings.Visualization.Chords.Clone();
+        OnPropertyChanged(nameof(ChordLayoutToggleText));
         OnPropertyChanged(nameof(ChordSimplifiedToggleText));
         OnPropertyChanged(nameof(ChordPrimaryToggleText));
         UpdateNowPlayingChordHeader(PositionSeconds, force: true);
@@ -495,6 +519,7 @@ public sealed partial class MainViewModel
 
         CancelCts(ref _chordPreAnalyzeCts);
         var cts = new CancellationTokenSource();
+        var token = cts.Token;
         _chordPreAnalyzeCts = cts;
 
         _ = Task.Run(async () =>
@@ -502,18 +527,18 @@ public sealed partial class MainViewModel
             try
             {
                 // 稍等 1.5 秒避开刚切歌时的封面/波形高峰，再悄悄预分析下一首。
-                await Task.Delay(1500, cts.Token).ConfigureAwait(false);
+                await Task.Delay(1500, token).ConfigureAwait(false);
                 var cached = await _host.Chords.GetCachedStateAsync(
-                    nextTrack.Path, nextTrack.FileSize, nextTrack.ModifiedAtUtc, nextTrack.DurationMs, cts.Token)
+                    nextTrack.Path, nextTrack.FileSize, nextTrack.ModifiedAtUtc, nextTrack.DurationMs, token)
                     .ConfigureAwait(false);
-                if (cached.HasAnalysis || cts.IsCancellationRequested)
+                if (cached.HasAnalysis || token.IsCancellationRequested)
                 {
                     return;
                 }
 
                 await _host.Chords.AnalyzeAsync(
                     nextTrack.Path, nextTrack.FileSize, nextTrack.ModifiedAtUtc, nextTrack.DurationMs,
-                    forceReanalyze: false, progress: null, cancellationToken: cts.Token)
+                    forceReanalyze: false, progress: null, cancellationToken: token)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -526,8 +551,10 @@ public sealed partial class MainViewModel
             }
             finally
             {
-                Interlocked.CompareExchange(ref _chordPreAnalyzeCts, null, cts);
-                cts.Dispose();
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _chordPreAnalyzeCts, null, cts), cts))
+                {
+                    cts.Dispose();
+                }
             }
         });
     }

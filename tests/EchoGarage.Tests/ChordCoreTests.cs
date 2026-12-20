@@ -278,6 +278,7 @@ public sealed class ChordCoreTests
 
         Assert.Equal(NowPlayingVisualizerKind.FollowGlobal, parsed.Visualization.NowPlayingKind);
         Assert.Equal(NowPlayingVisualizerKind.Spectrum, parsed.Visualization.ResolveNowPlayingKind());
+        Assert.Equal(ChordLayoutMode.MeasureGrid, parsed.Visualization.Chords.LayoutMode);
         Assert.Equal(ChordRomanStyle.JapaneseUppercase, parsed.Visualization.Chords.RomanStyle);
         Assert.Equal(ChordPrimaryLine.ClassicFirst, parsed.Visualization.Chords.PrimaryLine);
         Assert.Equal(ChordMirrorPreset.ChinaMirror, parsed.ChordEngine.MirrorPreset);
@@ -290,12 +291,148 @@ public sealed class ChordCoreTests
 
         // 非法枚举与越界值被 Normalize 兜底
         parsed.Visualization.NowPlayingKind = (NowPlayingVisualizerKind)99;
+        parsed.Visualization.Chords.LayoutMode = (ChordLayoutMode)99;
         parsed.ChordEngine.MirrorPreset = (ChordMirrorPreset)99;
         parsed.ChordEngine.IdleUnloadSeconds = -50;
         VisualizationSettings.Normalize(parsed.Visualization);
         ChordEngineSettings.Normalize(parsed.ChordEngine);
         Assert.Equal(NowPlayingVisualizerKind.FollowGlobal, parsed.Visualization.NowPlayingKind);
+        Assert.Equal(ChordLayoutMode.MeasureGrid, parsed.Visualization.Chords.LayoutMode);
         Assert.Equal(ChordMirrorPreset.ChinaMirror, parsed.ChordEngine.MirrorPreset);
         Assert.Equal(0, parsed.ChordEngine.IdleUnloadSeconds);
+    }
+
+    // =====================================================================
+    // Passing Diminished Degrees & ChordMeasureGridBuilder (Section Alignment)
+    // =====================================================================
+
+    [Theory]
+    [InlineData("C#:dim7", "C:major", "#Idim7")]
+    [InlineData("D#:dim7", "C:major", "#IIdim7")]
+    [InlineData("F#:dim7", "C:major", "#IVdim7")]
+    [InlineData("G#:dim7", "C:major", "#Vdim7")]
+    [InlineData("Db:maj7", "C:major", "♭IImaj7")]
+    [InlineData("Eb:maj7", "C:major", "♭IIImaj7")]
+    public void RomanFormatter_PassingDiminishedVsBorrowedFlats_SpelledMusically(
+        string symbol, string keyText, string expected)
+    {
+        var key = ChordKeyHelper.TryParse(keyText);
+        Assert.Equal(expected, ChordRomanNumeralFormatter.Format(symbol, key, ChordRomanStyle.JapaneseUppercase));
+    }
+
+    [Fact]
+    public void MeasureGridBuilder_AlignsSectionsAndModulationsToRowStarts_HandlesAnacrusisAndContinuations()
+    {
+        // 500ms 弱起 + 6 个 2000ms 小节：Intro (Bars 1-2), Verse 1 (Bars 3-4), Chorus (Bars 5-6, 转调 D♭)
+        var state = new ChordDisplayState(
+            HasAnalysis: true,
+            IsFromCache: true,
+            Chords:
+            [
+                new(0, 500, "N"),
+                new(500, 1500, "F:maj7"),
+                new(1500, 2500, "G:maj"),
+                new(2500, 5000, "A:min7"), // 跨 Bar 2 延续到 Bar 3 的前 500ms
+                new(5000, 6500, "E:7/3"),
+                new(6500, 8500, "D:min7"),
+                new(8500, 10500, "Gb:maj7"),
+                new(10500, 12500, "Db:maj7")
+            ],
+            KeySegments:
+            [
+                new(0, 8500, "A:minor"),
+                new(8500, 12500, "Db:major")
+            ],
+            Downbeats:
+            [
+                new(500, 4, 4),
+                new(2500, 4, 4),
+                new(4500, 4, 4),
+                new(6500, 4, 4),
+                new(8500, 4, 4),
+                new(10500, 4, 4)
+            ],
+            ManualKeyOverride: null,
+            EngineId: "sheetsage2-bf16",
+            Sections:
+            [
+                new(520, 4480, "intro"),   // 稍偏离强拍，应吸附到 Bar 0/1
+                new(4530, 8480, "verse"),  // 吸附到 Bar 3 (4500ms)
+                new(8510, 12500, "chorus") // 吸附到 Bar 5 (8500ms) 且触发转调
+            ]);
+
+        var grid = ChordMeasureGridBuilder.Build(state, new ChordDisplaySettings());
+        Assert.True(grid.HasStructureSections);
+        Assert.Equal(3, grid.Sections.Count);
+
+        // 第一段：弱起 + Bar 1 + Bar 2，带初始 Key 徽章
+        var intro = grid.Sections[0];
+        Assert.Equal("前奏 · Intro", intro.DisplayLabel);
+        Assert.False(intro.IsModulation);
+        Assert.Contains("A Minor", intro.KeyBadgeText);
+        Assert.Equal(3, intro.Measures.Count);
+        Assert.True(intro.Measures[0].IsAnacrusis);
+        Assert.Equal(0, intro.Measures[0].BarNumber);
+        Assert.Equal(1, intro.Measures[1].BarNumber);
+        Assert.True(intro.Measures[1].ShowTimeSignature);
+
+        // 第二段：主歌首小节（Bar 3）严格在新段第 0 位，且延续和弦 Am7 标记 IsContinuation = true
+        var verse = grid.Sections[1];
+        Assert.Equal("主歌 · Verse", verse.DisplayLabel);
+        Assert.Equal(3, verse.Measures[0].BarNumber);
+        Assert.Equal(2, verse.Measures[0].Slots.Count);
+        Assert.True(verse.Measures[0].Slots[0].IsContinuation);
+        Assert.Equal("Am7", verse.Measures[0].Slots[0].ClassicText);
+        Assert.Equal("VIm7", verse.Measures[0].Slots[0].RomanText);
+        Assert.Equal("E7/G#", verse.Measures[0].Slots[1].ClassicText);
+        Assert.Equal("III7/#V", verse.Measures[0].Slots[1].RomanText);
+
+        // 第三段：副歌 + 升半音转调徽章
+        var chorus = grid.Sections[2];
+        Assert.Equal("副歌 · Chorus", chorus.DisplayLabel);
+        Assert.True(chorus.IsModulation);
+        Assert.Contains("+1", chorus.KeyBadgeText);
+        Assert.Equal(5, chorus.Measures[0].BarNumber);
+        Assert.Equal("G♭maj7", chorus.Measures[0].Slots[0].ClassicText);
+        Assert.Equal("IVmaj7", chorus.Measures[0].Slots[0].RomanText);
+
+        // 二分定位小节索引
+        Assert.Equal(0, ChordMeasureGridBuilder.FindMeasureIndexAt(grid.AllMeasures, 200));
+        Assert.Equal(3, ChordMeasureGridBuilder.FindMeasureIndexAt(grid.AllMeasures, 5200));
+        Assert.Equal(5, ChordMeasureGridBuilder.FindMeasureIndexAt(grid.AllMeasures, 9000));
+    }
+
+    [Fact]
+    public void MeasureGridBuilder_NumbersRepeatedSectionsAndFallsBackWithoutDownbeats()
+    {
+        var state = new ChordDisplayState(
+            HasAnalysis: true,
+            IsFromCache: true,
+            Chords:
+            [
+                new(0, 2000, "C:maj"),
+                new(2000, 4000, "G:maj"),
+                new(4000, 6000, "A:min"),
+                new(6000, 8000, "F:maj")
+            ],
+            KeySegments: [new(0, 8000, "C:major")],
+            Downbeats: [],
+            ManualKeyOverride: null,
+            EngineId: "sheetsage2-bf16",
+            Sections:
+            [
+                new(0, 2000, "verse"),
+                new(2000, 4000, "chorus"),
+                new(4000, 6000, "verse"),
+                new(6000, 8000, "chorus")
+            ]);
+
+        var grid = ChordMeasureGridBuilder.Build(state, new ChordDisplaySettings());
+        Assert.Equal(4, grid.AllMeasures.Count);
+        Assert.Equal(4, grid.Sections.Count);
+        Assert.Equal("主歌 · Verse 1", grid.Sections[0].DisplayLabel);
+        Assert.Equal("副歌 · Chorus 1", grid.Sections[1].DisplayLabel);
+        Assert.Equal("主歌 · Verse 2", grid.Sections[2].DisplayLabel);
+        Assert.Equal("副歌 · Chorus 2", grid.Sections[3].DisplayLabel);
     }
 }

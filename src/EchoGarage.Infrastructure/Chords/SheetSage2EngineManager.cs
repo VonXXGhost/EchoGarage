@@ -20,7 +20,7 @@ namespace EchoGarage.Infrastructure.Chords;
 public sealed partial class SheetSage2EngineManager : IChordEngineManager
 {
     public const string EngineId = "sheetsage2-bf16";
-    public const int EngineVersion = 1;
+    public const int EngineVersion = 2;
     public const string DisplayName = "SheetSage2 (MERT-v2 · BF16 高精度)";
     public const long MinimumFreeSpaceBytes = 8L * 1024 * 1024 * 1024; // 首次完整安装 8 GB 临时余量
     public const long MinimumResumeFreeSpaceBytes = 5L * 1024 * 1024 * 1024; // 跳过 .venv 重建直达步骤 4 时需 5 GB 余量

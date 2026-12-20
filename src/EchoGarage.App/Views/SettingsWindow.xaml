@@ -432,6 +432,20 @@
                                     <ColumnDefinition Width="100" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="显示布局" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <ComboBox x:Name="ChordLayoutModeBox" Grid.Column="1" Width="340" HorizontalAlignment="Left"
+                                          SelectionChanged="OnChordDisplayComboChanged">
+                                    <ComboBoxItem Content="多行小节网格（段落首小节左对齐，默认）" Tag="MeasureGrid" />
+                                    <ComboBoxItem Content="单行横向滚动时间轴（左侧当前焦点卡）" Tag="Timeline" />
+                                </ComboBox>
+                            </Grid>
+
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="100" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="主行显示" VerticalAlignment="Center"
                                            Foreground="{DynamicResource TextSecondaryBrush}" />
                                 <ComboBox x:Name="ChordPrimaryLineBox" Grid.Column="1" Width="220" HorizontalAlignment="Left"

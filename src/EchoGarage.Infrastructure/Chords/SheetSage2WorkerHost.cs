@@ -161,6 +161,7 @@ public sealed class SheetSage2WorkerHost : IDisposable
                     var chords = ParseChords(root);
                     var keys = ParseKeys(root);
                     var downbeats = ParseDownbeats(root);
+                    var sections = ParseSections(root);
                     stopwatch.Stop();
 
                     ScheduleIdleUnloadIfNeeded();
@@ -171,7 +172,8 @@ public sealed class SheetSage2WorkerHost : IDisposable
                         SheetSage2EngineManager.EngineId,
                         SheetSage2EngineManager.EngineVersion,
                         device,
-                        stopwatch.Elapsed);
+                        stopwatch.Elapsed,
+                        sections);
                 }
             }
         }
@@ -424,6 +426,25 @@ public sealed class SheetSage2WorkerHost : IDisposable
                 }
             }
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Best effort.
+            }
+
+            proc.Dispose();
+            throw new ChordAnalysisException(
+                null,
+                "和弦引擎启动超时（45 秒内未就绪），请尝试在设置页「验证引擎」确认环境正常。");
+        }
         catch
         {
             try
@@ -612,6 +633,33 @@ public sealed class SheetSage2WorkerHost : IDisposable
                 if (timeMs >= 0)
                 {
                     list.Add(new DownbeatMarker(timeMs, num, den));
+                }
+            }
+        }
+
+        return list;
+    }
+
+    private static IReadOnlyList<StructureSegment> ParseSections(JsonElement root)
+    {
+        if (!root.TryGetProperty("sections", out var arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var list = new List<StructureSegment>(arr.GetArrayLength());
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.TryGetProperty("s", out var s) &&
+                item.TryGetProperty("e", out var e) &&
+                item.TryGetProperty("l", out var l))
+            {
+                var start = s.GetInt64();
+                var end = e.GetInt64();
+                var label = l.GetString();
+                if (end > start && !string.IsNullOrWhiteSpace(label))
+                {
+                    list.Add(new StructureSegment(start, end, label.Trim()));
                 }
             }
         }

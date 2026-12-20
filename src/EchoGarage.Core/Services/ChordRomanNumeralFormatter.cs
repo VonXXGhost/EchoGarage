@@ -65,9 +65,11 @@ public static class ChordRomanNumeralFormatter
         var (accidental, upperNumeral) = delta switch
         {
             0 => (string.Empty, "I"),
-            1 => ("♭", "II"),
+            // 经过减七和弦（如 C → C#dim7 → Dm7）用 #I，那不勒斯 / 降二代用 ♭II。
+            1 => isDimOrHalfDim ? ("#", "I") : ("♭", "II"),
             2 => (string.Empty, "II"),
-            3 => ("♭", "III"),
+            // 经过减七和弦（如 Dm7 → D#dim7 → Em7）用 #II，借用降三大和弦用 ♭III。
+            3 => isDimOrHalfDim ? ("#", "II") : ("♭", "III"),
             4 => (string.Empty, "III"),
             5 => (string.Empty, "IV"),
             // 三全音：减/半减/小七（J-Pop 经典 #IVm7b5 / #IVdim7）用 #IV，大三/属七三全音替代用 ♭V。

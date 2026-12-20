@@ -342,39 +342,73 @@ internal static class Diagnostics
         }
     }
 
-    /// <summary>生成一组包含七和弦、斜杠低音转位、真实小节线与升半音转调的演示和弦状态（供 --chords 与 --screenshot-all 验证界面渲染）。</summary>
+    /// <summary>生成一组包含弱起、段落对齐（前奏/主歌/副歌）、快拍经过和弦、跨小节延续、斜杠低音转位与升半音转调的演示和弦状态（供 --chords 与 --screenshot-all 验证）。</summary>
     internal static ChordDisplayState CreateDemoChordDisplayState()
     {
+        // 每小节 1600 ms（150 BPM，4/4 拍），曲首 600 ms 弱起
+        const long pickup = 600;
+        const long bar = 1600;
+        static long T(int barIdx, double beatOffset = 0) => pickup + barIdx * bar + (long)Math.Round(beatOffset * (bar / 4.0));
+
         var chords = new List<ChordEvent>
         {
-            new(0, 1800, "F:maj7"),
-            new(1800, 3600, "G:maj/3"),
-            new(3600, 5400, "E:min7"),
-            new(5400, 7200, "A:min7"),
-            new(7200, 9000, "D:min7"),
-            new(9000, 10800, "F:maj/2"),
-            new(10800, 12600, "C:maj7"),
-            new(12600, 14400, "F#:hdim7"),
-            new(14400, 16200, "E:7/3"),
-            new(16200, 18000, "A:min/b7"),
-            // 转调至 D♭ Major (+1 半音)
-            new(18000, 19800, "Gb:maj7"),
-            new(19800, 21600, "Ab:maj/3"),
-            new(21600, 23400, "F:min7"),
-            new(23400, 25200, "Bb:min7"),
-            new(25200, 27000, "Eb:min7"),
-            new(27000, 28800, "Gb:maj/2"),
-            new(28800, 32400, "Db:maj7")
+            // 弱起
+            new(0, pickup, "N"),
+            // 前奏 · Intro（4 小节：Bars 1-4，A Minor / C 基准）
+            new(T(0, 0), T(0, 2), "F:maj7"),
+            new(T(0, 2), T(1, 0), "G:maj"),
+            new(T(1, 0), T(1, 2), "E:min7"),
+            new(T(1, 2), T(2, 0), "A:min7"),
+            new(T(2, 0), T(2, 2), "D:min7"),
+            new(T(2, 2), T(3, 0), "F:maj/2"),
+            new(T(3, 0), T(3, 2), "C:maj7"),
+            new(T(3, 2), T(4, 0), "E:7/3"),
+            // 主歌 · Verse（6 小节：Bars 5-10，含延续和弦与快拍经过和弦）
+            new(T(4, 0), T(5, 1), "A:min7"), // 跨至 Bar 6 第 1 拍（展示 (Am7) 延续括号）
+            new(T(5, 1), T(5, 2), "G:maj/5"),
+            new(T(5, 2), T(6, 0), "E:7/3"),
+            new(T(6, 0), T(6, 2), "F:maj6"),
+            new(T(6, 2), T(7, 0), "C:maj(9)/3"),
+            new(T(7, 0), T(7, 2), "D:min7"),
+            new(T(7, 2), T(8, 0), "G:sus4(b7)"),
+            new(T(8, 0), T(8, 2), "F#:hdim7"),
+            new(T(8, 2), T(9, 0), "E:7/3"),
+            new(T(9, 0), T(9, 2), "A:min/b7"),
+            new(T(9, 2), T(10, 0), "G#:dim7"),
+            // 副歌 · Chorus（8 小节：Bars 11-18，升半音转调至 D♭ Major (+1)）
+            new(T(10, 0), T(10, 2), "Gb:maj7"),
+            new(T(10, 2), T(11, 0), "Ab:maj/3"),
+            new(T(11, 0), T(11, 2), "F:min7"),
+            new(T(11, 2), T(12, 0), "Bb:min7"),
+            new(T(12, 0), T(12, 2), "Eb:min7"),
+            new(T(12, 2), T(13, 0), "Gb:maj/2"),
+            new(T(13, 0), T(14, 0), "Db:maj7"),
+            new(T(14, 0), T(14, 2), "Gb:maj7"),
+            new(T(14, 2), T(15, 0), "Ab:maj"),
+            new(T(15, 0), T(15, 2), "F:7/3"),
+            new(T(15, 2), T(16, 0), "Bb:min7"),
+            new(T(16, 0), T(16, 2), "Eb:min7"),
+            new(T(16, 2), T(17, 0), "Ab:7"),
+            new(T(17, 0), T(18, 0), "Db:maj7")
         };
+
         var keys = new List<KeySegment>
         {
-            new(0, 18000, "A:minor"),
-            new(18000, 36000, "Db:major")
+            new(0, T(10, 0), "A:minor"),
+            new(T(10, 0), T(18, 0), "Db:major")
         };
-        var downbeats = new List<DownbeatMarker>();
-        for (long t = 0; t <= 32400; t += 1800)
+
+        var sections = new List<StructureSegment>
         {
-            downbeats.Add(new DownbeatMarker(t, 4, 4));
+            new(0, T(4, 0), "intro"),
+            new(T(4, 0), T(10, 0), "verse"),
+            new(T(10, 0), T(18, 0), "chorus")
+        };
+
+        var downbeats = new List<DownbeatMarker>();
+        for (var i = 0; i < 18; i++)
+        {
+            downbeats.Add(new DownbeatMarker(T(i, 0), 4, 4));
         }
 
         return new ChordDisplayState(
@@ -385,6 +419,7 @@ internal static class Diagnostics
             Downbeats: downbeats,
             ManualKeyOverride: null,
             EngineId: "sheetsage2-bf16",
-            DeviceDescription: "Demo");
+            DeviceDescription: "Demo",
+            Sections: sections);
     }
 }

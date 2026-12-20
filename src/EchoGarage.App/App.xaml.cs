@@ -187,8 +187,16 @@ public partial class App : Application
                     window.ViewModel.ApplyDiagnosticChordState(Diagnostics.CreateDemoChordDisplayState());
                 }
 
-                window.ViewModel.SeekForDiagnostics(14.8);
-                await Task.Delay(500);
+                window.ViewModel.SeekForDiagnostics(11.0);
+                await Task.Delay(250);
+                window.NowPlayingChordTimeline.ResetRenderStatistics();
+                await Task.Delay(1500);
+                var chordView = window.NowPlayingChordTimeline;
+                Host.Logger.Info(
+                    $"ChordView diagnostic: layout={window.ViewModel.Settings.Visualization.Chords.LayoutMode} " +
+                    $"measured={chordView.MeasuredSeconds:F2}s frames={chordView.RenderedFrames} " +
+                    $"fps={chordView.RenderedFramesPerSecond:F1} ticks={chordView.RenderingTicks} " +
+                    $"renderAvg={chordView.AverageRenderMilliseconds:F3} ms renderMax={chordView.MaxRenderMilliseconds:F3} ms");
                 window.SaveScreenshot(chordScreenshot);
                 window.ViewModel.Settings.Visualization.NowPlayingKind = prevKind;
             }

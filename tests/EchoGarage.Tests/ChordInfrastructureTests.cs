@@ -75,7 +75,7 @@ public sealed class ChordInfrastructureTests : IDisposable
         await using (var verCmd = check.CreateCommand())
         {
             verCmd.CommandText = "PRAGMA user_version;";
-            Assert.Equal(9L, Convert.ToInt64(await verCmd.ExecuteScalarAsync()));
+            Assert.Equal(10L, Convert.ToInt64(await verCmd.ExecuteScalarAsync()));
         }
 
         await using (var tblCmd = check.CreateCommand())
@@ -84,11 +84,67 @@ public sealed class ChordInfrastructureTests : IDisposable
             Assert.Equal("track_chord_cache", await tblCmd.ExecuteScalarAsync());
         }
 
+        await using (var colCmd = check.CreateCommand())
+        {
+            colCmd.CommandText = "SELECT COUNT(*) FROM pragma_table_info('track_chord_cache') WHERE name='SectionsJson';";
+            Assert.Equal(1L, Convert.ToInt64(await colCmd.ExecuteScalarAsync()));
+        }
+
         await using (var trackCmd = check.CreateCommand())
         {
             trackCmd.CommandText = "SELECT Title FROM tracks WHERE Path='demo/track01.flac';";
             Assert.Equal("Demo Track 01", await trackCmd.ExecuteScalarAsync());
         }
+    }
+
+    [Fact]
+    public async Task Database_MigratesVersion9ToVersion10_AddsSectionsColumnAndPreservesManualKey()
+    {
+        var paths = new AppPaths(_workspace.Combine("migrate-v9"));
+        paths.EnsureCreated();
+        var connStr = new SqliteConnectionStringBuilder
+        {
+            DataSource = paths.DatabaseFile,
+            Mode = SqliteOpenMode.ReadWriteCreate
+        }.ToString();
+
+        var samplePath = PathUtil.Normalize(_workspace.Combine("Demo Album A", "Demo Track 01.flac"));
+        await using (var conn = new SqliteConnection(connStr))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE track_chord_cache (
+                    Path              TEXT PRIMARY KEY COLLATE NOCASE,
+                    FileSize          INTEGER NOT NULL DEFAULT 0,
+                    ModifiedAtUtc     TEXT NOT NULL,
+                    DurationMs        INTEGER NOT NULL DEFAULT 0,
+                    EngineId          TEXT NOT NULL DEFAULT '',
+                    EngineVersion     INTEGER NOT NULL DEFAULT 0,
+                    ChordsJson        TEXT NULL,
+                    KeySegmentsJson   TEXT NULL,
+                    DownbeatsJson     TEXT NULL,
+                    ManualKeyOverride TEXT NULL,
+                    UpdatedAtUtc      TEXT NOT NULL
+                );
+                INSERT INTO track_chord_cache
+                    (Path, FileSize, ModifiedAtUtc, DurationMs, EngineId, EngineVersion, ChordsJson, KeySegmentsJson, ManualKeyOverride, UpdatedAtUtc)
+                VALUES
+                    (@p, 1000, '2026-12-19T00:00:00Z', 180000, 'sheetsage2-bf16', 1, '[]', '[]', 'D:major', '2026-12-19T00:00:00Z');
+                PRAGMA user_version = 9;
+                """;
+            cmd.Parameters.AddWithValue("@p", samplePath);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var db = new SqliteDatabase(paths, new FileLogger(paths));
+        await db.InitializeAsync();
+        var cache = new SqliteChordCache(db, new FileLogger(paths));
+
+        var loaded = await cache.TryGetAsync(samplePath);
+        Assert.NotNull(loaded);
+        Assert.Equal("D:major", loaded.ManualKeyOverride);
+        Assert.Empty(loaded.Sections);
     }
 
     [Fact]
@@ -105,10 +161,11 @@ public sealed class ChordInfrastructureTests : IDisposable
             ModifiedAtUtc = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc),
             DurationMs = 240_000,
             EngineId = "sheetsage2-bf16",
-            EngineVersion = 1,
+            EngineVersion = 2,
             Chords = [new(0, 2000, "F:maj7"), new(2000, 4000, "G:maj/3")],
             KeySegments = [new(0, 240_000, "A:minor")],
             Downbeats = [new(0, 4, 4), new(2000, 4, 4)],
+            Sections = [new(0, 2000, "intro"), new(2000, 4000, "verse")],
             ManualKeyOverride = "Eb:major",
             UpdatedAtUtc = DateTime.UtcNow
         });
@@ -120,7 +177,7 @@ public sealed class ChordInfrastructureTests : IDisposable
             ModifiedAtUtc = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc),
             DurationMs = 180_000,
             EngineId = "sheetsage2-bf16",
-            EngineVersion = 1,
+            EngineVersion = 2,
             Chords = [new(0, 2000, "C:maj")],
             KeySegments = [new(0, 180_000, "C:major")],
             Downbeats = [],
@@ -133,6 +190,8 @@ public sealed class ChordInfrastructureTests : IDisposable
         Assert.Equal("G:maj/3", loaded.Chords[1].Symbol);
         Assert.Single(loaded.KeySegments);
         Assert.Equal(2, loaded.Downbeats.Count);
+        Assert.Equal(2, loaded.Sections.Count);
+        Assert.Equal("verse", loaded.Sections[1].Label);
         Assert.Equal("Eb:major", loaded.ManualKeyOverride);
 
         var statsBefore = await _chordCache.GetStatsAsync();
@@ -148,6 +207,7 @@ public sealed class ChordInfrastructureTests : IDisposable
         var p1AfterClear = await _chordCache.TryGetAsync(p1);
         Assert.NotNull(p1AfterClear);
         Assert.Empty(p1AfterClear.Chords);
+        Assert.Empty(p1AfterClear.Sections);
         Assert.Equal("Eb:major", p1AfterClear.ManualKeyOverride);
 
         // 文件移动同步迁移路径
@@ -283,7 +343,8 @@ public sealed class ChordInfrastructureTests : IDisposable
                         "device": "MockCUDA RTX 3060",
                         "chords": [{"s": 0, "e": 2000, "c": "F:maj7"}, {"s": 2000, "e": 4000, "c": "G:maj/3"}],
                         "keys": [{"s": 0, "e": 4000, "k": "A:minor"}],
-                        "downbeats": [{"t": 0, "n": 4, "d": 4}, {"t": 2000, "n": 4, "d": 4}]
+                        "downbeats": [{"t": 0, "n": 4, "d": 4}, {"t": 2000, "n": 4, "d": 4}],
+                        "sections": [{"s": 0, "e": 2000, "l": "intro"}, {"s": 2000, "e": 4000, "l": "chorus"}]
                     }) + "\n")
                     sys.stdout.flush()
             """);
@@ -311,6 +372,9 @@ public sealed class ChordInfrastructureTests : IDisposable
         Assert.Single(result.KeySegments);
         Assert.Equal("A:minor", result.KeySegments[0].Key);
         Assert.Equal(2, result.Downbeats.Count);
+        Assert.NotNull(result.Sections);
+        Assert.Equal(2, result.Sections!.Count);
+        Assert.Equal("chorus", result.Sections[1].Label);
         Assert.Contains(progressStages, s => s.Contains("mock decoding"));
 
         await host.UnloadAsync();
@@ -400,7 +464,7 @@ public sealed class ChordInfrastructureTests : IDisposable
     {
         public int Calls { get; private set; }
         public string EngineId => "sheetsage2-bf16";
-        public int EngineVersion => 1;
+        public int EngineVersion => 2;
 
         public Task<ChordAnalysisResult> AnalyzeAsync(
             string filePath,
@@ -416,7 +480,8 @@ public sealed class ChordInfrastructureTests : IDisposable
                 EngineId: EngineId,
                 EngineVersion: EngineVersion,
                 DeviceDescription: "FakeGPU",
-                Elapsed: TimeSpan.FromMilliseconds(120)));
+                Elapsed: TimeSpan.FromMilliseconds(120),
+                Sections: [new(0, 4000, "intro")]));
         }
 
         public Task UnloadRuntimeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;

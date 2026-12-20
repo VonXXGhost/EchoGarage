@@ -31,7 +31,7 @@ public sealed class SqliteChordCache : IChordCache
         await using var connection = await _database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var row = await connection.QuerySingleOrDefaultAsync<ChordCacheRow>(new CommandDefinition("""
             SELECT Path, FileSize, ModifiedAtUtc, DurationMs, EngineId, EngineVersion,
-                   ChordsJson, KeySegmentsJson, DownbeatsJson, ManualKeyOverride, UpdatedAtUtc
+                   ChordsJson, KeySegmentsJson, DownbeatsJson, SectionsJson, ManualKeyOverride, UpdatedAtUtc
             FROM track_chord_cache
             WHERE Path = @normalized;
             """, new { normalized }, cancellationToken: cancellationToken)).ConfigureAwait(false);
@@ -48,16 +48,19 @@ public sealed class SqliteChordCache : IChordCache
         var downbeatsJson = entry.Downbeats is { Count: > 0 }
             ? JsonSerializer.Serialize(entry.Downbeats, JsonDefaults.Options)
             : null;
+        var sectionsJson = entry.Sections is { Count: > 0 }
+            ? JsonSerializer.Serialize(entry.Sections, JsonDefaults.Options)
+            : null;
         var updatedAt = entry.UpdatedAtUtc == default ? DateTime.UtcNow : entry.UpdatedAtUtc;
 
         await using var connection = await _database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await connection.ExecuteAsync(new CommandDefinition("""
             INSERT INTO track_chord_cache (
                 Path, FileSize, ModifiedAtUtc, DurationMs, EngineId, EngineVersion,
-                ChordsJson, KeySegmentsJson, DownbeatsJson, ManualKeyOverride, UpdatedAtUtc)
+                ChordsJson, KeySegmentsJson, DownbeatsJson, SectionsJson, ManualKeyOverride, UpdatedAtUtc)
             VALUES (
                 @Path, @FileSize, @ModifiedAtUtc, @DurationMs, @EngineId, @EngineVersion,
-                @ChordsJson, @KeySegmentsJson, @DownbeatsJson, @ManualKeyOverride, @UpdatedAtUtc)
+                @ChordsJson, @KeySegmentsJson, @DownbeatsJson, @SectionsJson, @ManualKeyOverride, @UpdatedAtUtc)
             ON CONFLICT(Path) DO UPDATE SET
                 FileSize = excluded.FileSize,
                 ModifiedAtUtc = excluded.ModifiedAtUtc,
@@ -67,6 +70,7 @@ public sealed class SqliteChordCache : IChordCache
                 ChordsJson = excluded.ChordsJson,
                 KeySegmentsJson = excluded.KeySegmentsJson,
                 DownbeatsJson = excluded.DownbeatsJson,
+                SectionsJson = excluded.SectionsJson,
                 UpdatedAtUtc = excluded.UpdatedAtUtc;
             """, new
         {
@@ -79,6 +83,7 @@ public sealed class SqliteChordCache : IChordCache
             ChordsJson = chordsJson,
             KeySegmentsJson = keysJson,
             DownbeatsJson = downbeatsJson,
+            SectionsJson = sectionsJson,
             entry.ManualKeyOverride,
             UpdatedAtUtc = updatedAt
         }, cancellationToken: cancellationToken)).ConfigureAwait(false);
@@ -232,6 +237,7 @@ public sealed class SqliteChordCache : IChordCache
                     ChordsJson = NULL,
                     KeySegmentsJson = NULL,
                     DownbeatsJson = NULL,
+                    SectionsJson = NULL,
                     UpdatedAtUtc = @now
                 WHERE ManualKeyOverride IS NOT NULL AND ChordsJson IS NOT NULL;
                 """, new { now = DateTime.UtcNow }, tx, cancellationToken: cancellationToken)).ConfigureAwait(false);
@@ -266,6 +272,7 @@ public sealed class SqliteChordCache : IChordCache
         public string? ChordsJson { get; set; }
         public string? KeySegmentsJson { get; set; }
         public string? DownbeatsJson { get; set; }
+        public string? SectionsJson { get; set; }
         public string? ManualKeyOverride { get; set; }
         public DateTime UpdatedAtUtc { get; set; }
 
@@ -282,6 +289,7 @@ public sealed class SqliteChordCache : IChordCache
                 Chords = DeserializeList<ChordEvent>(ChordsJson),
                 KeySegments = DeserializeList<KeySegment>(KeySegmentsJson),
                 Downbeats = DeserializeList<DownbeatMarker>(DownbeatsJson),
+                Sections = DeserializeList<StructureSegment>(SectionsJson),
                 ManualKeyOverride = string.IsNullOrWhiteSpace(ManualKeyOverride) ? null : ManualKeyOverride.Trim(),
                 UpdatedAtUtc = UpdatedAtUtc
             };

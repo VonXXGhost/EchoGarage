@@ -1756,6 +1756,12 @@
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                         <StackPanel Orientation="Horizontal" Margin="0,0,8,0"
                                                     Visibility="{Binding ShowChordTimelineState, Converter={StaticResource BoolToVisibility}}">
+                                            <Button Content="{Binding ChordLayoutToggleText}"
+                                                    Style="{StaticResource FlatButton}"
+                                                    Padding="7,2" FontSize="11" Margin="0,0,4,0"
+                                                    ToolTip="切换多行小节网格（ChordTube 风格）与单行横向滚动时间轴"
+                                                    Command="{Binding ToggleChordLayoutModeCommand}"
+                                                    AutomationProperties.AutomationId="NowPlayingChordLayoutToggle" />
                                             <Button Content="{Binding ChordSimplifiedToggleText}"
                                                     Style="{StaticResource FlatButton}"
                                                     Padding="7,2" FontSize="11" Margin="0,0,4,0"
@@ -1833,6 +1839,7 @@
                                                                 ChordState="{Binding NowPlayingChordState}"
                                                                 DisplaySettings="{Binding ChordDisplaySettingsSnapshot}"
                                                                 PositionSeconds="{Binding PositionSeconds}"
+                                                                LivePositionProvider="{Binding LivePlaybackPositionProvider}"
                                                                 IsPlaying="{Binding IsPlaying}"
                                                                 FrameRateLimit="{Binding VisualizerFrameRateLimit}"
                                                                 SeekRequested="OnNowPlayingChordSeekRequested"

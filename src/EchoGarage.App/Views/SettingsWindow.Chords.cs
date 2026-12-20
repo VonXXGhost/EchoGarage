@@ -55,6 +55,7 @@ public partial class SettingsWindow
         {
             var display = ChordDisplaySettings.Normalize(_host.Settings.Current.Visualization.Chords);
             _host.Settings.Current.Visualization.Chords = display;
+            SelectComboTag(ChordLayoutModeBox, display.LayoutMode.ToString());
             SelectComboTag(ChordPrimaryLineBox, display.PrimaryLine.ToString());
             SelectComboTag(ChordRomanStyleBox, display.RomanStyle.ToString());
             SelectComboTag(ChordDetailBox, display.Simplified ? "Simplified" : "Full");
@@ -128,6 +129,7 @@ public partial class SettingsWindow
         }
 
         var display = _host.Settings.Current.Visualization.Chords;
+        display.LayoutMode = ReadEnumTag(ChordLayoutModeBox, ChordLayoutMode.MeasureGrid);
         display.PrimaryLine = ReadEnumTag(ChordPrimaryLineBox, ChordPrimaryLine.ClassicFirst);
         display.RomanStyle = ReadEnumTag(ChordRomanStyleBox, ChordRomanStyle.JapaneseUppercase);
         display.Simplified = string.Equals((ChordDetailBox.SelectedItem as ComboBoxItem)?.Tag as string, "Simplified", StringComparison.OrdinalIgnoreCase);

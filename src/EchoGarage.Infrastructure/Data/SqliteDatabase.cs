@@ -101,6 +101,12 @@ public sealed class SqliteDatabase
         if (version < 9)
         {
             await MigrateToVersion9Async(connection, cancellationToken);
+            version = 9;
+        }
+
+        if (version < 10)
+        {
+            await MigrateToVersion10Async(connection, cancellationToken);
         }
 
         await connection.ExecuteAsync(new CommandDefinition("PRAGMA optimize;", cancellationToken: cancellationToken));
@@ -353,6 +359,19 @@ public sealed class SqliteDatabase
             """, transaction: transaction, cancellationToken: cancellationToken));
         await transaction.CommitAsync(cancellationToken);
         _logger.Info("SQLite schema migrated to version 9 (track_chord_cache).");
+    }
+
+    private async Task MigrateToVersion10Async(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        // ADR-039 修订提案：补充曲式段落（SectionsJson，来自 SheetSage2 structure 任务），
+        // 用于多行小节网格按段落严格左对齐首小节。允许为 NULL 兼容旧缓存。
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await connection.ExecuteAsync(new CommandDefinition("""
+            ALTER TABLE track_chord_cache ADD COLUMN SectionsJson TEXT NULL;
+            PRAGMA user_version = 10;
+            """, transaction: transaction, cancellationToken: cancellationToken));
+        await transaction.CommitAsync(cancellationToken);
+        _logger.Info("SQLite schema migrated to version 10 (track_chord_cache.SectionsJson).");
     }
 
     public Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken = default) =>

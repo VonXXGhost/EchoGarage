@@ -82,7 +82,8 @@ public sealed class ChordService : IChordService
             KeySegments: entry.KeySegments,
             Downbeats: entry.Downbeats,
             ManualKeyOverride: entry.ManualKeyOverride,
-            EngineId: entry.EngineId);
+            EngineId: entry.EngineId,
+            Sections: entry.Sections);
     }
 
     public async Task<ChordDisplayState> AnalyzeAsync(
@@ -115,6 +116,7 @@ public sealed class ChordService : IChordService
             durationMs = result.Chords[^1].EndMs;
         }
 
+        var sections = result.Sections ?? [];
         var entry = new ChordCacheEntry
         {
             Path = PathUtil.Normalize(filePath),
@@ -126,6 +128,7 @@ public sealed class ChordService : IChordService
             Chords = result.Chords,
             KeySegments = result.KeySegments,
             Downbeats = result.Downbeats,
+            Sections = sections,
             ManualKeyOverride = existing?.ManualKeyOverride,
             UpdatedAtUtc = DateTime.UtcNow
         };
@@ -133,7 +136,7 @@ public sealed class ChordService : IChordService
         await _cache.SaveAnalysisAsync(entry, cancellationToken).ConfigureAwait(false);
         _logger.Info(
             $"Chord analysis cached: path={filePath}, chords={result.Chords.Count}, keys={result.KeySegments.Count}, " +
-            $"downbeats={result.Downbeats.Count}, device={result.DeviceDescription}, elapsed={result.Elapsed.TotalSeconds:0.0}s");
+            $"downbeats={result.Downbeats.Count}, sections={sections.Count}, device={result.DeviceDescription}, elapsed={result.Elapsed.TotalSeconds:0.0}s");
 
         return new ChordDisplayState(
             HasAnalysis: true,
@@ -144,7 +147,8 @@ public sealed class ChordService : IChordService
             ManualKeyOverride: entry.ManualKeyOverride,
             EngineId: result.EngineId,
             DeviceDescription: result.DeviceDescription,
-            Elapsed: result.Elapsed);
+            Elapsed: result.Elapsed,
+            Sections: sections);
     }
 
     public async Task<ChordDisplayState> SaveManualKeyAsync(
