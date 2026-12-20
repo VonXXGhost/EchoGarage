@@ -1,6 +1,6 @@
-# ADR-039：「正在播放」页和弦分析可视化、外置高精度引擎（SheetSage2）一键镜像部署与缓存持久化
+# ADR-039：「正在播放」页和弦分析可视化、外置高精度引擎（Tsumugi-Chords + SheetSage2-Refined）一键镜像部署与缓存持久化
 
-- 状态：Accepted（2026-12-19 owner 批准）
+- 状态：Accepted（2026-12-19 owner 批准；2026-12-20 批准 Rev.2 多行网格与曲式对齐、Rev.3 升级为 `Tsumugi-Chords + SheetSage2-Refined` 62 品质引擎、和弦节拍自动补全缺失 BPM、缓存上限与显存释放挡位）
 - 日期：2026-12-19
 - 目标版本：`v1.1.0`（分支 `feat/chord-visualization`）
 - 关联：
@@ -315,3 +315,39 @@ PRAGMA user_version = 9;
 | **首次未缓存切歌有 ~5–10 s 等待** | 切歌瞬间看不到和弦 | 命中缓存 `< 10 ms` 瞬显；首次分析卡片内显示柔和进度不中断播放；提供可选「自动预分析下一首」与列表右键批量预分析 |
 | **Worker 子进程异常挂起或未退出** | 残留占显存 | Windows Job Object 绑定（主进程崩溃时 OS 自动杀子进程）+ 60 秒空闲超时自动关闭 + `AppHost.Shutdown()` 强制清理 |
 | **极少数无调性 / 实验电子曲目调性抖动** | 罗马数字基准频繁跳变 | 顶栏调性徽标支持一键手动锁定主调，结果受保护持久化于 `ManualKeyOverride` |
+
+---
+
+## 11. 修订记录（2026-12-20 owner 批准：Rev.2 & Rev.3）
+
+### 11.1 Rev.2：多行小节网格、曲式段落对齐与零分配高帧率渲染（SQLite Schema v10）
+
+- **曲式段落与 Schema v10**：`SqliteDatabase` 新增 `PRAGMA user_version = 10` 迁移（`ALTER TABLE track_chord_cache ADD COLUMN SectionsJson TEXT NULL;`），向后兼容旧库并完整保留用户 `ManualKeyOverride`。
+- **默认布局改用多行小节网格（`ChordLayoutMode.MeasureGrid`）**：
+  - `ChordMeasureGridBuilder` 按真实强拍切分小节（支持曲首弱起与中途变拍号），过滤 ≤ 80 ms 跨小节边缘抖动；
+  - 将曲式段落（前奏 / 主歌 / 导歌 / 副歌 / 桥段 / 间奏 / 尾奏）边界吸附至最近强拍，**保证每个曲式段落与每次转调的首小节严格在新行第 1 列左对齐**；跨小节延续和弦以括号弱化显示；
+  - 每行自适应 4 / 3 / 2 小节，支持滚轮与拖拽滚动条自由浏览全曲（含暂停态）与「回到当前」一键恢复跟随；保留 `Timeline` 单行横向滚动模式供切换。
+- **零分配高帧率渲染管线**：接入实时音频时钟 `LivePositionProvider` + `Stopwatch` 平滑锁相环（暂停或播放时钟停滞时立即止步，避免锯齿回弹），移除逐帧 `FormattedText` / `Pen` / `PushOpacity` 分配并烘焙静态小节网格 `DrawingGroup`，稳态绘制耗时降至亚毫秒级。
+- **经过减七和弦级数拼写**：补充 `#Idim7` / `#IIdim7` / `#IVdim7` / `#Vdim7` 经过减七与借用降音级（`♭II` / `♭III` / `♭VI` / `♭VII`）的乐理消歧。
+
+### 11.2 Rev.3：外置引擎升级为 `Tsumugi-Chords + SheetSage2-Refined`（取代原版自回归 `SheetSage2`）
+
+实机验收表明原版 `m-a-p/SheetSage2` 的 `chord_full` 词表仅含 15 种基础品质且 `aug` 不支持斜杠低音转位（无法识别日系流行高频出现的 Blackadder 增三斜杠和弦，如 `Daug/E`、`Eaug/F#`），且自回归逐 token 解码在 RTX 3060 12 GB 上单曲需 ~28 秒。经 owner 批准切换至路线 B：
+
+1. **无解码器共享编码器 + 62 品质和弦识别**：
+   - 采用开源组合 `anime-song/SheetSage2-Refined`（代码 MIT，权重 CC BY-NC 4.0）与 `anime-song/Tsumugi-Chords`（代码 MIT，权重 CC BY-NC 4.0），彻底跳过自回归 BART 解码器：
+     - **单次共享 MERT-v2 编码（24 kHz 单声道）**驱动 5 个轻量帧级头：`beat-v7u`（节拍 / 强拍 / 逐小节拍号）、`melody-m4` + `chord-detail-c3` + `key-k10`（12 主音 × 9 调式，新增 `harmonic_minor` 与 `phrygian_dominant`）、`section-s3`（曲式段落对齐）；
+     - **Tsumugi-Chords（16.9M，25.6 kHz 立体声 HCQT + `numba` 半马尔可夫解码器）**输出 **62 种和弦品质 × 12 根音 × 任意独立斜杠低音**（完整支持 `aug`、Blackadder `aug/bass`、`aug7`、`augM7`、`5`、`-5`、`7-5`、`m7-5(b9)`、`69`/`m69` 与复合延伸音）。
+   - 安装阶段仅拉取所需文件，裁剪 `sheetsage2/model.safetensors` 中无用的 `decoder.*` 并将非前端 `encoder.*` 转为 BF16（保持 `encoder.frontend.*` 为 FP32），离线模型总占约 **~1.34 GB**；4 分钟单曲 RTX 3060 12 GB 耗时由 ~28 秒降至 **~4 秒**。
+   - `EngineId` 升级为 `"tsumugi-chords"`、`EngineVersion = 1`（复用 Schema v10 无需改表，旧 `sheetsage2-bf16` 缓存按需自动升级并保留 `ManualKeyOverride`）。
+2. **Core 62 品质与 9 调式格式化**：
+   - `ChordSymbolParser`、`ChordClassicFormatter` 与 `ChordRomanNumeralFormatter` 补齐全部 62 种品质（流行简写与 Harte `mir_eval` 双解析）及 9 种调式关系大调映射；精简模式按 20 个基础品质家族折叠延伸音，始终保留 `aug / aug7 / augM7 / m7♭5 / dim7 / 7♭5 / 5 / sus` 与全部斜杠低音；Blackadder 增三斜杠低音支持 `#IV` 语境拼写（如 C 大调 `Eaug/F# → IIIaug/#IV`）。
+3. **无 Git 依赖部署、旧版就地升级与立体声解码**：
+   - `SheetSage2ChordAnalyzer` 由内置 FFmpeg/NAudio 解码输出 **25.6 kHz 立体声 float32 PCM**（彻底绕开 Windows `soundfile` 格式限制）；
+   - `SheetSage2EngineManager` 通过 HTTP 归档 ZIP 提取 `sheetsage2_refined` 与 `tsumugi_chords` 纯 Python 包（无需本机安装 `git.exe`），并在 `--mode check-env` 中区分 `torch_ready` 与 `ready`：从旧版 `SheetSage2` 升级时自动复用已有 2.6 GB PyTorch CUDA `.venv`，仅增量补装轻量依赖与新模型；`NUMBA_CACHE_DIR` 固定至 `data\ChordEngine\.numba-cache`；
+   - 不做自动镜像/代理静默回退，严格尊重用户配置的 `HF_ENDPOINT` 与代理设置。
+4. **生命周期、BPM 联动与缓存上限收敛（取代原 §0/§8.2 预分析与 3 挡释放口径）**：
+   - **移除下一首后台预分析**：单曲推理已压缩至 ~4 秒，移除 `PreAnalyzeNextTrack` 设置项与后台预分析任务（旧配置中残留字段静默忽略）。
+   - **显存空闲释放 5 挡位**：提供 `0`（分析完立即退出释放）、`60`（空闲 1 分钟后退出，默认）、`300`（空闲 5 分钟后退出）、`600`（空闲 10 分钟后退出）与 `KeepUntilExit = -1`（程序关闭前都保留，不因空闲或切换可视化释放；退出或卸载时经 Job Object 100% 回收）；设置页调整后通过 `SheetSage2WorkerHost.RefreshIdlePolicy()` 即时生效。
+   - **和弦节拍自动补全缺失 BPM（零文件改写）**：Worker 附带返回 `beat-v7u` 亚帧精修逐拍列表 `beats`（命中旧缓存时由已存 `Downbeats` 推导），复用 `BeatThisPostProcessor.EstimateGlobalBpmFromBeatTimes` / `EstimateGlobalBpmFromDownbeats` 聚合全局 BPM、候选与变速段落；仅在目标曲目当前无任何 BPM（无文件标签、无手动值、无已有测量缓存）时写入 `track_bpm_cache`（模型标注 `SheetSage2-Refined (beat-v7u)`），绝不覆盖已有 BPM，也不修改音频文件标签。
+   - **和弦分析缓存上限**：新增 `AppSettings.ChordCacheLimitCount`（默认 `1000` 首，`0` 为不限；提供 `200 / 500 / 1000 / 2000 / 5000 首 / 不限制`），写入后、启动预热与调整上限时按 `UpdatedAtUtc` LRU 裁剪最久未使用的分析记录，含 `ManualKeyOverride` 的行仅清空分析列以保护手动调性校准。

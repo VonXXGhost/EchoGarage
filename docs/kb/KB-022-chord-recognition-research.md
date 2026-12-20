@@ -1,6 +1,6 @@
-# KB-022：自动和弦识别（ACR）技术调研、SheetSage2 架构剖析、国内镜像部署与罗马数字关系大调记谱规范
+# KB-022：自动和弦识别（ACR）技术调研、`SheetSage2` 与 `Tsumugi-Chords + SheetSage2-Refined` 架构剖析、国内镜像部署与罗马数字关系大调记谱规范
 
-- 状态：Accepted（2026-12-19，owner 批准）
+- 状态：Accepted（2026-12-19 owner 批准；2026-12-20 增补 `Tsumugi-Chords + SheetSage2-Refined` 62 品质与无解码器帧级管线调研）
 - 日期：2026-12-19
 - 关联：ADR-039（「正在播放」页和弦可视化与外置高精度引擎）、ADR-001（平台与技术栈）、ADR-022（网络代理）、ADR-023（播放可视化）、ADR-031（「正在播放」页）、ADR-034 / KB-021（BPM 离线推理与镜像/模型管理经验）
 - 调研来源：公开 MIR 文献与基准（Jiang et al. ISMIR 2019、Park et al. ISMIR 2019 BTC、McFee et al. ISMIR 2017 CREMA、Akram et al. IEEE TASLP 2026 ChordFormer、Phan et al. arXiv:2602.19778 ChordMini、Jiang et al. arXiv:2610.05336 SheetSage2 / YuE2）；HuggingFace `m-a-p/SheetSage2` 与 `m-a-p/MERT-v2-FullSong` 源码核查；`mwaseemrandhawa/ChordFormer`、`music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition`、`ptnghia-j/ChordMini`、`musetric/chordmini-onnx` 源码与许可证核查；国内镜像源连通性实测（2026-12-19）。
@@ -131,3 +131,23 @@ SheetSage2 `chord_spelling_sheetsage2.py` 输出的 Harte 格式和弦（如 `F:
 - Nghia Phan et al., *"Enhancing Automatic Chord Recognition via Pseudo-Labeling and Knowledge Distillation"* (ChordMini), arXiv:2602.19778 (2026)
 - Junyan Jiang et al., *"Large-Vocabulary Chord Transcription via Chord Structure Decomposition"*, ISMIR 2019: <https://github.com/music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition>
 - Astral `uv` Python package & standalone Python manager (MIT / Apache-2.0): <https://docs.astral.sh/uv/>
+- `anime-song/SheetSage2-Refined` (MIT code, CC BY-NC 4.0 weights): <https://github.com/anime-song/SheetSage2-Refined> / <https://huggingface.co/anime-song/SheetSage2-Refined>
+- `anime-song/Tsumugi-Chords` (MIT code, CC BY-NC 4.0 weights): <https://github.com/anime-song/Tsumugi-Chords> / <https://huggingface.co/anime-song/Tsumugi-Chords>
+
+---
+
+## 7. 2026-12-20 增补：`Tsumugi-Chords + SheetSage2-Refined` 无解码器 62 品质管线
+
+### 7.1 原版 `SheetSage2` 词表上限核查
+直接核对 `m-a-p/SheetSage2` 的 `tokenization_sheetsage2.py` 证实：原版 `chord_full` 实际仅支持 15 种基础品质，且仅 5 种品质（`maj / min / maj7 / min7 / 7`）含斜杠低音 token，`aug` 不支持 `/bass` 转位，也缺少 `aug7 / augM7 / 7♭5 / 9 / 11 / 13` 等变化延伸音，导致日系流行中常见的 Blackadder 增三斜杠和弦（例如 `Daug/E`、`Eaug/F#`）在语法掩码下被迫退化为 `Em7♭5` 等近似和弦。
+
+### 7.2 路线 B 共享编码器 + 62 品质架构要点
+- **共享 MERT-v2 编码器（单次前向，24 kHz 单声道）**：加载 `anime-song/SheetSage2-Refined` 的 `sheetsage2/model.safetensors`（安装时裁除 `decoder.*` 并将非前端 `encoder.*` 转为 BF16，保留 `encoder.frontend.*` 为 FP32，盘占由 ~2.71 GB 缩至 ~1.18 GB）；一次前向同时供 `beat-v7u`（节拍 / 强拍 / 逐小节拍号，中位拍点误差 2.2 ms）、`melody-m4` + `chord-detail-c3` + `key-k10`（12 主音 × 9 调式，新增 `harmonic_minor` 与 `phrygian_dominant`）与 `section-s3`（曲式段落对齐）复用。
+- **`Tsumugi-Chords` 细粒度识别（25.6 kHz 立体声）**：16.9M 参数立体声 HCQT 音符骨干 + 和弦读取头 + `numba` 半马尔可夫解码器（权重仅 ~68 MB），以 `beat-v7u` 节拍/强拍与 `key-k10` 调性作为条件特征，输出 62 种品质 × 12 根音 × 任意独立斜杠低音。
+- **性能与精度**：RTX 3060 12 GB 单首 4 分钟曲目总耗时由 ~28 s 降至 **~4 s**（6–7× 提速）；公开 95 首基准（以日系流行 / 动画歌曲为主）：Root `82.1% → 90.1%`、Tetrads `67.8% → 82.2%`、含延伸音音级 `58.6% → 74.5%`、斜杠低音精确命中 `36.6% → 63.5%`。
+- **工程避坑记录**：
+  1. Windows 下 `soundfile` 不支持 M4A/AAC/APE/CUE：由 C# 侧 `AudioReaderFactory` 解码重采样为 25.6 kHz 立体声 float32 PCM 直接传给 Worker；
+  2. `tsumugi_chords/semi_crf.py` 依赖 `@numba.njit(cache=True)` 且 `extended_beats` 假设 `len(beats) >= 2`：需将 `NUMBA_CACHE_DIR` 固定至 `data\ChordEngine\.numba-cache` 保持便携隔离，并在极短/无鼓点音轨少于 2 拍时为解码器提供 120 BPM 兜底网格；
+  3. 仅在 `torch.cuda.is_bf16_supported()` 为真（Ampere+）时对共享编码器启用 BF16 权重，确保旧显卡安全回落 FP32；
+  4. 国内网络直连 `raw.githubusercontent.com` 易超时，而 `api.github.com/repos/.../zipball/main`（附 `User-Agent`）与 `codeload.github.com` 归档下载无需本机安装 `git.exe` 即可直接解压纯 Python 包至 `.venv\Lib\site-packages\`；
+  5. `beat-v7u` 拍点天然具备高精度节拍与折返消歧能力，可直接经 `BeatThisPostProcessor.EstimateGlobalBpmFromBeatTimes` 自动补全无 BPM 曲目的本地 `track_bpm_cache`（零文件改写）。

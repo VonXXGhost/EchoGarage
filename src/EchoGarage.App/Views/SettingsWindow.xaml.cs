@@ -53,6 +53,7 @@ public partial class SettingsWindow : ThemedWindow
         _loadingCache = true;
         WaveformLimitBox.SelectedIndex = CacheLimitToIndex(settings.WaveformCacheLimitMb);
         CoverLimitBox.SelectedIndex = CoverCacheLimitToIndex(settings.CoverCacheLimitMb);
+        ChordLimitBox.SelectedIndex = ChordCacheLimitToIndex(settings.ChordCacheLimitCount);
         _loadingCache = false;
         RefreshFileDestinationList();
         LibrarySummaryText.Text = vm_LibrarySummary();

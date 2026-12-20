@@ -62,6 +62,9 @@ public sealed class AppSettings
 
     /// <summary>封面缓存目录上限（MB）；0 表示不限。超出后按最后写入时间删除最旧的封面。</summary>
     public int CoverCacheLimitMb { get; set; } = 2048;
+
+    /// <summary>和弦分析缓存上限（曲目数）；0 表示不限。超出后按最久未使用淘汰自动分析数据，保留手动调性校准。</summary>
+    public int ChordCacheLimitCount { get; set; } = 1000;
     public bool ShowAlbumPanel { get; set; } = true;
     public bool RestoreLastPlaylist { get; set; } = true;
     public long? LastPlaylistId { get; set; }

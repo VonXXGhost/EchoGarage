@@ -418,7 +418,7 @@ internal static class Diagnostics
             KeySegments: keys,
             Downbeats: downbeats,
             ManualKeyOverride: null,
-            EngineId: "sheetsage2-bf16",
+            EngineId: "tsumugi-chords",
             DeviceDescription: "Demo",
             Sections: sections);
     }

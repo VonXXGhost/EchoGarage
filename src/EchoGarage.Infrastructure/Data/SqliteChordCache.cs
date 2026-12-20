@@ -248,6 +248,79 @@ public sealed class SqliteChordCache : IChordCache
         return count;
     }
 
+    public async Task TouchAsync(string filePath, CancellationToken cancellationToken = default)
+    {
+        if (!PathUtil.TryNormalize(filePath, out var normalized))
+        {
+            return;
+        }
+
+        await using var connection = await _database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE track_chord_cache SET UpdatedAtUtc = @now WHERE Path = @normalized;",
+            new { normalized, now = DateTime.UtcNow },
+            cancellationToken: cancellationToken)).ConfigureAwait(false);
+    }
+
+    public async Task<int> TrimAnalysisAsync(int maxAnalyzedEntries, CancellationToken cancellationToken = default)
+    {
+        if (maxAnalyzedEntries <= 0)
+        {
+            return 0;
+        }
+
+        await using var connection = await _database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var tx = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+        var analyzedCount = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            "SELECT COUNT(*) FROM track_chord_cache WHERE ChordsJson IS NOT NULL;",
+            transaction: tx, cancellationToken: cancellationToken)).ConfigureAwait(false);
+
+        var excess = analyzedCount - maxAnalyzedEntries;
+        if (excess <= 0)
+        {
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+
+        var victimPaths = (await connection.QueryAsync<string>(new CommandDefinition("""
+            SELECT Path
+            FROM track_chord_cache
+            WHERE ChordsJson IS NOT NULL
+            ORDER BY UpdatedAtUtc ASC
+            LIMIT @excess;
+            """, new { excess }, tx, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
+
+        if (victimPaths.Count > 0)
+        {
+            var now = DateTime.UtcNow;
+            foreach (var batch in victimPaths.Chunk(200))
+            {
+                await connection.ExecuteAsync(new CommandDefinition("""
+                    DELETE FROM track_chord_cache
+                    WHERE Path IN @batch AND ManualKeyOverride IS NULL;
+                    UPDATE track_chord_cache
+                    SET EngineId = '',
+                        EngineVersion = 0,
+                        ChordsJson = NULL,
+                        KeySegmentsJson = NULL,
+                        DownbeatsJson = NULL,
+                        SectionsJson = NULL,
+                        UpdatedAtUtc = @now
+                    WHERE Path IN @batch AND ManualKeyOverride IS NOT NULL;
+                    """, new { batch, now }, tx, cancellationToken: cancellationToken)).ConfigureAwait(false);
+            }
+        }
+
+        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        if (victimPaths.Count > 0)
+        {
+            _logger.Info($"Chord analysis cache trimmed: evicted={victimPaths.Count}, limit={maxAnalyzedEntries} (manual key overrides preserved).");
+        }
+
+        return victimPaths.Count;
+    }
+
     public async Task<ChordCacheStats> GetStatsAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await _database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);

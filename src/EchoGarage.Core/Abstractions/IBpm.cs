@@ -54,6 +54,19 @@ public interface IBpmService : IDisposable
         IProgress<BpmAnalysisProgress>? progress = null,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 当目标曲目当前没有任何 BPM（无文件标签、无手动修正、无已缓存测量值）时，
+    /// 将外部节拍分析（如和弦引擎 <c>beat-v7u</c>）推导出的 BPM 写入本地 <c>track_bpm_cache</c>；
+    /// 绝不覆盖已有 BPM，也绝不修改音频文件标签。返回写入后的最新展示状态；若无需写入则返回 <c>null</c>。
+    /// </summary>
+    Task<BpmDisplayState?> SaveDerivedMeasuredIfAbsentAsync(
+        string filePath,
+        BpmAnalysisResult derivedResult,
+        long knownFileSize = 0,
+        DateTime? knownModifiedAtUtc = null,
+        long knownDurationMs = 0,
+        CancellationToken cancellationToken = default);
+
     Task<BpmDisplayState> SaveManualAsync(
         string filePath,
         double? bpm,

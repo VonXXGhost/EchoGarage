@@ -53,7 +53,7 @@ public static class ChordRomanNumeralFormatter
         }
 
         var bassDelta = ((bassPc - tonic) % 12 + 12) % 12;
-        var bassDegree = FormatBassDegree(bassDelta, rootDelta, chord.BassIntervalSemitones, style);
+        var bassDegree = FormatBassDegree(bassDelta, rootDelta, chord.BassIntervalSemitones, chord.RawQuality, style);
         return $"{rootDegree}{suffix}/{bassDegree}";
     }
 
@@ -93,12 +93,14 @@ public static class ChordRomanNumeralFormatter
         int bassDelta,
         int rootDelta,
         int? bassIntervalSemitones,
+        string quality,
         ChordRomanStyle style)
     {
-        // 斜杠低音升/降号语境消歧：当低音是副属/大三和弦的大三度（+4 半音）或五度（+7 半音）时，
-        // 优先拼作升号音级（如 E7/G# → III7/#V、D/F# → II/#IV、A7/C# → VI7/#I、B7/D# → VII7/#II）。
+        // 斜杠低音升/降号语境消歧：当低音是副属/大三和弦的大三度（+4 半音）或五度（+7 半音），
+        // 或为 Blackadder 增三斜杠和弦（如 C 调的 Eaug/F# → IIIaug/#IV）的 #IV 低音时，优先拼作升号音级。
         var isMajorThirdBass = bassIntervalSemitones == 4;
         var isFifthBass = bassIntervalSemitones == 7;
+        var isAugQuality = quality is "aug" or "aug7" or "aug7(9)" or "augmaj7" or "augmaj7(#9)";
 
         var (accidental, upperNumeral) = bassDelta switch
         {
@@ -108,7 +110,7 @@ public static class ChordRomanNumeralFormatter
             3 => (isMajorThirdBass && rootDelta == 11) ? ("#", "II") : ("♭", "III"),
             4 => (string.Empty, "III"),
             5 => (string.Empty, "IV"),
-            6 => ((isMajorThirdBass && rootDelta == 2) || (isFifthBass && rootDelta == 11))
+            6 => ((isMajorThirdBass && rootDelta == 2) || (isFifthBass && rootDelta == 11) || isAugQuality)
                 ? ("#", "IV")
                 : ("♭", "V"),
             7 => (string.Empty, "V"),
@@ -132,20 +134,30 @@ public static class ChordRomanNumeralFormatter
             return ChordClassicFormatter.FormatQualitySuffix(quality, simplified);
         }
 
-        // 欧美大小写风格：小三和弦靠小写罗马数字表达 "m"，减和弦用 °，半减七用 ø7。
+        // 欧美大小写风格：小三和弦靠小写罗马数字表达 "m"，减和弦用 °，半减七用 ø7，增和弦用 +。
         if (simplified)
         {
             return quality switch
             {
-                "maj" or "maj(9)" or "min" or "min(9)" => string.Empty,
-                "maj7" or "maj9" or "maj9(11)" or "maj13" or "maj(11)" => "maj7",
-                "min7" or "min9" or "min11" or "min13" or "min(11)" => "7",
-                "7" or "9" or "11" or "13" or "7(b9)" or "7(#9)" => "7",
-                "minmaj7" => "(maj7)",
-                "hdim7" => "ø7",
+                "5" => "5",
+                "maj" or "maj(9)" or "maj(9,#11)" or "min" or "min(9)" => string.Empty,
+                "maj(b5)" => "(♭5)",
+                "maj7" or "maj9" or "maj9(11)" or "maj9(#11)" or "maj13" or "maj13(#11)" or
+                "maj(11)" or "maj7(b9)" or "maj7(13)" or "maj7(#11)" => "maj7",
+                "min7" or "min9" or "min11" or "min13" or "min(11)" or
+                "min7(11)" or "min7(13)" or "min7(b9)" => "7",
+                "7" or "9" or "11" or "13" or "13(#11)" or "9(#11,b13)" or
+                "7(13)" or "7(b9)" or "7(#9)" or "7(#11)" or "7(b13)" or
+                "7(9,b13)" or "7(9,#11)" or "7(b9,#9)" or "7(b9,13)" or
+                "7(b9,b13)" or "7(b9,#11)" or "7(#9,13)" or "7(#9,b13)" or "7(#11,13)" => "7",
+                "7(b5)" or "7(b5,b13)" => "7♭5",
+                "minmaj7" or "minmaj7(9)" or "minmaj7(13)" => "(maj7)",
+                "hdim7" or "hdim7(b9)" => "ø7",
                 "dim7" => "°7",
                 "dim" => "°",
                 "aug" => "+",
+                "aug7" or "aug7(9)" => "+7",
+                "augmaj7" or "augmaj7(#9)" => "+M7",
                 "sus4" => "sus4",
                 "sus2" => "sus2",
                 "sus4(b7)" or "sus4(b7,9)" => "7sus4",
@@ -156,15 +168,26 @@ public static class ChordRomanNumeralFormatter
 
         return quality switch
         {
+            "5" => "5",
             "maj" or "min" => string.Empty,
+            "maj(b5)" => "(♭5)",
             "maj7" => "maj7",
             "min7" => "7",
             "7" => "7",
+            "7(b5)" => "7♭5",
+            "7(b5,b13)" => "7♭5(♭13)",
             "minmaj7" => "(maj7)",
+            "minmaj7(9)" => "(maj9)",
+            "minmaj7(13)" => "(M7,13)",
             "hdim7" => "ø7",
+            "hdim7(b9)" => "ø7(♭9)",
             "dim7" => "°7",
             "dim" => "°",
             "aug" => "+",
+            "aug7" => "+7",
+            "aug7(9)" => "+9",
+            "augmaj7" => "+M7",
+            "augmaj7(#9)" => "+M7(#9)",
             "sus4" => "sus4",
             "sus2" => "sus2",
             "sus4(b7)" => "7sus4",
@@ -172,15 +195,38 @@ public static class ChordRomanNumeralFormatter
             "maj6" or "min6" => "6",
             "maj6(9)" or "min6(9)" => "6/9",
             "maj(9)" or "min(9)" => "add9",
+            "maj(9,#11)" => "add9(#11)",
             "maj(11)" => "maj7(11)",
             "min(11)" => "7(11)",
             "9" or "min9" => "9",
+            "min7(11)" => "7(11)",
+            "min7(13)" => "7(13)",
+            "min7(b9)" => "7(♭9)",
             "maj9" => "maj9",
+            "maj7(b9)" => "maj7(♭9)",
+            "maj7(13)" => "maj7(13)",
+            "maj7(#11)" => "maj7(#11)",
+            "maj9(#11)" => "maj9(#11)",
+            "maj13(#11)" => "maj13(#11)",
+            "7(13)" => "7(13)",
             "7(b9)" => "7♭9",
             "7(#9)" => "7#9",
+            "7(#11)" => "7(#11)",
+            "7(b13)" => "7(♭13)",
+            "7(9,b13)" => "9(♭13)",
+            "7(9,#11)" => "9(#11)",
+            "7(b9,#9)" => "7(♭9,#9)",
+            "7(b9,13)" => "7(♭9,13)",
+            "7(b9,b13)" => "7(♭9,♭13)",
+            "7(b9,#11)" => "7(♭9,#11)",
+            "7(#9,13)" => "7(#9,13)",
+            "7(#9,b13)" => "7(#9,♭13)",
+            "7(#11,13)" => "7(#11,13)",
             "11" or "min11" => "11",
             "maj9(11)" => "maj9(11)",
             "13" or "min13" => "13",
+            "13(#11)" => "13(#11)",
+            "9(#11,b13)" => "9(#11,♭13)",
             "maj13" => "maj13",
             _ => quality.Replace('b', '♭')
         };
@@ -188,7 +234,8 @@ public static class ChordRomanNumeralFormatter
 
     internal static bool IsMinorLikeQuality(string quality) => quality is
         "min" or "min7" or "min6" or "min9" or "min11" or "min13" or
-        "min(9)" or "min(11)" or "min6(9)" or "minmaj7";
+        "min(9)" or "min(11)" or "min6(9)" or "min7(11)" or "min7(13)" or "min7(b9)" or
+        "minmaj7" or "minmaj7(9)" or "minmaj7(13)";
 
-    internal static bool IsDiminishedQuality(string quality) => quality is "dim" or "dim7" or "hdim7";
+    internal static bool IsDiminishedQuality(string quality) => quality is "dim" or "dim7" or "hdim7" or "hdim7(b9)";
 }

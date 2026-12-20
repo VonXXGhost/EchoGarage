@@ -15,18 +15,21 @@ public sealed class ChordService : IChordService
     private readonly IChordAnalyzer _analyzer;
     private readonly IChordCache _cache;
     private readonly IMediaResolver? _mediaResolver;
+    private readonly Func<int>? _maxCachedEntriesProvider;
     private readonly IAppLogger _logger;
 
     public ChordService(
         IChordAnalyzer analyzer,
         IChordCache cache,
         IAppLogger logger,
-        IMediaResolver? mediaResolver = null)
+        IMediaResolver? mediaResolver = null,
+        Func<int>? maxCachedEntriesProvider = null)
     {
         _analyzer = analyzer ?? throw new ArgumentNullException(nameof(analyzer));
         _cache = cache ?? throw new ArgumentNullException(nameof(cache));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _mediaResolver = mediaResolver;
+        _maxCachedEntriesProvider = maxCachedEntriesProvider;
     }
 
     public async Task<ChordDisplayState> GetCachedStateAsync(
@@ -60,6 +63,17 @@ public sealed class ChordService : IChordService
             catch (Exception ex)
             {
                 _logger.Debug($"Refreshing chord cache stamp skipped for {filePath}: {ex.Message}");
+            }
+        }
+        else if (hasValidAnalysis && (DateTime.UtcNow - entry.UpdatedAtUtc).TotalHours >= 1.0)
+        {
+            try
+            {
+                await _cache.TouchAsync(filePath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug($"Touching chord cache timestamp skipped for {filePath}: {ex.Message}");
             }
         }
 
@@ -134,6 +148,19 @@ public sealed class ChordService : IChordService
         };
 
         await _cache.SaveAnalysisAsync(entry, cancellationToken).ConfigureAwait(false);
+        var maxEntries = _maxCachedEntriesProvider?.Invoke() ?? 0;
+        if (maxEntries > 0)
+        {
+            try
+            {
+                await _cache.TrimAnalysisAsync(maxEntries, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug($"Chord cache trim after save skipped: {ex.Message}");
+            }
+        }
+
         _logger.Info(
             $"Chord analysis cached: path={filePath}, chords={result.Chords.Count}, keys={result.KeySegments.Count}, " +
             $"downbeats={result.Downbeats.Count}, sections={sections.Count}, device={result.DeviceDescription}, elapsed={result.Elapsed.TotalSeconds:0.0}s");
@@ -148,7 +175,8 @@ public sealed class ChordService : IChordService
             EngineId: result.EngineId,
             DeviceDescription: result.DeviceDescription,
             Elapsed: result.Elapsed,
-            Sections: sections);
+            Sections: sections,
+            BeatsMs: result.BeatsMs);
     }
 
     public async Task<ChordDisplayState> SaveManualKeyAsync(
@@ -178,6 +206,9 @@ public sealed class ChordService : IChordService
 
     public Task<int> ClearAnalysisCacheAsync(CancellationToken cancellationToken = default) =>
         _cache.ClearAnalysisAsync(cancellationToken);
+
+    public Task<int> TrimAnalysisCacheAsync(int maxAnalyzedEntries, CancellationToken cancellationToken = default) =>
+        _cache.TrimAnalysisAsync(maxAnalyzedEntries, cancellationToken);
 
     public Task<ChordCacheStats> GetCacheStatsAsync(CancellationToken cancellationToken = default) =>
         _cache.GetStatsAsync(cancellationToken);

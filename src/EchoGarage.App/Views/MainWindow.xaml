@@ -1779,7 +1779,7 @@
                                             <Button Content="重测"
                                                     Style="{StaticResource FlatButton}"
                                                     Padding="7,2" FontSize="11"
-                                                    ToolTip="重新使用 SheetSage2 分析当前曲目的和弦与调性"
+                                                    ToolTip="重新使用 Tsumugi-Chords 分析当前曲目的和弦、调性与段落"
                                                     Command="{Binding RetryCurrentChordAnalysisCommand}" />
                                         </StackPanel>
 
@@ -1853,7 +1853,7 @@
                                     <!-- 未安装外置高精度引擎时的温和引导 -->
                                     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
                                                 Visibility="{Binding ShowChordNotInstalledState, Converter={StaticResource BoolToVisibility}}">
-                                        <TextBlock Text="尚未安装高精度和弦引擎（SheetSage2 · 推荐 NVIDIA 独显）"
+                                        <TextBlock Text="尚未安装高精度和弦引擎（Tsumugi-Chords · 62 品质 · 推荐 NVIDIA 独显）"
                                                    HorizontalAlignment="Center" FontSize="12.5" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimaryBrush}" />
                                         <TextBlock Text="仅在设置页一键隔离安装（支持国内镜像），不内置低精度模型，未开启时零开销。"

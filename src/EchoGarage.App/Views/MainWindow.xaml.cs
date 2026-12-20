@@ -276,10 +276,16 @@ public partial class MainWindow : Window
 
         if (nowPlaying)
         {
-            // 右侧列表的 ItemsSource 在同一轮才刷新；等布局完成后再把当前行滚到视口中央，
-            // 并补一次已实化行的缩略图（虚拟化下 Loaded 只覆盖首次生成的行）。
+            // 先按当前 HasCurrentTrack 同步标签卡片显隐，再等布局完成后按实际尺寸重算封面/卡片阈值
+            // （防止在播放列表页起播或调整窗口大小后，切回本页因 SizeChanged 未触发而丢失标签卡片）。
+            UpdateNowPlayingTagCardVisibility();
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
             {
+                if (_vm.IsNowPlayingPageActive)
+                {
+                    ApplyNowPlayingPageMetrics(NowPlayingPageRoot.RenderSize);
+                }
+
                 CenterNowPlayingListRow();
                 LoadVisibleNowPlayingCovers();
             }));

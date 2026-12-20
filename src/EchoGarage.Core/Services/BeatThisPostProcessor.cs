@@ -61,6 +61,108 @@ public static class BeatThisPostProcessor
             return Unreliable("未检测到明显节拍，可点击 BPM 手动输入或轻点测速。");
         }
 
+        var meanStrength = peakStrengths.Count > 0 ? peakStrengths.Average() : 0.0;
+        var totalDurationSec = beatLogits.Length / FramesPerSecond;
+        return EstimateFromPeakFrames(peaks, meanStrength, totalDurationSec);
+    }
+
+    /// <summary>
+    /// 直接从外部高精度节拍追踪器（如 SheetSage2-Refined <c>beat-v7u</c>）输出的拍点时间戳（秒）
+    /// 聚合全局 BPM、候选倍频与变速段落（与 Beat This! 共用完全一致的 KDE + 截尾均值 + 分段算法）。
+    /// </summary>
+    public static Estimation EstimateGlobalBpmFromBeatTimes(
+        IReadOnlyList<double> beatSeconds,
+        double totalDurationSeconds)
+    {
+        if (beatSeconds is null || beatSeconds.Count < MinValidIntervals + 1)
+        {
+            return Unreliable("有效拍点不足，无法估算 BPM。");
+        }
+
+        var peaks = new List<double>(beatSeconds.Count);
+        var lastSec = double.NegativeInfinity;
+        for (var i = 0; i < beatSeconds.Count; i++)
+        {
+            var sec = beatSeconds[i];
+            if (!double.IsFinite(sec) || sec < 0 || sec <= lastSec + 1e-4)
+            {
+                continue;
+            }
+
+            peaks.Add(sec * FramesPerSecond);
+            lastSec = sec;
+        }
+
+        if (peaks.Count < MinValidIntervals + 1)
+        {
+            return Unreliable("有效拍点不足，无法估算 BPM。");
+        }
+
+        var inferredDuration = Math.Max(totalDurationSeconds, lastSec + 0.5);
+        return EstimateFromPeakFrames(peaks, meanStrength: 0.90, inferredDuration);
+    }
+
+    /// <summary>
+    /// 从已缓存的小节强拍与每小节拍数（<see cref="DownbeatMarker"/>）推导拍点序列并估算 BPM
+    /// （供命中旧和弦缓存、未保留逐拍列表的曲目兜底补全缺失 BPM）。
+    /// </summary>
+    public static Estimation EstimateGlobalBpmFromDownbeats(
+        IReadOnlyList<DownbeatMarker> downbeats,
+        double totalDurationSeconds)
+    {
+        if (downbeats is null || downbeats.Count < 2)
+        {
+            return Unreliable("小节强拍不足，无法估算 BPM。");
+        }
+
+        var beatSeconds = new List<double>(downbeats.Count * 4);
+        for (var i = 0; i < downbeats.Count - 1; i++)
+        {
+            var startSec = downbeats[i].TimeMs / 1000.0;
+            var endSec = downbeats[i + 1].TimeMs / 1000.0;
+            var barDur = endSec - startSec;
+            var beatsInBar = Math.Clamp(downbeats[i].Numerator, 1, 16);
+            if (barDur <= 0)
+            {
+                continue;
+            }
+
+            var step = barDur / beatsInBar;
+            if (step < MinIoiSeconds || step > MaxIoiSeconds)
+            {
+                // 跳过异常长休止/静音间隔，保留起拍点让分段器识别无鼓空洞。
+                if (beatSeconds.Count == 0 || startSec > beatSeconds[^1] + 1e-4)
+                {
+                    beatSeconds.Add(startSec);
+                }
+
+                continue;
+            }
+
+            for (var b = 0; b < beatsInBar; b++)
+            {
+                var t = startSec + b * step;
+                if (beatSeconds.Count == 0 || t > beatSeconds[^1] + 1e-4)
+                {
+                    beatSeconds.Add(t);
+                }
+            }
+        }
+
+        var lastDownbeatSec = downbeats[^1].TimeMs / 1000.0;
+        if (beatSeconds.Count == 0 || lastDownbeatSec > beatSeconds[^1] + 1e-4)
+        {
+            beatSeconds.Add(lastDownbeatSec);
+        }
+
+        return EstimateGlobalBpmFromBeatTimes(beatSeconds, totalDurationSeconds);
+    }
+
+    private static Estimation EstimateFromPeakFrames(
+        IReadOnlyList<double> peaks,
+        double meanStrength,
+        double totalDurationSec)
+    {
         var validIois = new List<double>(peaks.Count - 1);
         for (var i = 1; i < peaks.Count; i++)
         {
@@ -77,11 +179,9 @@ public static class BeatThisPostProcessor
         }
 
         var (estimatedBpm, inlierRatio, iqr, density, bestDensity) = EstimateFromIoisDetailed(validIois);
-        var meanStrength = peakStrengths.Count > 0 ? peakStrengths.Average() : 0.0;
 
         // 分段变速分析：基于时间轴拍点时间戳识别 2–10 个有效速度段落（主 BPM 规则半速计入主速不计变速；
         // 长渐变段整段计一次变速；超过 10 个有效段落时自动隐藏明细并提示）
-        var totalDurationSec = beatLogits.Length / FramesPerSecond;
         var segmentation = TempoSegmentAnalyzer.Analyze(peaks, totalDurationSec, iqr, inlierRatio);
         var isVariable = segmentation.IsVariableTempo;
 

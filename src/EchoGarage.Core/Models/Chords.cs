@@ -94,7 +94,8 @@ public sealed record ChordAnalysisResult(
     int EngineVersion,
     string DeviceDescription,
     TimeSpan Elapsed,
-    IReadOnlyList<StructureSegment>? Sections = null);
+    IReadOnlyList<StructureSegment>? Sections = null,
+    IReadOnlyList<long>? BeatsMs = null);
 
 /// <summary>和弦后台分析阶段与进度（0..1，未知时为 -1）。</summary>
 public sealed record ChordAnalysisProgress(double Fraction, string Stage);
@@ -127,10 +128,11 @@ public sealed record ChordDisplayState(
     string? EngineId,
     string? DeviceDescription = null,
     TimeSpan? Elapsed = null,
-    IReadOnlyList<StructureSegment>? Sections = null)
+    IReadOnlyList<StructureSegment>? Sections = null,
+    IReadOnlyList<long>? BeatsMs = null)
 {
     public static ChordDisplayState Empty { get; } = new(
-        false, false, [], [], [], null, null, null, null, []);
+        false, false, [], [], [], null, null, null, null, [], null);
 }
 
 /// <summary>和弦缓存统计（供设置页「清空缓存 ▾」显示条目数）。</summary>
@@ -229,9 +231,12 @@ public sealed class ChordDisplaySettings
     }
 }
 
-/// <summary>外置高精度和弦引擎的镜像、生命周期与预分析设置（挂在 <see cref="AppSettings.ChordEngine"/> 下）。</summary>
+/// <summary>外置高精度和弦引擎的镜像与显存生命周期设置（挂在 <see cref="AppSettings.ChordEngine"/> 下）。</summary>
 public sealed class ChordEngineSettings
 {
+    /// <summary>哨兵值：推理子进程与显存在程序关闭前始终保留，不按空闲时间自动退出。</summary>
+    public const int KeepUntilExit = -1;
+
     /// <summary>下载镜像预设：默认国内镜像。</summary>
     public ChordMirrorPreset MirrorPreset { get; set; } = ChordMirrorPreset.ChinaMirror;
 
@@ -247,11 +252,12 @@ public sealed class ChordEngineSettings
     /// <summary>自定义 HuggingFace 端点 URL（HF_ENDPOINT）。</summary>
     public string CustomHuggingFaceEndpoint { get; set; } = string.Empty;
 
-    /// <summary>分析完成后空闲自动退出 Worker 子进程释放显存的秒数；0 表示分析完立即释放，默认 60。</summary>
+    /// <summary>
+    /// 分析完成后空闲自动退出 Worker 子进程释放显存的秒数：
+    /// <c>0</c> = 分析完立即释放；<c>60</c> / <c>300</c> / <c>600</c> = 空闲 1/5/10 分钟后释放；
+    /// <see cref="KeepUntilExit"/>（<c>-1</c>）= 程序关闭前都保留。默认 60。
+    /// </summary>
     public int IdleUnloadSeconds { get; set; } = 60;
-
-    /// <summary>「正在播放」页处于和弦模式时，是否自动在后台预分析播放队列下一首（默认关闭）。</summary>
-    public bool PreAnalyzeNextTrack { get; set; }
 
     public ChordEngineSettings Clone() => (ChordEngineSettings)MemberwiseClone();
 
@@ -269,8 +275,9 @@ public sealed class ChordEngineSettings
         result.CustomHuggingFaceEndpoint = NormalizeOptionalUrl(result.CustomHuggingFaceEndpoint);
         result.IdleUnloadSeconds = result.IdleUnloadSeconds switch
         {
-            <= 0 => 0,
-            >= 600 => 600,
+            KeepUntilExit => KeepUntilExit,
+            < KeepUntilExit => 0,
+            > 600 => 600,
             _ => result.IdleUnloadSeconds
         };
         return result;

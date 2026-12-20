@@ -223,7 +223,7 @@
                                           SelectionChanged="OnVisualizerComboChanged">
                                     <ComboBoxItem Content="跟随全局可视化（默认）" Tag="FollowGlobal" />
                                     <ComboBoxItem Content="分段频谱图" Tag="Spectrum" />
-                                    <ComboBoxItem Content="和弦进行（经典 + 罗马数字）" Tag="Chords" />
+                                    <ComboBoxItem Content="和弦进行" Tag="Chords" />
                                     <ComboBoxItem Content="关闭" Tag="None" />
                                 </ComboBox>
                             </Grid>
@@ -418,16 +418,13 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Chord visualization & external SheetSage2 engine (ADR-039) -->
-                    <TextBlock x:Name="ChordEngineSectionHeader" Text="和弦分析与外置引擎（SheetSage2）"
+                    <!-- Chord visualization & external Tsumugi-Chords + SheetSage2-Refined engine (ADR-039 Rev.3) -->
+                    <TextBlock x:Name="ChordEngineSectionHeader" Text="和弦分析与外置引擎"
                                Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
                     <Border Background="{DynamicResource PanelBackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="1" CornerRadius="6" Padding="14">
                         <StackPanel>
-                            <TextBlock Text="仅限「正在播放」页启用和弦可视化时按需分析；本体不内置低精度模型，未开启时零内存与零显存开销。数字模式默认采用罗马数字并按关系大调记级。"
-                                       Foreground="{DynamicResource TextMutedBrush}" FontSize="11" TextWrapping="Wrap" />
-
-                            <Grid Margin="0,10,0,0">
+                            <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="100" />
                                     <ColumnDefinition Width="*" />
@@ -464,7 +461,7 @@
                                            Foreground="{DynamicResource TextSecondaryBrush}" />
                                 <ComboBox x:Name="ChordRomanStyleBox" Grid.Column="1" Width="340" HorizontalAlignment="Left"
                                           SelectionChanged="OnChordDisplayComboChanged">
-                                    <ComboBoxItem Content="日系 / ChordTube（大写：IIm7 · VIm7，默认）" Tag="JapaneseUppercase" />
+                                    <ComboBoxItem Content="日系（大写：IIm7 · VIm7，默认）" Tag="JapaneseUppercase" />
                                     <ComboBoxItem Content="欧美大小写风格（ii7 · vi7 · #ivø7）" Tag="WesternCase" />
                                 </ComboBox>
                             </Grid>
@@ -490,30 +487,25 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="空闲释放显存" VerticalAlignment="Center"
                                            Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <ComboBox x:Name="ChordIdleUnloadBox" Grid.Column="1" Width="220" HorizontalAlignment="Left"
+                                <ComboBox x:Name="ChordIdleUnloadBox" Grid.Column="1" Width="260" HorizontalAlignment="Left"
                                           SelectionChanged="OnChordEngineOptionChanged">
                                     <ComboBoxItem Content="分析完立即退出释放" Tag="0" />
-                                    <ComboBoxItem Content="空闲 60 秒后退出（默认）" Tag="60" />
-                                    <ComboBoxItem Content="空闲 300 秒后退出" Tag="300" />
+                                    <ComboBoxItem Content="空闲 1 分钟后退出（默认）" Tag="60" />
+                                    <ComboBoxItem Content="空闲 5 分钟后退出" Tag="300" />
+                                    <ComboBoxItem Content="空闲 10 分钟后退出" Tag="600" />
+                                    <ComboBoxItem Content="程序关闭前都保留" Tag="-1" />
                                 </ComboBox>
                             </Grid>
 
-                            <CheckBox x:Name="ChordPreAnalyzeNextCheck" Margin="0,10,0,0"
-                                      Content="「正在播放」页处于和弦模式时，自动在后台预分析播放队列下一首"
-                                      Checked="OnChordEngineToggleChanged" Unchecked="OnChordEngineToggleChanged" />
-
                             <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,14,0,12" />
 
-                            <TextBlock Text="外置高精度引擎（m-a-p/SheetSage2 · MERT-v2 BF16）"
+                            <TextBlock Text="外置高精度引擎（Tsumugi-Chords + SheetSage2-Refined · 62 品质 + 独立低音）"
                                        FontWeight="SemiBold" FontSize="12"
                                        Foreground="{DynamicResource TextPrimaryBrush}" />
                             <TextBlock x:Name="ChordGpuStatusText" Margin="0,4,0,0" FontSize="11.5"
                                        Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
                             <TextBlock x:Name="ChordEngineStatusText" Margin="0,3,0,0" FontSize="11.5"
                                        Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            <TextBlock Margin="0,5,0,0" FontSize="11" TextWrapping="Wrap"
-                                       Foreground="{DynamicResource TextMutedBrush}"
-                                       Text="一键隔离安装至数据目录（不写系统 Python / PATH、无需手动装 CUDA Toolkit，安装期间需约 8 GB 临时空间，合并 BF16 后约占 4.5 GB）。上游权重采用 CC BY-NC 4.0 非商用协议，随用户操作直接从镜像或官方源下载，不随软件本体分发。" />
 
                             <Grid Margin="0,10,0,0">
                                 <Grid.ColumnDefinitions>
@@ -815,9 +807,23 @@
                                     <ComboBoxItem Content="不限制" Tag="0" />
                                 </ComboBox>
                             </Grid>
-                            <TextBlock Text="超过上限时删除最久未使用的封面 / 波形；不限制会让缓存目录随听歌量增长。"
-                                       Foreground="{DynamicResource TextMutedBrush}" FontSize="11" Margin="0,6,0,0"
-                                       TextWrapping="Wrap" />
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="和弦缓存上限" Foreground="{DynamicResource TextSecondaryBrush}"
+                                           VerticalAlignment="Center" />
+                                <ComboBox x:Name="ChordLimitBox" Grid.Column="1" Width="160"
+                                          SelectionChanged="OnChordLimitChanged">
+                                    <ComboBoxItem Content="200 首" Tag="200" />
+                                    <ComboBoxItem Content="500 首" Tag="500" />
+                                    <ComboBoxItem Content="1000 首（默认）" Tag="1000" />
+                                    <ComboBoxItem Content="2000 首" Tag="2000" />
+                                    <ComboBoxItem Content="5000 首" Tag="5000" />
+                                    <ComboBoxItem Content="不限制" Tag="0" />
+                                </ComboBox>
+                            </Grid>
                             <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,12" />
                             <StackPanel Orientation="Horizontal">
                                 <Button Content="打开配置目录" Style="{StaticResource SecondaryButton}" Click="OnOpenConfig" />

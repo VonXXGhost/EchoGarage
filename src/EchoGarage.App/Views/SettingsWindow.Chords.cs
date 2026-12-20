@@ -16,7 +16,7 @@ public partial class SettingsWindow
     private readonly StringBuilder _chordInstallLog = new();
 
     // =====================================================================
-    // 和弦分析显示设置与外置 SheetSage2 引擎一键镜像安装（ADR-039）
+    // 和弦分析显示设置与外置 Tsumugi-Chords + SheetSage2-Refined 引擎一键镜像安装（ADR-039 Rev.3）
     // =====================================================================
 
     public void OpenChordSettingsSection()
@@ -62,8 +62,14 @@ public partial class SettingsWindow
 
             var engine = ChordEngineSettings.Normalize(_host.Settings.Current.ChordEngine);
             _host.Settings.Current.ChordEngine = engine;
-            SelectComboNearest(ChordIdleUnloadBox, engine.IdleUnloadSeconds);
-            ChordPreAnalyzeNextCheck.IsChecked = engine.PreAnalyzeNextTrack;
+            if (engine.IdleUnloadSeconds == ChordEngineSettings.KeepUntilExit)
+            {
+                SelectComboTag(ChordIdleUnloadBox, "-1");
+            }
+            else
+            {
+                SelectComboNearest(ChordIdleUnloadBox, engine.IdleUnloadSeconds);
+            }
             SelectComboTag(ChordMirrorPresetBox, engine.MirrorPreset.ToString());
             ChordCustomPypiBox.Text = engine.CustomPypiIndexUrl;
             ChordCustomPythonBox.Text = engine.CustomPythonMirrorUrl;
@@ -102,12 +108,17 @@ public partial class SettingsWindow
         var gpu = status.Gpu;
         ChordGpuStatusText.Text = gpu.HasNvidiaGpu
             ? $"显卡检测：{gpu.DeviceName}" + (gpu.VramMb is > 0 ? $"（{gpu.VramMb.Value / 1024.0:0.0} GB VRAM · 支持 CUDA BF16）" : "（支持 CUDA）")
-            : "显卡检测：未检测到 NVIDIA CUDA 独显（不推荐纯 CPU 运行 SheetSage2，推理耗时将显著增加）";
+            : "显卡检测：未检测到 NVIDIA CUDA 独显（不推荐纯 CPU 运行，推理耗时将显著增加）";
 
         ChordEngineStatusText.Text = $"引擎状态：{status.SummaryText} · 目录：{status.InstallDirectory}";
         if (!_isChordEngineBusy)
         {
-            ChordInstallButton.Content = status.IsInstalled ? "重新安装 / 修复引擎" : "一键安装引擎与模型";
+            var isLegacyUpgrade = !status.IsInstalled && status.SummaryText.Contains("旧版", StringComparison.Ordinal);
+            ChordInstallButton.Content = status.IsInstalled
+                ? "重新安装 / 修复引擎"
+                : isLegacyUpgrade
+                    ? "一键升级至 Tsumugi-Chords"
+                    : "一键安装引擎与模型";
             ChordVerifyButton.IsEnabled = status.IsInstalled;
             ChordUninstallButton.IsEnabled = status.IsInstalled || Directory.Exists(status.InstallDirectory);
         }
@@ -149,17 +160,7 @@ public partial class SettingsWindow
         engine.IdleUnloadSeconds = ReadIntTag(ChordIdleUnloadBox, 60);
         ChordEngineSettings.Normalize(engine);
         SaveSettings();
-    }
-
-    private void OnChordEngineToggleChanged(object sender, RoutedEventArgs e)
-    {
-        if (_loadingChordSettings)
-        {
-            return;
-        }
-
-        _host.Settings.Current.ChordEngine.PreAnalyzeNextTrack = ChordPreAnalyzeNextCheck.IsChecked == true;
-        SaveSettings();
+        _host.ChordWorkerHost.RefreshIdlePolicy();
     }
 
     private void OnChordMirrorPresetChanged(object sender, SelectionChangedEventArgs e)
@@ -216,14 +217,18 @@ public partial class SettingsWindow
             ? $"检测到显卡：{gpu.DeviceName}" + (gpu.VramMb is > 0 ? $"（{gpu.VramMb.Value / 1024.0:0.0} GB）" : string.Empty)
             : "⚠️ 警告：当前未检测到 NVIDIA CUDA 独显，纯 CPU 推理每首歌可能需要数分钟！";
 
+        var currentStatus = _host.ChordEngine.GetStatus();
+        var isUpgrade = !currentStatus.IsInstalled && currentStatus.SummaryText.Contains("旧版", StringComparison.Ordinal);
         var confirmMsg =
-            $"即将一键隔离安装外置高精度和弦引擎（SheetSage2）：\n\n" +
+            $"即将一键隔离{(isUpgrade ? "升级" : "安装")}外置高精度和弦引擎（Tsumugi-Chords + SheetSage2-Refined · 62 品质 + 独立低音）：\n\n" +
             $"· {gpuWarning}\n" +
             $"· 下载源：{mirrorSummary}\n" +
             $"· 安装目录：{_host.Paths.ChordEngineDirectory}\n" +
-            $"· 磁盘需求：安装期间需约 8 GB 临时空间，合并 BF16 后约占 4.5 GB\n" +
-            $"· 许可提示：上游模型权重（m-a-p/SheetSage2 与 MERT-v2-FullSong）采用 CC BY-NC 4.0 非商用协议，仅供个人非商业使用。\n\n" +
-            $"确认开始安装？";
+            (isUpgrade
+                ? "· 增量升级：检测到已有 PyTorch 环境，将自动跳过 2.6 GB PyTorch 重装，仅补充依赖与新模型（约 1.35 GB）\n"
+                : "· 磁盘需求：安装期间需约 5 GB 临时空间，精简 BF16 编码器与权重后总占用约 4.0 GB（含独立 Python/PyTorch）\n") +
+            $"· 许可提示：上游模型权重（anime-song/Tsumugi-Chords 与 anime-song/SheetSage2-Refined）采用 CC BY-NC 4.0 非商用协议，推理代码为 MIT 协议，仅供个人非商业使用。\n\n" +
+            $"确认开始{(isUpgrade ? "升级" : "安装")}？";
 
         if (ThemedMessageWindow.Show(this, confirmMsg, "一键安装和弦分析引擎", MessageBoxButton.OKCancel,
                 gpu.HasNvidiaGpu ? MessageBoxImage.Question : MessageBoxImage.Warning) != MessageBoxResult.OK)
@@ -273,7 +278,7 @@ public partial class SettingsWindow
             }
 
             ApplyChordEngineStatusToUi(status);
-            ShowChordFeedback("SheetSage2 高精度和弦引擎安装完成！切到「正在播放」页的「和弦」模式即可自动分析。");
+            ShowChordFeedback("Tsumugi-Chords + SheetSage2-Refined 高精度和弦引擎已就绪！切到「正在播放」页的「和弦」模式即可自动分析。");
             _vm.RefreshChordEngineState(reloadCurrentTrack: true);
         }
         catch (OperationCanceledException)

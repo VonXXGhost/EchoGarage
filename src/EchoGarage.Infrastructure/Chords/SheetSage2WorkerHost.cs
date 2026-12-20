@@ -28,7 +28,7 @@ public sealed class SheetSage2WorkerHost : IDisposable
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
     private Task? _stderrPump;
-    private string _deviceDescription = "SheetSage2";
+    private string _deviceDescription = "Tsumugi-Chords";
     private Timer? _idleTimer;
     private bool _disposed;
 
@@ -53,9 +53,17 @@ public sealed class SheetSage2WorkerHost : IDisposable
         }
     }
 
+    public Task<ChordAnalysisResult> AnalyzePcmFileAsync(
+        string pcmFilePath,
+        int sampleRate,
+        IProgress<ChordAnalysisProgress>? progress = null,
+        CancellationToken cancellationToken = default) =>
+        AnalyzePcmFileAsync(pcmFilePath, sampleRate, channels: 1, progress, cancellationToken);
+
     public async Task<ChordAnalysisResult> AnalyzePcmFileAsync(
         string pcmFilePath,
         int sampleRate,
+        int channels,
         IProgress<ChordAnalysisProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
@@ -65,7 +73,7 @@ public sealed class SheetSage2WorkerHost : IDisposable
         try
         {
             CancelIdleTimer();
-            progress?.Report(new ChordAnalysisProgress(0.06, "正在启动 SheetSage2 推理引擎…"));
+            progress?.Report(new ChordAnalysisProgress(0.06, "正在启动 Tsumugi-Chords 推理引擎…"));
             await EnsureStartedAsync(cancellationToken).ConfigureAwait(false);
 
             var reqId = Guid.NewGuid().ToString("N");
@@ -74,7 +82,8 @@ public sealed class SheetSage2WorkerHost : IDisposable
                 cmd = "analyze",
                 id = reqId,
                 pcm_path = pcmFilePath,
-                sample_rate = sampleRate
+                sample_rate = sampleRate,
+                channels = Math.Max(1, channels)
             });
 
             StreamWriter stdin;
@@ -161,6 +170,7 @@ public sealed class SheetSage2WorkerHost : IDisposable
                     var chords = ParseChords(root);
                     var keys = ParseKeys(root);
                     var downbeats = ParseDownbeats(root);
+                    var beatsMs = ParseBeats(root);
                     var sections = ParseSections(root);
                     stopwatch.Stop();
 
@@ -173,7 +183,8 @@ public sealed class SheetSage2WorkerHost : IDisposable
                         SheetSage2EngineManager.EngineVersion,
                         device,
                         stopwatch.Elapsed,
-                        sections);
+                        sections,
+                        beatsMs);
                 }
             }
         }
@@ -310,12 +321,14 @@ public sealed class SheetSage2WorkerHost : IDisposable
         {
             throw new ChordAnalysisException(
                 null,
-                "尚未安装外置高精度和弦引擎（SheetSage2），请前往「设置 → 播放与音频 → 和弦分析」一键安装。");
+                "尚未安装外置高精度和弦引擎（Tsumugi-Chords + SheetSage2-Refined），请前往「设置 → 播放与音频 → 和弦分析」一键安装。");
         }
 
         var (pythonExe, workerScript, modelDir) = endpoint.Value;
         var modelParentDir = Path.GetDirectoryName(modelDir) ?? Environment.CurrentDirectory;
         var hfRuntimeDir = Path.Combine(modelParentDir, ".hf-runtime");
+        var numbaCacheDir = Path.Combine(modelParentDir, ".numba-cache");
+        Directory.CreateDirectory(numbaCacheDir);
         var psi = new ProcessStartInfo
         {
             FileName = pythonExe,
@@ -340,6 +353,7 @@ public sealed class SheetSage2WorkerHost : IDisposable
         psi.Environment["TRANSFORMERS_OFFLINE"] = "1";
         psi.Environment["HF_HOME"] = hfRuntimeDir;
         psi.Environment["HF_MODULES_CACHE"] = Path.Combine(hfRuntimeDir, "modules");
+        psi.Environment["NUMBA_CACHE_DIR"] = numbaCacheDir;
 
         var proc = Process.Start(psi)
             ?? throw new ChordAnalysisException(null, $"无法启动和弦引擎进程：{pythonExe}");
@@ -504,15 +518,74 @@ public sealed class SheetSage2WorkerHost : IDisposable
         }
     }
 
+    /// <summary>用户在设置页调整空闲释放策略后立即同步定时器（若当前空闲且改为立即释放则立即卸载；若改为程序关闭前保留则取消倒计时）。</summary>
+    public void RefreshIdlePolicy()
+    {
+        if (!IsRunning || _disposed)
+        {
+            return;
+        }
+
+        // 若此刻正有分析任务占用锁则跳过；该任务结束时会按最新配置调用 ScheduleIdleUnloadIfNeeded。
+        if (!_runGate.Wait(0))
+        {
+            return;
+        }
+
+        var unloadNow = false;
+        try
+        {
+            if (IsRunning)
+            {
+                var idleSeconds = _idleUnloadSecondsProvider();
+                if (idleSeconds < 0)
+                {
+                    CancelIdleTimer();
+                }
+                else if (idleSeconds == 0)
+                {
+                    CancelIdleTimer();
+                    unloadNow = true;
+                }
+                else
+                {
+                    ArmIdleTimer(idleSeconds);
+                }
+            }
+        }
+        finally
+        {
+            _runGate.Release();
+        }
+
+        if (unloadNow)
+        {
+            _ = Task.Run(() => TryIdleUnloadAsync());
+        }
+    }
+
     private void ScheduleIdleUnloadIfNeeded()
     {
-        var idleSeconds = Math.Max(0, _idleUnloadSecondsProvider());
+        var idleSeconds = _idleUnloadSecondsProvider();
+        if (idleSeconds < 0)
+        {
+            // KeepUntilExit (-1)：程序关闭前始终保留推理子进程与显存。
+            CancelIdleTimer();
+            return;
+        }
+
         if (idleSeconds == 0)
         {
+            CancelIdleTimer();
             _ = Task.Run(() => UnloadAsync());
             return;
         }
 
+        ArmIdleTimer(idleSeconds);
+    }
+
+    private void ArmIdleTimer(int idleSeconds)
+    {
         lock (_stateGate)
         {
             if (_disposed)
@@ -527,7 +600,7 @@ public sealed class SheetSage2WorkerHost : IDisposable
 
     private async Task TryIdleUnloadAsync()
     {
-        if (_disposed)
+        if (_disposed || _idleUnloadSecondsProvider() < 0)
         {
             return;
         }
@@ -540,6 +613,11 @@ public sealed class SheetSage2WorkerHost : IDisposable
 
         try
         {
+            if (_idleUnloadSecondsProvider() < 0)
+            {
+                return;
+            }
+
             await UnloadAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -661,6 +739,25 @@ public sealed class SheetSage2WorkerHost : IDisposable
                 {
                     list.Add(new StructureSegment(start, end, label.Trim()));
                 }
+            }
+        }
+
+        return list;
+    }
+
+    private static IReadOnlyList<long> ParseBeats(JsonElement root)
+    {
+        if (!root.TryGetProperty("beats", out var arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var list = new List<long>(arr.GetArrayLength());
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Number && item.TryGetInt64(out var ms) && ms >= 0)
+            {
+                list.Add(ms);
             }
         }
 

@@ -592,6 +592,28 @@ public sealed partial class MainViewModel
         }
     }
 
+    /// <summary>和弦分析附带的节拍追踪器推导出缺失 BPM 并落盘缓存后，实时刷新「正在播放」页 BPM 显示。</summary>
+    internal void ApplyChordDerivedBpmState(string path, BpmDisplayState state)
+    {
+        if (_isDisposed ||
+            !state.EffectiveBpm.HasValue ||
+            !string.Equals(CurrentRow?.Track.Path, path, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        // 若此刻曲目已有有效 BPM（例如用户刚刚手动修正或执行过 BPM 测量），保持现有值不被覆盖。
+        if (string.Equals(_nowPlayingBpmLoadedPath, path, StringComparison.OrdinalIgnoreCase) &&
+            NowPlayingBpmState.EffectiveBpm.HasValue)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _nowPlayingBpmVersion);
+        _nowPlayingBpmLoadedPath = path;
+        ApplyNowPlayingBpmState(state);
+    }
+
     /// <summary>设置页修改显示小数位数或清空 BPM 缓存后刷新当前展示。</summary>
     public void RefreshNowPlayingBpmDisplay(bool reloadFromStore = false)
     {

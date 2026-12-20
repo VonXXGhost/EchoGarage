@@ -4,7 +4,8 @@ namespace EchoGarage.Core.Services;
 
 /// <summary>
 /// 调性解析、关系大调换算（ADR-039 §6.1）、等音偏好与转调半音差计算。
-/// 对齐 SheetSage2 的 12 主音 × 7 教会调式定义（<c>major / dorian / phrygian / lydian / mixolydian / minor / locrian</c>）。
+/// 对齐 SheetSage2-Refined / Tsumugi-Chords 的 12 主音 × 9 调式定义
+/// （<c>major / dorian / phrygian / lydian / mixolydian / minor / locrian / harmonic_minor / phrygian_dominant</c>）。
 /// </summary>
 public static class ChordKeyHelper
 {
@@ -27,19 +28,23 @@ public static class ChordKeyHelper
     private static readonly bool[] RelativeMajorPrefersFlats =
         [false, true, false, true, false, true, false, false, true, false, true, false];
 
-    private static readonly Dictionary<string, int> ModeStarts = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, (int ModeStart, string CanonicalMode)> ModeTable = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["major"] = 0,
-        ["maj"] = 0,
-        ["ionian"] = 0,
-        ["dorian"] = 2,
-        ["phrygian"] = 4,
-        ["lydian"] = 5,
-        ["mixolydian"] = 7,
-        ["minor"] = 9,
-        ["min"] = 9,
-        ["aeolian"] = 9,
-        ["locrian"] = 11
+        ["major"] = (0, "major"),
+        ["maj"] = (0, "major"),
+        ["ionian"] = (0, "major"),
+        ["dorian"] = (2, "dorian"),
+        ["phrygian"] = (4, "phrygian"),
+        ["phrygian_dominant"] = (4, "phrygian_dominant"),
+        ["phrygian dominant"] = (4, "phrygian_dominant"),
+        ["lydian"] = (5, "lydian"),
+        ["mixolydian"] = (7, "mixolydian"),
+        ["minor"] = (9, "minor"),
+        ["min"] = (9, "minor"),
+        ["aeolian"] = (9, "minor"),
+        ["harmonic_minor"] = (9, "harmonic_minor"),
+        ["harmonic minor"] = (9, "harmonic_minor"),
+        ["locrian"] = (11, "locrian")
     };
 
     /// <summary>12 个常用大调与 12 个常用小调选项（供手动调性校准浮层选择）。</summary>
@@ -164,26 +169,15 @@ public static class ChordKeyHelper
             return null;
         }
 
-        if (!ModeStarts.TryGetValue(modePart, out var modeStart))
+        if (!ModeTable.TryGetValue(modePart, out var modeInfo))
         {
             return null;
         }
 
-        var canonicalMode = modeStart switch
-        {
-            0 => "major",
-            2 => "dorian",
-            4 => "phrygian",
-            5 => "lydian",
-            7 => "mixolydian",
-            9 => "minor",
-            11 => "locrian",
-            _ => "major"
-        };
-
+        var (modeStart, canonicalMode) = modeInfo;
         var relativeMajorPc = ((rootPc - modeStart) % 12 + 12) % 12;
         var prefersFlats = RelativeMajorPrefersFlats[relativeMajorPc];
-        var canonicalRoot = canonicalMode == "minor"
+        var canonicalRoot = canonicalMode is "minor" or "harmonic_minor"
             ? CanonicalMinorAsciiNames[rootPc]
             : canonicalMode == "major"
                 ? CanonicalMajorAsciiNames[rootPc]
@@ -238,7 +232,7 @@ public static class ChordKeyHelper
 
         var rootName = key.IsMajor
             ? CanonicalMajorNames[key.RootPitchClass]
-            : key.IsMinor
+            : key.Mode is "minor" or "harmonic_minor"
                 ? FormatAsciiNotePretty(CanonicalMinorAsciiNames[key.RootPitchClass])
                 : FormatPitchClass(key.RootPitchClass, key.PrefersFlats);
 
@@ -246,8 +240,10 @@ public static class ChordKeyHelper
         {
             "major" => "Major",
             "minor" => "Minor",
+            "harmonic_minor" => "Harm. Minor",
             "dorian" => "Dorian",
             "phrygian" => "Phrygian",
+            "phrygian_dominant" => "Phrygian Dom.",
             "lydian" => "Lydian",
             "mixolydian" => "Mixolydian",
             "locrian" => "Locrian",
@@ -287,6 +283,16 @@ public static class ChordKeyHelper
         if (key.IsMinor)
         {
             return $"{FormatAsciiNotePretty(CanonicalMinorAsciiNames[key.RootPitchClass])}m";
+        }
+
+        if (key.Mode == "harmonic_minor")
+        {
+            return $"{FormatAsciiNotePretty(CanonicalMinorAsciiNames[key.RootPitchClass])}m (Harm)";
+        }
+
+        if (key.Mode == "phrygian_dominant")
+        {
+            return $"{FormatPitchClass(key.RootPitchClass, key.PrefersFlats)} Phryg.Dom";
         }
 
         var root = FormatPitchClass(key.RootPitchClass, key.PrefersFlats);

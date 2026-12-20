@@ -300,6 +300,19 @@ public sealed class ChordCoreTests
         Assert.Equal(ChordLayoutMode.MeasureGrid, parsed.Visualization.Chords.LayoutMode);
         Assert.Equal(ChordMirrorPreset.ChinaMirror, parsed.ChordEngine.MirrorPreset);
         Assert.Equal(0, parsed.ChordEngine.IdleUnloadSeconds);
+
+        // 新增显存释放挡位（5 分钟、10 分钟、程序关闭前都保留 -1）与旧版 preAnalyzeNextTrack 字段兼容跳过
+        const string legacyWithRemovedField = """{"chordEngine":{"idleUnloadSeconds":-1,"preAnalyzeNextTrack":true}}""";
+        var parsedKeep = JsonSerializer.Deserialize<AppSettings>(legacyWithRemovedField, JsonDefaults.Options)!;
+        ChordEngineSettings.Normalize(parsedKeep.ChordEngine);
+        Assert.Equal(ChordEngineSettings.KeepUntilExit, parsedKeep.ChordEngine.IdleUnloadSeconds);
+
+        parsedKeep.ChordEngine.IdleUnloadSeconds = 300;
+        Assert.Equal(300, ChordEngineSettings.Normalize(parsedKeep.ChordEngine).IdleUnloadSeconds);
+        parsedKeep.ChordEngine.IdleUnloadSeconds = 600;
+        Assert.Equal(600, ChordEngineSettings.Normalize(parsedKeep.ChordEngine).IdleUnloadSeconds);
+        parsedKeep.ChordEngine.IdleUnloadSeconds = 999;
+        Assert.Equal(600, ChordEngineSettings.Normalize(parsedKeep.ChordEngine).IdleUnloadSeconds);
     }
 
     // =====================================================================
@@ -434,5 +447,136 @@ public sealed class ChordCoreTests
         Assert.Equal("副歌 · Chorus 1", grid.Sections[1].DisplayLabel);
         Assert.Equal("主歌 · Verse 2", grid.Sections[2].DisplayLabel);
         Assert.Equal("副歌 · Chorus 2", grid.Sections[3].DisplayLabel);
+    }
+
+    // =====================================================================
+    // Tsumugi-Chords 62-Quality Vocabulary, Blackadder Chords & 9 Key Modes
+    // =====================================================================
+
+    [Fact]
+    public void All62TsumugiQualities_ParseAndFormatInFullSimplifiedAndRomanModes()
+    {
+        // Exact 62-quality vocabulary from anime-song/Tsumugi-Chords (tsumugi_chords/theory.py QUALITIES).
+        string[] tsumugiQualities =
+        [
+            "5", "", "-5", "m", "dim", "aug", "sus2", "sus4",
+            "6", "7", "M7", "m6", "m7", "mM7", "7-5", "m7-5",
+            "aug7", "augM7", "7sus4", "dim7", "add9", "madd9", "69",
+            "7(9)", "7(13)", "7(b9)", "7(#9)", "7(#11)", "7(b13)", "7-5(b13)",
+            "M7(9)", "M7(b9)", "M7(13)", "M7(#11)", "m69",
+            "m7(9)", "m7(11)", "m7(13)", "m7(b9)", "mM7(9)", "mM7(13)",
+            "aug7(9)", "augM7(#9)", "add9(#11)", "m7-5(b9)",
+            "7(9,13)", "7(9,b13)", "7(9,#11)", "7(b9,#9)", "7(b9,13)", "7(b9,b13)", "7(b9,#11)",
+            "7(#9,13)", "7(#9,b13)", "7(#11,13)",
+            "m7(9,11)", "m7(9,13)", "M7(9,13)", "M7(9,#11)",
+            "7(9,#11,13)", "7(9,#11,b13)", "M7(9,#11,13)"
+        ];
+
+        Assert.Equal(62, tsumugiQualities.Length);
+        var key = ChordKeyHelper.TryParse("C:major")!;
+
+        foreach (var q in tsumugiQualities)
+        {
+            var symbol = "C" + q;
+            var parsed = ChordSymbolParser.Parse(symbol);
+            Assert.False(parsed.IsNoChord, $"Quality '{q}' failed to parse.");
+            Assert.Equal(0, parsed.RootPitchClass);
+
+            var classicFull = ChordClassicFormatter.Format(parsed, key, simplified: false);
+            var classicSimple = ChordClassicFormatter.Format(parsed, key, simplified: true);
+            var romanJp = ChordRomanNumeralFormatter.Format(parsed, key, ChordRomanStyle.JapaneseUppercase, simplified: false);
+            var romanWest = ChordRomanNumeralFormatter.Format(parsed, key, ChordRomanStyle.WesternCase, simplified: false);
+
+            Assert.StartsWith("C", classicFull);
+            Assert.StartsWith("C", classicSimple);
+            Assert.DoesNotContain("N.C.", classicFull);
+            Assert.False(string.IsNullOrWhiteSpace(romanJp));
+            Assert.False(string.IsNullOrWhiteSpace(romanWest));
+        }
+    }
+
+    [Theory]
+    // Blackadder / 增三斜杠和弦（完整与精简模式均保留 aug 与低音）
+    [InlineData("Eaug/F#", "C:major", false, "Eaug/F#", "IIIaug/#IV", "III+/#IV")]
+    [InlineData("Eaug/F#", "C:major", true, "Eaug/F#", "IIIaug/#IV", "III+/#IV")]
+    [InlineData("Daug/E", "F#:major", false, "Daug/E", "♭VIaug/♭VII", "♭VI+/♭VII")]
+    [InlineData("Daug/E", "F#:major", true, "Daug/E", "♭VIaug/♭VII", "♭VI+/♭VII")]
+    [InlineData("Caug7(9)", "C:major", false, "Caug9", "Iaug9", "I+9")]
+    [InlineData("Caug7(9)", "C:major", true, "Caug7", "Iaug7", "I+7")]
+    [InlineData("CaugM7(#9)", "C:major", false, "CaugM7(#9)", "IaugM7(#9)", "I+M7(#9)")]
+    [InlineData("CaugM7(#9)", "C:major", true, "CaugM7", "IaugM7", "I+M7")]
+    // Tsumugi 特有基础品质（强力和弦 5、降五 -5、属七降五、半减带降九、6/9 与 Harte 等价记法）
+    [InlineData("G5", "C:major", false, "G5", "V5", "V5")]
+    [InlineData("C-5", "C:major", false, "C(♭5)", "I(♭5)", "I(♭5)")]
+    [InlineData("C:maj(*5,b5)", "C:major", false, "C(♭5)", "I(♭5)", "I(♭5)")]
+    [InlineData("G7-5(b13)", "C:major", false, "G7♭5(♭13)", "V7♭5(♭13)", "V7♭5(♭13)")]
+    [InlineData("G7-5(b13)", "C:major", true, "G7♭5", "V7♭5", "V7♭5")]
+    [InlineData("F#m7-5(b9)", "C:major", false, "F#m7♭5(♭9)", "#IVm7♭5(♭9)", "#ivø7(♭9)")]
+    [InlineData("F#m7-5(b9)", "C:major", true, "F#m7♭5", "#IVm7♭5", "#ivø7")]
+    [InlineData("C69", "C:major", false, "C6/9", "I6/9", "I6/9")]
+    [InlineData("Am69", "C:major", false, "Am6/9", "VIm6/9", "vi6/9")]
+    [InlineData("FM7(9,#11,13)", "C:major", false, "Fmaj13(#11)", "IVmaj13(#11)", "IVmaj13(#11)")]
+    [InlineData("FM7(9,#11,13)", "C:major", true, "Fmaj7", "IVmaj7", "IVmaj7")]
+    public void TsumugiQualitiesAndBlackadderChords_FormatAccurately(
+        string symbol,
+        string keyText,
+        bool simplified,
+        string expectedClassic,
+        string expectedRomanJp,
+        string expectedRomanWest)
+    {
+        var key = ChordKeyHelper.TryParse(keyText)!;
+        Assert.Equal(expectedClassic, ChordClassicFormatter.Format(symbol, key, simplified));
+        Assert.Equal(expectedRomanJp, ChordRomanNumeralFormatter.Format(symbol, key, ChordRomanStyle.JapaneseUppercase, simplified));
+        Assert.Equal(expectedRomanWest, ChordRomanNumeralFormatter.Format(symbol, key, ChordRomanStyle.WesternCase, simplified));
+    }
+
+    [Theory]
+    [InlineData("A:harmonic_minor", 9, "harmonic_minor", 0, false, "A Harm. Minor (C 基准)")]
+    [InlineData("E:phrygian_dominant", 4, "phrygian_dominant", 0, false, "E Phrygian Dom. (C 基准)")]
+    [InlineData("F#:harmonic_minor", 6, "harmonic_minor", 9, false, "F# Harm. Minor (A 基准)")]
+    [InlineData("C:harmonic_minor", 0, "harmonic_minor", 3, true, "C Harm. Minor (E♭ 基准)")]
+    public void KeyHelper_SupportsRefined9ModesIncludingHarmonicMinorAndPhrygianDominant(
+        string keyText,
+        int expectedRoot,
+        string expectedMode,
+        int expectedRelMaj,
+        bool expectedFlats,
+        string expectedDisplayLabel)
+    {
+        var parsed = ChordKeyHelper.TryParse(keyText);
+        Assert.NotNull(parsed);
+        Assert.Equal(expectedRoot, parsed.RootPitchClass);
+        Assert.Equal(expectedMode, parsed.Mode);
+        Assert.Equal(expectedRelMaj, parsed.RelativeMajorPitchClass);
+        Assert.Equal(expectedFlats, parsed.PrefersFlats);
+        Assert.Equal(expectedDisplayLabel, ChordKeyHelper.FormatDisplayLabel(parsed));
+    }
+
+    [Fact]
+    public void BeatThisPostProcessor_EstimatesBpmFromChordBeatTimesAndDownbeats()
+    {
+        // 140 BPM 恒速逐拍序列（每拍 60/140 ≈ 0.42857s，共 64 拍）
+        var beats140 = Enumerable.Range(0, 64).Select(i => i * (60.0 / 140.0)).ToArray();
+        var est140 = BeatThisPostProcessor.EstimateGlobalBpmFromBeatTimes(beats140, 30.0);
+        Assert.True(est140.IsReliable);
+        Assert.InRange(est140.Bpm, 139.8, 140.2);
+        Assert.False(est140.IsVariableTempoSuspected);
+
+        // 从已缓存小节强拍（4/4 与 7/8 混合，128 BPM）推导 BPM
+        var beatSec = 60.0 / 128.0;
+        var downbeats = new List<DownbeatMarker>();
+        var cursor = 0.0;
+        for (var bar = 0; bar < 16; bar++)
+        {
+            var beatsInBar = bar == 7 ? 7 : 4;
+            var den = bar == 7 ? 8 : 4;
+            downbeats.Add(new DownbeatMarker((long)Math.Round(cursor * 1000.0), beatsInBar, den));
+            cursor += beatsInBar * beatSec;
+        }
+
+        var estDb = BeatThisPostProcessor.EstimateGlobalBpmFromDownbeats(downbeats, cursor);
+        Assert.True(estDb.IsReliable);
+        Assert.InRange(estDb.Bpm, 127.7, 128.3);
     }
 }

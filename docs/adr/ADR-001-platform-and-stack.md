@@ -1,6 +1,6 @@
 # ADR-001：平台与技术栈
 
-- 状态：已批准（Accepted，2026-11-09，owner；2026-11-16 修订主题条目；2026-11-25 增补 BPM 离线分析依赖；2026-12-12 按 ADR-037 改用内置 Audio-Only LGPL FFmpeg 解码；2026-12-19 按 ADR-039 增补外置可选和弦引擎）
+- 状态：已批准（Accepted，2026-11-09，owner；2026-11-16 修订主题条目；2026-11-25 增补 BPM 离线分析依赖；2026-12-12 按 ADR-037 改用内置 Audio-Only LGPL FFmpeg 解码；2026-12-19 按 ADR-039 增补外置可选和弦引擎；2026-12-20 按 ADR-039 Rev.3 升级为 `Tsumugi-Chords + SheetSage2-Refined`）
 - 日期：2026-11-09
 - 决策者：owner
 - 记录者：agent
@@ -27,10 +27,10 @@
    `beat_this_small0.onnx`（MIT，~10.5 MB；设置页提供可选高精度 `beat_this_final0.onnx` 的下载安装指引）。
    仅在用户手动触发「BPM 测量」时后台懒加载，支持 DirectX 12 GPU 加速并自动回退 CPU，空闲后自动
    `Dispose()` 释放显存与原生内存；**不介入启动路径与常规播放链路**，对非 BPM 场景保持零性能影响。
-9. 离线和弦分析（外置可选，ADR-039，2026-12-19 增补）：本体**不内置任何轻量和弦模型**、零新增运行时
-   NuGet 依赖与发行包体积增量；提供「设置 → 播放与音频 → 和弦分析」一键隔离镜像部署的外置高精度引擎
-   （一期为本地按需拉起的 `SheetSage2` Python/PyTorch CUDA 隔离 Worker，落盘 `<EchoGarageData>\data\ChordEngine\`，
-   上游权重为 CC BY-NC 4.0、绝不随软件分发）。仅在「正在播放」页启用和弦可视化时触发，空闲自动退出进程由 OS 100% 回收显存，启动期零接触。
+9. 离线和弦分析（外置可选，ADR-039，2026-12-19 增补，2026-12-20 升级 Rev.3）：本体**不内置任何轻量和弦模型**、零新增运行时
+   NuGet 依赖与发行包体积增量；提供「设置 → 播放 → 和弦分析与外置引擎」一键隔离镜像部署的外置高精度引擎
+   （本地按需拉起的 `Tsumugi-Chords + SheetSage2-Refined` Python/PyTorch CUDA 隔离 Worker，落盘 `<EchoGarageData>\data\ChordEngine\`，
+   推理代码为 MIT 经 HTTP ZIP 提取免 `git.exe`，上游权重为 CC BY-NC 4.0、绝不随软件分发）。仅在「正在播放」页启用和弦可视化时触发，支持 0/1/5/10 分钟空闲自动退出或程序关闭前保留（退出时经 Job Object 100% 回收显存），启动期零接触。
 
 ## 理由
 

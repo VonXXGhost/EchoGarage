@@ -11,14 +11,15 @@ using NAudio.Wave.SampleProviders;
 namespace EchoGarage.Infrastructure.Chords;
 
 /// <summary>
-/// SheetSage2 本地和弦分析器（ADR-039）：
+/// Tsumugi-Chords + SheetSage2-Refined 本地和弦分析器（ADR-039 Rev.3）：
 /// 复用 <see cref="AudioReaderFactory"/>（内置 LGPL FFmpeg 7.1.6 + ADR-020 共享句柄 + ADR-036 CUE 分轨）
-/// 在低优先级线程下混并重采样至 24,000 Hz 单声道 float32 PCM，交由 <see cref="SheetSage2WorkerHost"/> 完成推理，
-/// 彻底免去系统级 <c>ffmpeg.exe</c> 依赖。
+/// 在低优先级线程下重采样至 25,600 Hz 立体声 float32 PCM（供 Tsumugi-Chords 立体声 HCQT 与共享 MERT-v2 编码器），
+/// 彻底免去系统级 <c>ffmpeg.exe</c> 与 <c>soundfile</c> 格式限制（完整支持 M4A/AAC/FLAC/MP3/OPUS/APE/CUE）。
 /// </summary>
 public sealed class SheetSage2ChordAnalyzer : IChordAnalyzer
 {
-    public const int TargetSampleRate = 24000;
+    public const int TargetSampleRate = 25600;
+    public const int TargetChannels = 2;
     private const int ReadChunkSamples = 32768;
 
     private readonly AppPaths _paths;
@@ -63,9 +64,9 @@ public sealed class SheetSage2ChordAnalyzer : IChordAnalyzer
 
         try
         {
-            progress?.Report(new ChordAnalysisProgress(0.02, "正在解码音频（24 kHz）…"));
-            await DecodeToMono24kPcmAsync(filePath, pcmPath, cancellationToken).ConfigureAwait(false);
-            return await _workerHost.AnalyzePcmFileAsync(pcmPath, TargetSampleRate, progress, cancellationToken)
+            progress?.Report(new ChordAnalysisProgress(0.02, "正在解码立体声音频（25.6 kHz）…"));
+            await DecodeToStereo25k6PcmAsync(filePath, pcmPath, cancellationToken).ConfigureAwait(false);
+            return await _workerHost.AnalyzePcmFileAsync(pcmPath, TargetSampleRate, TargetChannels, progress, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -89,7 +90,7 @@ public sealed class SheetSage2ChordAnalyzer : IChordAnalyzer
 
     public void Dispose() => _workerHost.Dispose();
 
-    private Task DecodeToMono24kPcmAsync(string filePath, string pcmPath, CancellationToken cancellationToken)
+    private Task DecodeToStereo25k6PcmAsync(string filePath, string pcmPath, CancellationToken cancellationToken)
     {
         return Task.Factory.StartNew(() =>
         {
@@ -98,10 +99,10 @@ public sealed class SheetSage2ChordAnalyzer : IChordAnalyzer
             {
                 Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
                 using var reader = AudioReaderFactory.Create(filePath, _cueSheets);
-                ISampleProvider mono = new ArithmeticMeanMonoSampleProvider(reader);
-                ISampleProvider resampled = mono.WaveFormat.SampleRate == TargetSampleRate
-                    ? mono
-                    : new WdlResamplingSampleProvider(mono, TargetSampleRate);
+                ISampleProvider stereo = new NormalizedStereoSampleProvider(reader);
+                ISampleProvider resampled = stereo.WaveFormat.SampleRate == TargetSampleRate
+                    ? stereo
+                    : new WdlResamplingSampleProvider(stereo, TargetSampleRate);
 
                 using var output = new FileStream(pcmPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
                 var sampleBuffer = new float[ReadChunkSamples];
@@ -138,30 +139,39 @@ public sealed class SheetSage2ChordAnalyzer : IChordAnalyzer
         }, cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
-    /// <summary>算术平均多声道下混，与 Python <c>waveform.mean(dim=0)</c> 严格对齐。</summary>
-    private sealed class ArithmeticMeanMonoSampleProvider : ISampleProvider
+    /// <summary>
+    /// 统一规范为双声道交错 float32 采样流（与 Tsumugi-Chords <c>load_stereo</c> 对齐）：
+    /// 单声道复制到左右声道，双声道直通，多声道取前两声道。
+    /// </summary>
+    private sealed class NormalizedStereoSampleProvider : ISampleProvider
     {
         private readonly ISampleProvider _source;
         private readonly int _channels;
         private float[] _scratch = [];
 
-        public ArithmeticMeanMonoSampleProvider(ISampleProvider source)
+        public NormalizedStereoSampleProvider(ISampleProvider source)
         {
             _source = source;
             _channels = Math.Max(1, source.WaveFormat.Channels);
-            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, 1);
+            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, TargetChannels);
         }
 
         public WaveFormat WaveFormat { get; }
 
         public int Read(float[] buffer, int offset, int count)
         {
-            if (_channels == 1)
+            if (_channels == 2)
             {
                 return _source.Read(buffer, offset, count);
             }
 
-            var needed = count * _channels;
+            var requestedFrames = count / TargetChannels;
+            if (requestedFrames <= 0)
+            {
+                return 0;
+            }
+
+            var needed = requestedFrames * _channels;
             if (_scratch.Length < needed)
             {
                 _scratch = new float[needed];
@@ -169,20 +179,28 @@ public sealed class SheetSage2ChordAnalyzer : IChordAnalyzer
 
             var read = _source.Read(_scratch, 0, needed);
             var frames = read / _channels;
-            var inv = 1f / _channels;
-            for (var i = 0; i < frames; i++)
+            if (_channels == 1)
             {
-                var sum = 0f;
-                var baseIdx = i * _channels;
-                for (var ch = 0; ch < _channels; ch++)
+                for (var i = 0; i < frames; i++)
                 {
-                    sum += _scratch[baseIdx + ch];
+                    var sample = _scratch[i];
+                    var dst = offset + i * 2;
+                    buffer[dst] = sample;
+                    buffer[dst + 1] = sample;
                 }
-
-                buffer[offset + i] = sum * inv;
+            }
+            else
+            {
+                for (var i = 0; i < frames; i++)
+                {
+                    var src = i * _channels;
+                    var dst = offset + i * 2;
+                    buffer[dst] = _scratch[src];
+                    buffer[dst + 1] = _scratch[src + 1];
+                }
             }
 
-            return frames;
+            return frames * TargetChannels;
         }
     }
 }

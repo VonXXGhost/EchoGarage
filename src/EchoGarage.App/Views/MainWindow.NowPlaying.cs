@@ -1827,8 +1827,17 @@ public partial class MainWindow
         return string.IsNullOrWhiteSpace(track.Album) ? artist : $"{artist} · {track.Album}";
     }
 
+    private bool _nowPlayingTagCardHiddenByHeight;
+
     private void OnNowPlayingPageSizeChanged(object sender, SizeChangedEventArgs e) =>
         ApplyNowPlayingPageMetrics(e.NewSize);
+
+    private void UpdateNowPlayingTagCardVisibility()
+    {
+        NowPlayingTagCardHost.Visibility = _vm.HasCurrentTrack && !_nowPlayingTagCardHiddenByHeight
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
 
     /// <summary>
     /// 「正在播放」页在窄 / 矮窗口下按可用尺寸收放封面、标题与频谱，避免布局被裁切。
@@ -1839,13 +1848,16 @@ public partial class MainWindow
     {
         if (size.Width <= 0 || size.Height <= 0)
         {
+            // 页面处于 Collapsed（当前在播放列表页）时 RenderSize 为 0x0；
+            // 仍须根据 HasCurrentTrack 刷新标签卡片显隐，避免切回「正在播放」页时沿用旧的 Collapsed 状态。
+            UpdateNowPlayingTagCardVisibility();
             return;
         }
 
         var narrow = size.Width < 1240;
         var shortHeight = size.Height < 560;
         // 低于 520 DIP 时标签卡片（约 200 DIP）会把频谱挤到视口外，优先保证封面与频谱可见。
-        var hideTagCard = size.Height < 520;
+        _nowPlayingTagCardHiddenByHeight = size.Height < 520;
         var cover = shortHeight ? 210 : narrow ? 250 : 300;
 
         NowPlayingCoverFrame.Width = cover;
@@ -1854,9 +1866,7 @@ public partial class MainWindow
         NowPlayingCoverFramePlaceholder.Height = cover;
 
         NowPlayingPageTitle.FontSize = shortHeight ? 22 : narrow ? 25 : 30;
-        NowPlayingTagCardHost.Visibility = _vm.HasCurrentTrack && !hideTagCard
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        UpdateNowPlayingTagCardVisibility();
         NowPlayingVizCard.MinHeight = shortHeight ? 92 : 120;
         NowPlayingVizHeader.Visibility = size.Height < 340 ? Visibility.Collapsed : Visibility.Visible;
         NowPlayingVizHeader.Margin = shortHeight ? new Thickness(0, 0, 0, 3) : new Thickness(0, 0, 0, 6);

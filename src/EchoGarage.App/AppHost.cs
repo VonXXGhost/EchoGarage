@@ -81,7 +81,7 @@ public sealed class AppHost : IAsyncDisposable
             _webTagHttpFactory,
             Logger);
 
-        // ADR-039：外置高精度和弦分析引擎（SheetSage2）与 SQLite v9 缓存；构造时不启子进程、零启动开销。
+        // ADR-039 Rev.3：外置高精度和弦分析引擎（Tsumugi-Chords + SheetSage2-Refined）与 SQLite v10 缓存；构造时不启子进程、零启动开销。
         ChordCache = new SqliteChordCache(Database, Logger);
         var chordWorkerLocator = new ChordWorkerLocator();
         SheetSage2WorkerHost? chordWorkerHost = null;
@@ -107,9 +107,15 @@ public sealed class AppHost : IAsyncDisposable
             },
             () => Settings.Current.ChordEngine.IdleUnloadSeconds,
             Logger);
+        ChordWorkerHost = chordWorkerHost;
         ChordEngine = chordEngine;
         var chordAnalyzer = new SheetSage2ChordAnalyzer(Paths, chordWorkerHost, Logger, CueSheets);
-        Chords = new ChordService(chordAnalyzer, ChordCache, Logger, Media);
+        Chords = new ChordService(
+            chordAnalyzer,
+            ChordCache,
+            Logger,
+            Media,
+            maxCachedEntriesProvider: () => Math.Max(0, Settings.Current.ChordCacheLimitCount));
     }
 
     public AppPaths Paths { get; }
@@ -134,8 +140,10 @@ public sealed class AppHost : IAsyncDisposable
     public IBpmService Bpm { get; }
     /// <summary>SQLite track_chord_cache 持久化缓存（ADR-039，schema v9）。</summary>
     public IChordCache ChordCache { get; }
-    /// <summary>外置高精度和弦引擎（SheetSage2）一键镜像安装、验证与卸载管理器（ADR-039）。</summary>
+    /// <summary>外置高精度和弦引擎（Tsumugi-Chords + SheetSage2-Refined）一键镜像安装、验证与卸载管理器（ADR-039 Rev.3）。</summary>
     public IChordEngineManager ChordEngine { get; }
+    /// <summary>和弦分析常驻推理子进程宿主（供设置页调整空闲释放策略时即时刷新定时器）。</summary>
+    internal SheetSage2WorkerHost ChordWorkerHost { get; }
     /// <summary>「正在播放」页和弦查询、按需分析与手动调性校准服务（ADR-039，仅在显示时触发）。</summary>
     public IChordService Chords { get; }
     public ILibraryScanner Scanner { get; }
@@ -362,6 +370,7 @@ public sealed class AppHost : IAsyncDisposable
 
             TrimWaveformCache();
             TrimCoverCache();
+            TrimChordCache();
 
             Logger.Info($"Warmup finished in {stopwatch.ElapsedMilliseconds} ms.");
         }, token);
@@ -430,6 +439,35 @@ public sealed class AppHost : IAsyncDisposable
             catch (Exception ex)
             {
                 Logger.Warn($"Cover cache trim failed: {ex.Message}");
+            }
+        }, token);
+    }
+
+    /// <summary>
+    /// 应用和弦分析缓存曲目数上限并在后台裁剪最久未使用的分析记录（始终保留手动调性校准）。
+    /// </summary>
+    public void TrimChordCache()
+    {
+        var token = _shutdownCts.Token;
+        var limit = Math.Max(0, Settings.Current.ChordCacheLimitCount);
+        if (_shutdown || token.IsCancellationRequested || limit <= 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Chords.TrimAnalysisCacheAsync(limit, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Shutdown requested.
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Chord cache trim failed: {ex.Message}");
             }
         }, token);
     }

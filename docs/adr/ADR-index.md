@@ -11,7 +11,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 
 | 编号 | 标题 | 状态 | 日期 | 一句话结论 |
 | --- | --- | --- | --- | --- |
-| [ADR-001](ADR-001-platform-and-stack.md) | 平台与技术栈 | Accepted | 2026-11-09（2026-11-16 修订主题；2026-11-25 增补 BPM；2026-12-12 改用内置 FFmpeg 解码；2026-12-19 增补外置和弦引擎） | .NET 10 + WPF + NAudio + 内置 Audio-Only LGPL FFmpeg 7.1.6（ADR-037）+ TagLib# + SQLite；支持多主题（ADR-024）；BPM 离线测量按需懒加载 ONNX Runtime DirectML + Beat This! small0（ADR-034）；和弦分析采用零内置权重的外置一键镜像隔离引擎 SheetSage2（ADR-039，非和弦零开销） |
+| [ADR-001](ADR-001-platform-and-stack.md) | 平台与技术栈 | Accepted | 2026-11-09（2026-11-16 修订主题；2026-11-25 增补 BPM；2026-12-12 改用内置 FFmpeg 解码；2026-12-19 增补外置和弦引擎；2026-12-20 升级 Tsumugi-Chords） | .NET 10 + WPF + NAudio + 内置 Audio-Only LGPL FFmpeg 7.1.6（ADR-037）+ TagLib# + SQLite；支持多主题（ADR-024）；BPM 离线测量按需懒加载 ONNX Runtime DirectML + Beat This! small0（ADR-034）；和弦分析采用零内置权重的外置一键镜像隔离引擎 `Tsumugi-Chords + SheetSage2-Refined`（ADR-039，非和弦零开销） |
 | [ADR-002](ADR-002-layered-architecture.md) | 分层架构与组合根 | Accepted | 2026-11-09 | Core / Infrastructure / App 单向依赖，能力经接口暴露，AppHost 统一装配 |
 | [ADR-003](ADR-003-files-are-truth.md) | 文件即真相——标签、封面与元数据缓存 | Accepted | 2026-11-09（2026-11-21 补充容量上限；2026-11-25 增补手动 BPM 状态；2026-12-18 增补播放时长账本边界） | 标签 / 时长 / 封面从文件读取，数据库只做缓存；播放计数 / 评分及未落盘手动修正 BPM（ADR-034）等软件状态除外；软件级按日播放时长统计独立存于 `playback-stats.json`（ADR-038）；封面缓存键由 `CoverKeyFactory` 生成；封面缓存内存上限 1 GB（字节 LRU）+ 磁盘上限默认 2 GB，解码尺寸随 DPI |
 | [ADR-004](ADR-004-playlist-model.md) | 播放列表模型（普通 / 智能 / 默认） | Accepted | 2026-11-09（2026-12-02 增补 schema v7；2026-12-18 增补 schema v8） | 普通列表存显式条目，智能列表存条件；默认列表由外部打开覆盖；媒体库外条目由 ADR-018 刷新；schema v7 新增 `IX_playlist_items_TrackPath`，schema v8 新增 `IX_tracks_Library_Folder` |
@@ -45,7 +45,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 | [ADR-036](ADR-036-cue-single-file-album.md) | CUE 单文件专辑支持 | Accepted | 2026-12-12（2026-12-12 改用 FFmpeg；2026-12-18 增补同主干扩展名回退；2026-12-19 界定分轨多 FILE 边界） | 虚拟路径 `<cue路径>\|cue:<两位分轨号>` 不改 schema；纯 Core 解析器（含 `REM DISCNUMBER` / `CATALOG`）+ 严格编码评分（UTF-8 / Shift-JIS / GBK）+ 同目录同主干无损优先扩展名回退（`.wav → .flac/.ape` 等）+ 分轨多 FILE 型 CUE（`IsSplitTrackSheet`）直通独立音频不劫持 + `CueSegmentReader` / `FfmpegAudioReader` 精确寻址（支持 FLAC / WAV / APE / ALAC / OGG / Opus 整轨）；支持分轨播放、波形（含离线 `.cue` 失效）、本地手动 BPM 与单轨/批量格式转换（透传 `ISRC` / `CATALOGNUMBER`，防覆盖源整轨）；拦截直接改写整轨的标签/响度/文件操作/M3U8 导出 |
 | [ADR-037](ADR-037-ffmpeg-audio-decoder-and-formats.md) | 内置 Audio-Only LGPL FFmpeg 解码器并新增 ALAC / Opus / OGG / APE 支持 | Accepted | 2026-12-12（2026-12-12 批准） | 内置可复现构建的纯 LGPL v2.1 FFmpeg 7.1.6（win-x64，~3.18 MB，零 MinGW 运行库依赖）+ 薄 C-ABI `echogarage_ffmpeg.dll`，经自定义 `AVIOContext` 保持 ADR-020 共享句柄与样本级精确寻址，彻底移除 Windows Media Foundation；新增 ALAC / Opus / OGG / APE 解码、TagLib#（含 APEv2 / ALAC 识别 / 码率与位深补全）、文件关联与 CUE 全链路支持 |
 | [ADR-038](ADR-038-playback-duration-stats.md) | 软件级按日真实播放时长统计 | Accepted | 2026-12-18（2026-12-18 批准） | 不区分歌曲，独立存放在 `data\playback-stats.json`（按本地自然日 `yyyy-MM-dd` 记毫秒整数，与 `library.db` / 清空缓存 / 配置导入导出解耦）；挂在 `BufferedAudioSampleProvider` 有效音频帧出口无锁累加（共享/独占统一，排除暂停/跳转/欠载/协商重试/0% 静音与诊断启动），零启动 IO、空闲零唤醒、60 s 周期 + 暂停 1.5 s 防抖 + 跨零点 + 退出同步原子落盘；一期在「设置 → 关于」展示累计时长与开关 |
-| [ADR-039](ADR-039-now-playing-chord-visualization.md) | 「正在播放」页和弦分析可视化、外置高精度引擎（SheetSage2）一键镜像部署与缓存持久化 | Accepted | 2026-12-19（2026-12-19 批准） | 不内置轻量模型（发行包增量 ≈0 MB、启动 0 ms）；一期对接外置高精度 `SheetSage2`（`prompts` 仅取和弦/调性/强拍，BF16 合并落盘），通过免安装 `uv` 提供国内镜像（清华 PyPI / npmmirror / 南大与阿里云 PyTorch / `hf-mirror`）+ 官方直连 + 自定义镜像 + 全局代理的一键隔离安装与一键卸载（`data\ChordEngine\`，复用内置 FFmpeg 24 kHz 解码免外装 ffmpeg）；仅限「正在播放」页底部可视化卡片，严格按需拉起与 60 s 空闲退出由 OS 100% 回收显存；同步展示经典音名与关系大调罗马数字（含斜杠低音转级数、真实小节线与转调徽标、点击跳转与手动调性校准）；SQLite schema v9 新增 `track_chord_cache`（清空缓存保护手动调性，不写文件标签） |
+| [ADR-039](ADR-039-now-playing-chord-visualization.md) | 「正在播放」页和弦分析可视化、外置高精度引擎（Tsumugi-Chords + SheetSage2-Refined）一键镜像部署与缓存持久化 | Accepted | 2026-12-19（2026-12-19 批准；2026-12-20 批准 Rev.2 & Rev.3） | 不内置轻量模型（发行包增量 ≈0 MB、启动 0 ms）；对接无解码器共享 MERT-v2 编码器 + `SheetSage2-Refined` 帧级头（`beat-v7u`/`key-k10`/`section-s3`，9 调式与曲式段落）+ `Tsumugi-Chords`（62 品质 + 任意独立斜杠低音，完整覆盖 Blackadder 增三斜杠和弦，RTX 3060 ~4 s/曲，离线 BF16 ~1.34 GB）；免 `git.exe` 与免手动装 Python/CUDA 的国内镜像一键安装及旧版 PyTorch `.venv` 复用升级（内置 FFmpeg 输出 25.6 kHz 立体声 PCM）；仅限「正在播放」页，默认多行小节网格（段落首小节严格左对齐 + 零分配高帧率渲染），同步展示经典音名与关系大调罗马数字；显存释放 5 挡位（0/1/5/10 分钟/程序关闭前保留，移除下一首预分析）；和弦节拍自动补全缺失 BPM 至 `track_bpm_cache`（零文件改写）；SQLite schema v10 新增 `track_chord_cache`（含 `SectionsJson`）与可配置 LRU 曲目上限（默认 1000 首，保护 `ManualKeyOverride`） |
 
 ## 相关长期知识（KB）
 
@@ -63,7 +63,7 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - [KB-019](../kb/KB-019-loudness-measurement.md) 响度测量算法（LUFS / LRA / True Peak）：K 加权系数、门限、真峰值过采样、实现与验证笔记
 - [KB-020](../kb/KB-020-now-playing-cover-crossfade.md) “正在播放”封面交叉淡入过渡（保留旧图 + 200ms 交叉淡入；替代 KB-008 §5 原加载态描述）
 - [KB-021](../kb/KB-021-bpm-estimation-research.md) 歌曲 BPM 精确测量：业界调研、Beat This! ONNX/DirectML 管线、OLS Tap 测速与跨格式 TagLib# 规范
-- [KB-022](../kb/KB-022-chord-recognition-research.md) 自动和弦识别（ACR）技术调研、SheetSage2 架构剖析、国内镜像部署与罗马数字关系大调记谱规范
+- [KB-022](../kb/KB-022-chord-recognition-research.md) 自动和弦识别（ACR）技术调研、`SheetSage2` 与 `Tsumugi-Chords + SheetSage2-Refined` 架构剖析、国内镜像部署与罗马数字关系大调记谱规范
 
 ## 批准记录（摘要）
 
@@ -103,3 +103,4 @@ EchoGarage 的每个重要取舍都记录在这里。ADR 一经批准即生效�
 - 2026-12-18：批准 ADR-038（软件级按日真实播放时长统计：独立 `data\playback-stats.json` 按本地自然日毫秒记账，共享/独占统一在 `BufferedAudioSampleProvider` 有效帧出口无锁累加，零启动 IO、60 s 周期 + 暂停 1.5 s 防抖 + 跨零点 + 退出同步原子落盘，一期在「设置 → 关于」展示累计值与开关）；同步补充 ADR-003 与 ADR-006 数据边界说明。
 - 2026-12-19：批准 ADR-036 修订（界定分轨多 FILE 型 CUE 的扫描边界：`CueSheet.IsSplitTrackSheet` 为 `true` 时扫描、批量导入与 `FindCueSheetsForAudio` 跳过虚拟展开并直通真实独立音频文件，保留多碟整轨 CUE 与历史虚拟路径解析兼容；同步补充 `REM DISCNUMBER`、`CATALOG` 解析及转换时 `ISRC` / `CATALOGNUMBER` 透传）；已并入 `docs/adr/ADR-036-cue-single-file-album.md`，提案文件已删除。
 - 2026-12-19：批准 ADR-039（「正在播放」页和弦分析可视化、外置高精度 `SheetSage2` 一键镜像部署与 SQLite v9 `track_chord_cache` 缓存，经典 + 关系大调罗马数字双显，仅限「正在播放」页且严格按需拉起/空闲退出释放显存）与 KB-022；同步补充 ADR-001 / ADR-003 / ADR-006 / ADR-023 / ADR-031 交叉说明并更新索引，提案文件已删除。
+- 2026-12-20：批准 ADR-039 Rev.2 & Rev.3 修订（多行小节网格 + 曲式段落首小节左对齐 + SQLite v10 `SectionsJson` + 零分配高帧率渲染；外置引擎由原版 `SheetSage2` 升级为 `Tsumugi-Chords + SheetSage2-Refined` 无解码器 62 品质 + 独立低音 + 9 调式管线，免 `git.exe` HTTP ZIP 部署与旧版 PyTorch `.venv` 复用升级；移除下一首预分析、显存释放扩展 5 挡位含程序关闭前保留、由 `beat-v7u` 自动补全缺失 BPM 至 `track_bpm_cache` 不改写文件标签、新增和弦缓存 LRU 曲目上限）并同步增补 ADR-001 与 KB-022，两份提案文件已合并删除。

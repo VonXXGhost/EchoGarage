@@ -548,6 +548,32 @@ public partial class SettingsWindow
             : $"封面缓存上限：{megabytes} MB，超出后自动删除最久未使用的封面。";
     }
 
+    private void OnChordLimitChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingCache || ChordLimitBox.SelectedItem is not ComboBoxItem { Tag: string tag } ||
+            !int.TryParse(tag, out var maxEntries))
+        {
+            return;
+        }
+
+        _host.Settings.Current.ChordCacheLimitCount = maxEntries;
+        SaveSettings();
+        _host.TrimChordCache();
+        CacheStatusText.Text = maxEntries <= 0
+            ? "和弦缓存上限：不限制。"
+            : $"和弦缓存上限：{maxEntries} 首，超出后自动淘汰最久未使用的和弦缓存（保留手动调性校准）。";
+    }
+
+    private static int ChordCacheLimitToIndex(int maxEntries) => maxEntries switch
+    {
+        <= 0 => 5,
+        <= 200 => 0,
+        <= 500 => 1,
+        <= 1000 => 2,
+        <= 2000 => 3,
+        _ => 4
+    };
+
     private static int CoverCacheLimitToIndex(int megabytes) => megabytes switch
     {
         <= 0 => 5,

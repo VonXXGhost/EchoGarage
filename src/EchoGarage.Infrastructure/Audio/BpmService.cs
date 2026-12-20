@@ -149,6 +149,83 @@ public sealed class BpmService : IBpmService
         return (result, state);
     }
 
+    public async Task<BpmDisplayState?> SaveDerivedMeasuredIfAbsentAsync(
+        string filePath,
+        BpmAnalysisResult derivedResult,
+        long knownFileSize = 0,
+        DateTime? knownModifiedAtUtc = null,
+        long knownDurationMs = 0,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) ||
+            derivedResult is null ||
+            !derivedResult.IsReliable ||
+            !BpmFormatter.IsValid(derivedResult.Bpm))
+        {
+            return null;
+        }
+
+        var exists = _mediaResolver is not null ? _mediaResolver.Exists(filePath) : File.Exists(filePath);
+        if (!exists)
+        {
+            return null;
+        }
+
+        var normalized = PathUtil.Normalize(filePath);
+        var current = await GetDisplayStateAsync(
+            normalized, knownFileSize, knownModifiedAtUtc, knownDurationMs, cancellationToken).ConfigureAwait(false);
+        if (current.EffectiveBpm.HasValue)
+        {
+            // 已有文件标签、手动修正或此前算法测量的 BPM，绝不覆盖。
+            return null;
+        }
+
+        var isCue = MediaPath.IsCuePath(normalized);
+        var (fileSize, modifiedAtUtc, cueDurationMs) = ReadMediaStamp(
+            normalized, knownFileSize, knownModifiedAtUtc, knownDurationMs);
+        long tagDurationMs = 0;
+        if (!isCue)
+        {
+            var (fileTagBpm, readDuration) = await Task.Run(() => TryReadFileBpmAndDuration(normalized), cancellationToken)
+                .ConfigureAwait(false);
+            if (fileTagBpm is { } fb && BpmFormatter.IsValid(fb))
+            {
+                return null;
+            }
+
+            tagDurationMs = readDuration;
+        }
+
+        var durationMs = tagDurationMs > 0 ? tagDurationMs : (cueDurationMs > 0 ? cueDurationMs : knownDurationMs);
+        var entry = new BpmCacheEntry
+        {
+            Path = normalized,
+            FileSize = fileSize,
+            ModifiedAtUtc = modifiedAtUtc,
+            DurationMs = durationMs,
+            MeasuredBpm = BpmFormatter.RoundForStorage(derivedResult.Bpm),
+            Confidence = derivedResult.Confidence,
+            IsVariableTempo = derivedResult.IsVariableTempoSuspected,
+            Candidates = derivedResult.Candidates,
+            Segments = derivedResult.Segments,
+            DetectedSegmentCount = derivedResult.DetectedSegmentCount,
+            AnalyzerId = derivedResult.AlgorithmId,
+            AnalyzerVersion = derivedResult.AlgorithmVersion,
+            UpdatedAtUtc = DateTime.UtcNow
+        };
+        await _cache.SaveMeasuredAsync(entry, cancellationToken).ConfigureAwait(false);
+        _logger.Info($"Auto-filled missing BPM from chord beat tracker: path={normalized}, bpm={entry.MeasuredBpm:0.0}, model={entry.AnalyzerId}");
+
+        var updatedCache = await _cache.TryGetAsync(normalized, cancellationToken).ConfigureAwait(false);
+        return BpmResolver.Resolve(
+            fileTagBpm: null,
+            updatedCache,
+            fileSize,
+            modifiedAtUtc,
+            durationMs,
+            derivedResult.ExecutionProvider).DisplayState;
+    }
+
     public async Task<BpmDisplayState> SaveManualAsync(
         string filePath,
         double? bpm,

@@ -12,7 +12,6 @@ public sealed partial class MainViewModel
     private int _nowPlayingChordVersion;
     private string? _nowPlayingChordTrackPath;
     private CancellationTokenSource? _chordWorkCts;
-    private CancellationTokenSource? _chordPreAnalyzeCts;
     private string? _lastChordKeyHeaderKey;
     private bool _lastChordKeyHeaderManual;
     private Func<double>? _livePlaybackPositionProvider;
@@ -285,9 +284,10 @@ public sealed partial class MainViewModel
         if (!IsNowPlayingPageActive || !IsNowPlayingChordsVisible)
         {
             CancelChordOperations();
-            if (!IsNowPlayingChordsVisible)
+            if (!IsNowPlayingChordsVisible &&
+                Settings.ChordEngine.IdleUnloadSeconds != ChordEngineSettings.KeepUntilExit)
             {
-                // 用户显式切离和弦可视化时立即释放后台推理子进程与显存。
+                // 非“程序关闭前都保留”模式下，用户切离和弦可视化时立即释放后台推理子进程与显存。
                 _ = Task.Run(() => _host.Chords.UnloadRuntimeAsync());
             }
 
@@ -471,7 +471,7 @@ public sealed partial class MainViewModel
                     ChordErrorMessage = string.Empty;
                     IsCheckingChordCache = false;
                     UpdateNowPlayingChordHeader(PositionSeconds, force: true);
-                    MaybeSchedulePreAnalyzeNextTrack(path);
+                    _ = TryAutoFillMissingBpmFromChordsAsync(path, fileSize, modifiedAtUtc, durationMs, cached);
                     return;
                 }
             }
@@ -529,7 +529,7 @@ public sealed partial class MainViewModel
                 SetStatus($"和弦分析完成：{analyzed.Chords.Count} 段（{analyzed.DeviceDescription} · {elapsed.TotalSeconds:0.0}s，已缓存）");
             }
 
-            MaybeSchedulePreAnalyzeNextTrack(path);
+            _ = TryAutoFillMissingBpmFromChordsAsync(path, fileSize, modifiedAtUtc, durationMs, analyzed);
         }
         catch (OperationCanceledException)
         {
@@ -567,82 +567,89 @@ public sealed partial class MainViewModel
         }
     }
 
-    private void MaybeSchedulePreAnalyzeNextTrack(string currentPath)
+    private async Task TryAutoFillMissingBpmFromChordsAsync(
+        string path,
+        long fileSize,
+        DateTime modifiedAtUtc,
+        long durationMs,
+        ChordDisplayState chordState)
     {
-        if (!Settings.ChordEngine.PreAnalyzeNextTrack || !IsNowPlayingPageActive || !IsNowPlayingChordsVisible || !IsChordEngineInstalled)
+        if (_isDisposed || !chordState.HasAnalysis)
         {
             return;
         }
 
-        var nextTrack = FindNextTrackForPreAnalysis(currentPath);
-        if (nextTrack is null || string.IsNullOrWhiteSpace(nextTrack.Path))
+        var hasBeats = chordState.BeatsMs is { Count: >= 5 };
+        var hasDownbeats = chordState.Downbeats.Count >= 2;
+        if (!hasBeats && !hasDownbeats)
         {
             return;
         }
 
-        CancelCts(ref _chordPreAnalyzeCts);
-        var cts = new CancellationTokenSource();
-        var token = cts.Token;
-        _chordPreAnalyzeCts = cts;
-
-        _ = Task.Run(async () =>
+        // 若该曲目当前已在 UI 加载出有效 BPM，直接短路，避免多余磁盘读取。
+        if (string.Equals(_nowPlayingBpmLoadedPath, path, StringComparison.OrdinalIgnoreCase) &&
+            NowPlayingBpmState.EffectiveBpm.HasValue)
         {
-            try
-            {
-                // 稍等 1.5 秒避开刚切歌时的封面/波形高峰，再悄悄预分析下一首。
-                await Task.Delay(1500, token).ConfigureAwait(false);
-                var cached = await _host.Chords.GetCachedStateAsync(
-                    nextTrack.Path, nextTrack.FileSize, nextTrack.ModifiedAtUtc, nextTrack.DurationMs, token)
-                    .ConfigureAwait(false);
-                if (cached.HasAnalysis || token.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                await _host.Chords.AnalyzeAsync(
-                    nextTrack.Path, nextTrack.FileSize, nextTrack.ModifiedAtUtc, nextTrack.DurationMs,
-                    forceReanalyze: false, progress: null, cancellationToken: token)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Cancelled cleanly on track or page switch.
-            }
-            catch (Exception ex)
-            {
-                _host.Logger.Debug($"Background next-track chord pre-analysis skipped for {nextTrack.Path}: {ex.Message}");
-            }
-            finally
-            {
-                if (ReferenceEquals(Interlocked.CompareExchange(ref _chordPreAnalyzeCts, null, cts), cts))
-                {
-                    cts.Dispose();
-                }
-            }
-        });
-    }
-
-    private Track? FindNextTrackForPreAnalysis(string currentPath)
-    {
-        if (_playQueue.Count > 0)
-        {
-            var queuedPath = _playQueue.Items[0];
-            if (_queuedTracksByPath.TryGetValue(queuedPath, out var queuedTrack))
-            {
-                return queuedTrack;
-            }
+            return;
         }
 
-        var rows = NowPlayingPlaylistRows;
-        for (var i = 0; i < rows.Count - 1; i++)
+        try
         {
-            if (string.Equals(rows[i].Track.Path, currentPath, StringComparison.OrdinalIgnoreCase))
+            var updated = await Task.Run(async () =>
             {
-                return rows[i + 1].Track;
+                var totalDurationSec = durationMs > 0
+                    ? durationMs / 1000.0
+                    : chordState.Chords.Count > 0 ? chordState.Chords[^1].EndMs / 1000.0 : 0.0;
+
+                var estimation = hasBeats
+                    ? BeatThisPostProcessor.EstimateGlobalBpmFromBeatTimes(
+                        chordState.BeatsMs!.Select(ms => ms / 1000.0).ToArray(),
+                        totalDurationSec)
+                    : BeatThisPostProcessor.EstimateGlobalBpmFromDownbeats(
+                        chordState.Downbeats,
+                        totalDurationSec);
+
+                if (!estimation.IsReliable || !BpmFormatter.IsValid(estimation.Bpm))
+                {
+                    return null;
+                }
+
+                var derived = new BpmAnalysisResult(
+                    Bpm: estimation.Bpm,
+                    Confidence: estimation.Confidence,
+                    Candidates: estimation.Candidates,
+                    IsVariableTempoSuspected: estimation.IsVariableTempoSuspected,
+                    AlgorithmId: "SheetSage2-Refined (beat-v7u)",
+                    AlgorithmVersion: 1,
+                    ExecutionProvider: string.IsNullOrWhiteSpace(chordState.DeviceDescription)
+                        ? "和弦引擎"
+                        : chordState.DeviceDescription,
+                    Elapsed: chordState.Elapsed ?? TimeSpan.Zero,
+                    IsReliable: true,
+                    Note: estimation.Note)
+                {
+                    Segments = estimation.Segments,
+                    DetectedSegmentCount = estimation.DetectedSegmentCount,
+                    TooManyTempoChanges = estimation.TooManyTempoChanges
+                };
+
+                return await _host.Bpm.SaveDerivedMeasuredIfAbsentAsync(
+                    path,
+                    derived,
+                    fileSize,
+                    modifiedAtUtc,
+                    durationMs).ConfigureAwait(false);
+            });
+
+            if (updated is not null && !_isDisposed)
+            {
+                ApplyChordDerivedBpmState(path, updated);
             }
         }
-
-        return null;
+        catch (Exception ex)
+        {
+            _host.Logger.Debug($"Auto-filling BPM from chord beats skipped for {path}: {ex.Message}");
+        }
     }
 
     private bool IsChordVersionCurrent(string path, int version, CancellationToken token) =>
@@ -657,7 +664,6 @@ public sealed partial class MainViewModel
     {
         Interlocked.Increment(ref _nowPlayingChordVersion);
         CancelCts(ref _chordWorkCts);
-        CancelCts(ref _chordPreAnalyzeCts);
         IsAnalyzingChords = false;
         IsCheckingChordCache = false;
     }

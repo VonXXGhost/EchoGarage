@@ -56,6 +56,12 @@ public interface IChordCache
     /// <summary>清空自动和弦分析缓存，同时保留所有含 <c>ManualKeyOverride</c> 的手动调性校准记录。</summary>
     Task<int> ClearAnalysisAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>刷新命中条目的最近使用时间戳（供 LRU 裁剪排序）。</summary>
+    Task TouchAsync(string filePath, CancellationToken cancellationToken = default);
+
+    /// <summary>按上限裁剪最久未使用的自动和弦分析缓存（0 或负数表示不限制）；含 <c>ManualKeyOverride</c> 的记录仅清空分析列。</summary>
+    Task<int> TrimAnalysisAsync(int maxAnalyzedEntries, CancellationToken cancellationToken = default);
+
     Task<ChordCacheStats> GetStatsAsync(CancellationToken cancellationToken = default);
 }
 
@@ -87,6 +93,7 @@ public interface IChordService : IDisposable
         CancellationToken cancellationToken = default);
 
     Task<int> ClearAnalysisCacheAsync(CancellationToken cancellationToken = default);
+    Task<int> TrimAnalysisCacheAsync(int maxAnalyzedEntries, CancellationToken cancellationToken = default);
     Task<ChordCacheStats> GetCacheStatsAsync(CancellationToken cancellationToken = default);
     Task UnloadRuntimeAsync(CancellationToken cancellationToken = default);
 }
